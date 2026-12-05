@@ -332,91 +332,13 @@ impl EditorView {
             .child(label.into())
             .into_any_element()
     }
-    pub(super) fn manager_popup(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<(AnyElement, Point<Pixels>)> {
-        let viewport = window.viewport_size();
-        let width = (f32::from(viewport.width) - 24.).clamp(1., 1040.);
-        let height = (f32::from(viewport.height) - 24.).clamp(1., 680.);
-        let origin = point(
-            (viewport.width - px(width)) / 2.,
-            (viewport.height - px(height)) / 2.,
-        );
-        let entries = self.manager_ids();
-        self.manager_ui.selected = self
-            .manager_ui
-            .selected
-            .min(entries.len().saturating_sub(1));
-        let prefs = self.services.manager.preferences();
+    fn manager_details(
+        &self,
+        entry: Option<&lsp_catalog::Entry>,
+        prefs: &lsp_manager::Preferences,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let busy = self.services.manager.busy;
-        let rows = entries
-            .iter()
-            .enumerate()
-            .map(|(index, e)| {
-                let status = self.services.manager.snapshot.statuses.get(e.id);
-                let runtime = self.services.runtime(e.id);
-                let state =
-                    runtime
-                        .first()
-                        .map(|s| s.state)
-                        .unwrap_or(if self.services.paused(e.id) {
-                            "Stopped"
-                        } else if status.is_some_and(|s| s.launch.is_some()) {
-                            "Installed, inactive"
-                        } else if status.is_none() {
-                            if self.services.manager.loaded {"Status unavailable"} else {"Checking installation"}
-                        } else if e.supports_host() { "Not installed" } else { "Unsupported platform" });
-                let selected = index == self.manager_ui.selected;
-                div()
-                    .id(("lsp-entry", index))
-                    .p(px(8.))
-                    .border_b_1()
-                    .border_color(self.theme.border)
-                    .bg(if selected {
-                        self.theme.selection
-                    } else {
-                        self.theme.overlay
-                    })
-                    .cursor_pointer()
-                    .hover(|d| d.bg(self.theme.selection))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.manager_ui.selected = index;
-                        v.manager_ui.scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_color(if selected {
-                                self.theme.text
-                            } else {
-                                self.theme.secondary
-                            })
-                            .child(e.name),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(self.theme.secondary)
-                            .child(format!(
-                                "{state}{}{}{}{}",
-                                if e.recommended {
-                                    " · recommended"
-                                } else {
-                                    " · alternative"
-                                },
-                                if lsp_manager::selected(e, &prefs) {
-                                    " · enabled"
-                                } else {
-                                    " · disabled"
-                                },
-                                if status.is_some_and(|s|s.update_available()) {" · update available"}else{""},
-                                if busy && matches!(&self.services.manager.operation,Some(Operation::Install(id)) if id==e.id) {" · installing/updating"}else{""}
-                            )),
-                    )
-            })
-            .collect::<Vec<_>>();
         let mut details = div()
             .id("lsp-details")
             .flex_1()
@@ -424,7 +346,7 @@ impl EditorView {
             .overflow_y_scroll()
             .track_scroll(&self.manager_ui.scroll)
             .p(px(12.));
-        if let Some(entry) = entries.get(self.manager_ui.selected) {
+        if let Some(entry) = entry {
             let status = self
                 .services
                 .manager
@@ -467,7 +389,7 @@ impl EditorView {
                 )
                 .child(self.manager_button(
                     "lsp-enable",
-                    if lsp_manager::selected(entry, &prefs) {
+                    if lsp_manager::selected(entry, prefs) {
                         "Disable"
                     } else {
                         "Enable"
@@ -595,6 +517,95 @@ impl EditorView {
         } else {
             details = details.child("No matching servers.");
         }
+        details.into_any_element()
+    }
+
+    pub(super) fn manager_popup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(AnyElement, Point<Pixels>)> {
+        let viewport = window.viewport_size();
+        let width = (f32::from(viewport.width) - 24.).clamp(1., 1040.);
+        let height = (f32::from(viewport.height) - 24.).clamp(1., 680.);
+        let origin = point(
+            (viewport.width - px(width)) / 2.,
+            (viewport.height - px(height)) / 2.,
+        );
+        let entries = self.manager_ids();
+        self.manager_ui.selected = self
+            .manager_ui
+            .selected
+            .min(entries.len().saturating_sub(1));
+        let prefs = self.services.manager.preferences();
+        let busy = self.services.manager.busy;
+        let rows = entries
+            .iter()
+            .enumerate()
+            .map(|(index, e)| {
+                let status = self.services.manager.snapshot.statuses.get(e.id);
+                let runtime = self.services.runtime(e.id);
+                let state =
+                    runtime
+                        .first()
+                        .map(|s| s.state)
+                        .unwrap_or(if self.services.paused(e.id) {
+                            "Stopped"
+                        } else if status.is_some_and(|s| s.launch.is_some()) {
+                            "Installed, inactive"
+                        } else if status.is_none() {
+                            if self.services.manager.loaded {"Status unavailable"} else {"Checking installation"}
+                        } else if e.supports_host() { "Not installed" } else { "Unsupported platform" });
+                let selected = index == self.manager_ui.selected;
+                div()
+                    .id(("lsp-entry", index))
+                    .p(px(8.))
+                    .border_b_1()
+                    .border_color(self.theme.border)
+                    .bg(if selected {
+                        self.theme.selection
+                    } else {
+                        self.theme.overlay
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.bg(self.theme.selection))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.manager_ui.selected = index;
+                        v.manager_ui.scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_color(if selected {
+                                self.theme.text
+                            } else {
+                                self.theme.secondary
+                            })
+                            .child(e.name),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(self.theme.secondary)
+                            .child(format!(
+                                "{state}{}{}{}{}",
+                                if e.recommended {
+                                    " · recommended"
+                                } else {
+                                    " · alternative"
+                                },
+                                if lsp_manager::selected(e, &prefs) {
+                                    " · enabled"
+                                } else {
+                                    " · disabled"
+                                },
+                                if status.is_some_and(|s|s.update_available()) {" · update available"}else{""},
+                                if busy && matches!(&self.services.manager.operation,Some(Operation::Install(id)) if id==e.id) {" · installing/updating"}else{""}
+                            )),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let details = self.manager_details(entries.get(self.manager_ui.selected).copied(), &prefs, cx);
         let filters = [
             ("All", Filter::All),
             ("Installed", Filter::Installed),

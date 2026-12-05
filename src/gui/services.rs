@@ -5,7 +5,7 @@
 //! response preparation shares a keyed worker. Document/revision/request identity
 //! is checked before publication; completion additionally owns a reusable typing
 //! session in [`super::completion`]. GPUI drawing stays in the native view.
-use super::documents::Documents;
+use super::{completion::apply_completion, documents::Documents};
 use crate::{
     background::{self, KeyedWorker},
     buffer::Buffer,
@@ -220,7 +220,7 @@ enum Prepared {
 fn same_document_uri(a: &str, b: &str) -> bool {
     a == b
         || match (lsp::path(a), lsp::path(b)) {
-            (Ok(a), Ok(b)) => lsp::path_key(&a) == lsp::path_key(&b),
+            (Ok(a), Ok(b)) => crate::paths::path_key(&a) == crate::paths::path_key(&b),
             _ => false,
         }
 }
@@ -928,7 +928,7 @@ impl Services {
                 .manager
                 .snapshot
                 .trusted_paths
-                .contains(&lsp::path_key(path))
+                .contains(&crate::paths::path_key(path))
             {
                 continue;
             }
@@ -963,7 +963,7 @@ impl Services {
                     self.manager
                         .snapshot
                         .resolved
-                        .get(&lsp::path_key(path))
+                        .get(&crate::paths::path_key(path))
                         .map(|items| {
                             items
                                 .iter()
@@ -980,7 +980,7 @@ impl Services {
                     continue;
                 }
                 let config = resolved.config;
-                let key = format!("{}@{}", config.name, lsp::path_key(&resolved.root));
+                let key = format!("{}@{}", config.name, crate::paths::path_key(&resolved.root));
                 desired.insert(key.clone());
                 if self.paused.contains(&resolved.id) || self.retiring.contains_key(&key) {
                     continue;
@@ -1546,6 +1546,25 @@ impl Services {
                 self.retired_servers.push(client);
             }
         }
+        let mut changed = self.poll_manager(docs);
+        changed |= self.poll_syntax(docs);
+        let (transport_changed, refresh_completion) = self.poll_language_servers(docs);
+        changed |= transport_changed;
+        changed |= self.publish_prepared(docs);
+        if refresh_completion {
+            self.request_completion(docs, false);
+        }
+        if self.servers.values().any(|server| {
+            server
+                .retry_at
+                .is_some_and(|at| at <= std::time::Instant::now())
+        }) {
+            self.update(docs);
+            changed = true;
+        }
+        changed
+    }
+    fn poll_manager(&mut self, docs: &Documents) -> bool {
         let manager_was_busy = self.manager.busy;
         let operation = self.manager.operation.clone();
         if manager_was_busy && !self.manager_notified {
@@ -1558,8 +1577,7 @@ impl Services {
                 );
             }
         }
-        let mut refresh_completion = false;
-        let mut changed = self.manager.poll();
+        let changed = self.manager.poll();
         if manager_was_busy && !self.manager.busy {
             self.manager_notified = false;
             if matches!(
@@ -1612,6 +1630,11 @@ impl Services {
                 self.automatic_completion(docs);
             }
         }
+        changed
+    }
+
+    fn poll_syntax(&mut self, docs: &Documents) -> bool {
+        let mut changed = false;
         if let Some(syntax) = &self.syntax {
             for result in syntax.results.try_iter().take(16) {
                 if self
@@ -1631,6 +1654,13 @@ impl Services {
                 }
             }
         }
+        changed
+    }
+
+    /// The second flag defers a completion retry until prepared replies have been published.
+    fn poll_language_servers(&mut self, docs: &mut Documents) -> (bool, bool) {
+        let mut changed = false;
+        let mut refresh_completion = false;
         let keys: Vec<_> = self.servers.keys().cloned().collect();
         let mut events = Vec::new();
         if !keys.is_empty() {
@@ -1892,6 +1922,11 @@ impl Services {
                 _ => {}
             }
         }
+        (changed, refresh_completion)
+    }
+
+    fn publish_prepared(&mut self, docs: &mut Documents) -> bool {
+        let mut changed = false;
         let mut ready = Vec::new();
         if let Some(result) = self
             .workspace_task
@@ -2184,19 +2219,9 @@ impl Services {
                 }
             }
         }
-        if refresh_completion {
-            self.request_completion(docs, false);
-        }
-        if self.servers.values().any(|server| {
-            server
-                .retry_at
-                .is_some_and(|at| at <= std::time::Instant::now())
-        }) {
-            self.update(docs);
-            changed = true;
-        }
         changed
     }
+
     pub fn highlights(
         &self,
         e: &crate::editor::Editor,
@@ -2304,7 +2329,7 @@ impl Services {
         };
         match row.choice {
             Choice::Completion(value) => {
-                if let Err(e) = completion(&mut docs.editor, value, encoding) {
+                if let Err(e) = apply_completion(&mut docs.editor, value, encoding) {
                     self.message = Some(e.to_string());
                 }
                 None
@@ -2563,7 +2588,8 @@ impl Services {
             return;
         }
         let mut approval = self.workspace_approval.take().unwrap();
-        let valid = lsp::path_key(&approval.context.root) == lsp::path_key(&self.root)
+        let valid = crate::paths::path_key(&approval.context.root)
+            == crate::paths::path_key(&self.root)
             && approval.context.documents.iter().all(|d| {
                 docs.get(d.id).is_some_and(|e| {
                     e.buffer.path.as_ref() == Some(&d.path)
@@ -3352,99 +3378,6 @@ pub fn apply_plan(docs: &mut Documents, plan: Vec<lsp::PlannedDocument>) -> anyh
     }
     Ok(())
 }
-fn completion(
-    e: &mut crate::editor::Editor,
-    value: Value,
-    encoding: Encoding,
-) -> anyhow::Result<()> {
-    let raw = value["textEdit"]["newText"]
-        .as_str()
-        .or(value["insertText"].as_str())
-        .or(value["label"].as_str())
-        .unwrap_or("");
-    let mut snippet_groups = None;
-    let (text, insertion_cursor) = if value["insertTextFormat"].as_u64() == Some(2) {
-        let expansion = crate::snippet::normalize(crate::snippet::expand(raw)?, e.buffer.newline);
-        let at = expansion
-            .fields
-            .first()
-            .map_or(expansion.text.chars().count(), |r| r.start);
-        snippet_groups = (expansion.groups.len() > 1).then_some(expansion.groups);
-        (expansion.text, at)
-    } else {
-        let text = e.buffer.normalize_paste(raw);
-        let at = text.chars().count();
-        (text, at)
-    };
-    let mut edits: Vec<lsp_types::TextEdit> = if value["additionalTextEdits"].is_null() {
-        Vec::new()
-    } else {
-        serde_json::from_value(value["additionalTextEdits"].clone())?
-    };
-    let range = if let Some(range) = value["textEdit"]
-        .get("range")
-        .or(value["textEdit"].get("replace"))
-    {
-        serde_json::from_value(range.clone())?
-    } else {
-        let mut start = e.buffer.cursor;
-        while start > 0 {
-            let c = e.buffer.text.char(start - 1);
-            if super::completion::identifier(c) {
-                anyhow::ensure!(
-                    e.buffer.cursor - start < 256,
-                    "Completion prefix exceeds 256 characters"
-                );
-                start -= 1;
-            } else {
-                break;
-            }
-        }
-        lsp::selection_range(&e.buffer.text, start..e.buffer.cursor, encoding)
-    };
-    let primary_start = lsp::offset(&e.buffer.text, range.start, encoding)?;
-    let primary_end = lsp::offset(&e.buffer.text, range.end, encoding)?;
-    let primary = e.completion_range(primary_start..primary_end, &text);
-    let range = lsp::selection_range(&e.buffer.text, primary, encoding);
-    let mut cursor = primary_start + insertion_cursor;
-    for edit in &edits {
-        let start = lsp::offset(&e.buffer.text, edit.range.start, encoding)?;
-        let end = lsp::offset(&e.buffer.text, edit.range.end, encoding)?;
-        if end <= primary_start {
-            cursor = cursor.saturating_add_signed(
-                edit.new_text.chars().count() as isize - (end - start) as isize,
-            );
-        } else if start < primary_start {
-            anyhow::bail!("Additional completion edit overlaps the primary edit");
-        }
-    }
-    edits.push(lsp_types::TextEdit {
-        range,
-        new_text: text,
-    });
-    let edits = lsp::ranges(&e.buffer.text, &edits, encoding)?;
-    e.buffer.end_group();
-    e.buffer.begin_group();
-    for (r, t) in edits {
-        e.buffer.replace(r, &t);
-    }
-    e.buffer.end_group();
-    e.buffer.cursor = cursor;
-    e.buffer.snap_cursor();
-    if e.mode == crate::editor::Mode::Insert {
-        e.buffer.begin_group();
-    }
-    e.adopt_completion_pair();
-    if let Some(groups) = snippet_groups {
-        e.snippet = Some(crate::snippet::Session::new(
-            groups,
-            cursor.saturating_sub(insertion_cursor),
-            &e.buffer,
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3752,7 +3685,7 @@ mod tests {
         let mut e = editor("α\nv");
         e.buffer.cursor = 3;
         let before = e.buffer.text.clone();
-        completion(&mut e,json!({"label":"variable","textEdit":{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":1}},"newText":"😀value"},"additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"use x;\n"}]}),Encoding::Utf16).unwrap();
+        apply_completion(&mut e,json!({"label":"variable","textEdit":{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":1}},"newText":"😀value"},"additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"use x;\n"}]}),Encoding::Utf16).unwrap();
         assert_eq!(e.buffer.text.to_string(), "use x;\nα\n😀value");
         assert_eq!(e.buffer.cursor, e.buffer.text.len_chars());
         e.buffer.undo();
@@ -3776,7 +3709,7 @@ mod tests {
         let mut e = editor("v");
         e.buffer.cursor = 1;
         assert!(
-            completion(
+            apply_completion(
                 &mut e,
                 json!({"label":"value","additionalTextEdits":[{"bad":true}]}),
                 Encoding::Utf16
@@ -3908,7 +3841,7 @@ mod completion_pair_tests {
         e.buffer.cursor = 3;
         e.set_mode(Mode::Insert);
         e.type_character('(');
-        completion(&mut e,json!({"label":"foo","textEdit":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"foo($0)"},"insertTextFormat":2}),Encoding::Utf16).unwrap();
+        apply_completion(&mut e,json!({"label":"foo","textEdit":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"foo($0)"},"insertTextFormat":2}),Encoding::Utf16).unwrap();
         assert_eq!(e.buffer.text, "foo()");
         assert_eq!(e.buffer.cursor, 4);
         e.type_character(')');

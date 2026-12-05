@@ -3,9 +3,12 @@
 FilaVim is a native modal code editor built with Rust, GPUI, and Ropey.
 Development takes place on the `main` branch.
 
-For development, start with [AGENTS.md](AGENTS.md) and the active source/ownership
-map in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Verification commands and
-coverage boundaries are in [TESTING.md](TESTING.md).
+Start a change in the [architecture guide](docs/ARCHITECTURE.md), which maps
+editor behavior to its owner and traces input, file jobs and language-service
+results. [AGENTS.md](AGENTS.md) describes contribution conventions. Run
+`pwsh -File scripts/test.ps1 -Mode Fast` for focused development and
+`-Mode Full` for shared editing, async or native changes. The
+[testing guide](docs/TESTING.md) explains feature sets, fixtures and coverage.
 
 Transient application events use transparent top-right toasts with hover-paused
 lifetime lines; command feedback stays in the command bar. See the

@@ -1,6 +1,6 @@
 # Filavim native architecture
 
-This map describes FilaVim on `main`. Start at the
+This map describes the native editor. Start at the
 subsystem responsible for a change, inspect its types and callers, then follow
 only the relevant flow. [AGENTS.md](../AGENTS.md) defines engineering conventions;
 [TESTING.md](TESTING.md) defines verification and coverage limits.
@@ -8,6 +8,9 @@ only the relevant flow. [AGENTS.md](../AGENTS.md) defines engineering convention
 ## Active application boundary
 
 [Cargo.toml](../Cargo.toml) is a single package, not a multi-crate workspace.
+Cargo disables automatic test and example discovery and the root build script.
+Use the manifest's explicit targets when locating coverage. In particular,
+`tests/ide.rs` and the terminal examples are historical sources.
 The default `native` feature enables GPUI **0.2.2** and image decoding. The
 `filavim` binary requires `native`; `gpui-tests`, `test-tools` and `perf` are opt-in.
 [src/lib.rs](../src/lib.rs) and [gui/mod.rs](../src/gui/mod.rs) define the active
@@ -47,7 +50,7 @@ flowchart TD
 | Viewport/shaping | [gui/viewport.rs](../src/gui/viewport.rs), `VisibleLine`: clipped display strings and scalar/byte mapping. `EditorView::prepare` shapes visible rows and reuses compatible cached rows; `paint` draws geometry/decorations. |
 | Cursor | [gui/cursor.rs](../src/gui/cursor.rs) is time-based four-corner simulation; [cursor_view.rs](../src/gui/cursor_view.rs) owns GPUI scheduling/clipping. The root caches editor content separately from cursor frames. No particles. |
 | Language services | [gui/services.rs](../src/gui/services.rs), `Services`: document sync, server selection/runtime instances, pending requests, syntax snapshots, diagnostics and popup state. `update`, `poll`, `request`, `accept` are the main integration points. |
-| Completion | [gui/completion.rs](../src/gui/completion.rs), `Session`/`Source`: context lifetime, provider snapshots, matching and edit rebasing. [completion_context.rs](../src/gui/completion_context.rs) provides conservative local TypeScript type keywords. |
+| Completion | [gui/completion.rs](../src/gui/completion.rs), `Session`/`Source`: context lifetime, provider snapshots, matching, edit rebasing and application of the selected completion as one undo group. [completion_context.rs](../src/gui/completion_context.rs) provides conservative local TypeScript type keywords. |
 | Popup policy/chrome | [gui/popup.rs](../src/gui/popup.rs): headless placement and input routing. [floating.rs](../src/gui/floating.rs): shared GPUI styling/content helpers. The view owns focus, keyboard/mouse dispatch and popup rendering. |
 | Notifications | [gui/toast.rs](../src/gui/toast.rs): controlled-time, bounded lifetime/stack model. [toast_view.rs](../src/gui/toast_view.rs): native translucent overlay, independent entity and single owned animation timer. Services queues application notices; command feedback remains in Editor. |
 | LSP transport | [lsp.rs](../src/lsp.rs), `Client`: process threads, framed JSON-RPC, initialization, synchronization, cancellation, events and shutdown. It never mutates editor state. |
@@ -58,7 +61,19 @@ flowchart TD
 | Git/utilities | [git.rs](../src/git.rs) provides subprocess jobs/results. Native commands in `EditorView` dispatch supported operations and present rows through Services; transport/installation does not own this UI. |
 | Settings/appearance | [config.rs](../src/config.rs): validated native/core settings. [appearance.rs](../src/appearance.rs): theme/background options and persistence; [palette.rs](../src/palette.rs): RGB palettes; [gui/theme.rs](../src/gui/theme.rs): resolved semantic GPUI colors. |
 | Wallpaper/font | [gui/wallpaper.rs](../src/gui/wallpaper.rs) bounds decoding off-thread and retains a reusable GPUI image with stale-load protection. Embedded Agave constants are in `gui/mod.rs`; provenance/notices are in [assets/fonts](../assets/fonts/README.md). |
-| Shared worker primitives | [background.rs](../src/background.rs): replaceable/keyed jobs, cooperative cancellation and wakes. [queue.rs](../src/queue.rs): nonblocking producers plus approximate queue-volume/age metrics; not a capacity-limited queue. |
+| Shared worker primitives | [background.rs](../src/background.rs): replaceable/keyed jobs, cooperative cancellation and wakes. [queue.rs](../src/queue.rs): depth and payload admission limits, terminal delivery and queue metrics. |
+
+Within `Services::poll`, manager changes are applied before syntax results and
+transport events. Prepared workspace edits and language replies are published
+before the deferred completion retry. Preserve that order when changing the
+service loop.
+
+The LSP input queue emits one overload signal when admission first closes. The
+event queue has no overflow callback. Its worker uses `send_terminal` to report
+shutdown even after ordinary events have been rejected.
+
+Document tabs, Git status and LSP preferences use `paths::path_key` for lexical
+lookup. File identity and write-conflict checks belong to `files.rs`.
 
 ## Input, coordinates and rendering
 
@@ -82,9 +97,9 @@ Coordinate units must remain explicit:
   displayed fragment; tabs/control sanitization changes that display string only.
 - GPUI text-input/composition ranges: UTF-16, converted by Model. Pixel positions
   come from shaped text, not byte counts or assumed Unicode widths.
-- LSP positions: the server's negotiated encoding. `lsp.rs` exposes transport/edit
-  conversions; [coordinates.rs](../src/coordinates.rs) supplies journal coordinate
-  bookkeeping used by Buffer. Do not assume these are one unified helper module.
+- LSP positions use the negotiated encoding. [coordinates.rs](../src/coordinates.rs)
+  converts scalar indices to protocol positions for the edit journal and outgoing
+  requests. Incoming edits use `lsp::offset` to validate unit boundaries.
 
 Cursor targets derive from shaped logical positions in window coordinates. The
 cursor entity animates presentation only, including command-line transitions;

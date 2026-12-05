@@ -48,3 +48,10 @@ pub fn display_path(path: &Path) -> String {
         text.strip_prefix("\\\\?\\").unwrap_or(&text).to_owned()
     }
 }
+
+/// Lexical key for document lookup and workspace preferences. Callers that need
+/// filesystem identity must resolve the path before constructing the key.
+pub fn path_key(path: &Path) -> String {
+    let s = display_path(path).replace('\\', "/");
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}

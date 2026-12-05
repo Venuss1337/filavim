@@ -321,10 +321,11 @@ impl Buffer {
             crate::coordinates::Encoding::Utf32,
         ]
         .map(|encoding| crate::coordinates::selection_range(&self.text, range.clone(), encoding));
-        self.last_change = Some((start, range.end, start + text.chars().count()));
-        self.text.remove(range);
+        let inserted_end = start + text.chars().count();
+        self.last_change = Some((start, range.end, inserted_end));
+        self.text.remove(range.clone());
         self.text.insert(start, text);
-        self.cursor = start + text.chars().count();
+        self.cursor = inserted_end;
         let row = self.text.char_to_line(self.cursor);
         edit.new_end_position = tree_sitter::Point::new(
             row,
@@ -333,7 +334,7 @@ impl Buffer {
         self.change_bytes += text.len();
         self.changes.push_back(TextChange {
             revision: self.revision,
-            range: start..self.last_change.unwrap().1,
+            range,
             text: text.into(),
             ranges,
             syntax: edit,

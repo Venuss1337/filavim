@@ -577,7 +577,7 @@ impl Editor {
                         .clone()
                         .filter(|_| {
                             self.buffer.path.as_ref().is_some_and(|p| {
-                                crate::lsp::path_key(p) == crate::lsp::path_key(&path)
+                                crate::paths::path_key(p) == crate::paths::path_key(&path)
                             })
                         })
                         .unwrap_or(crate::files::DiskState::Missing),

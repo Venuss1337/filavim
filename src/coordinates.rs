@@ -1,7 +1,5 @@
-//! Scalar-to-protocol coordinate bookkeeping for Buffer's edit journal.
-//!
-//! Positions use line-relative UTF-8/UTF-16/UTF-32 units. Native LSP response/edit
-//! conversion also exists in `lsp.rs`; GPUI IME conversion belongs to `gui::model`.
+//! Line-relative protocol positions shared by the buffer journal and LSP transport.
+//! GPUI's document-relative IME ranges are converted in `gui::model`.
 use lsp_types::{Position, Range};
 use ropey::Rope;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

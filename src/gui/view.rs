@@ -99,7 +99,6 @@ pub struct EditorView {
     overwrite: Option<crate::files::DiskState>,
     recovery: Option<crate::recovery::Recovery>,
     recovered_sources: std::collections::BTreeMap<u64, PathBuf>,
-    search_request: Option<(bool, Option<(String, bool)>)>,
     search_key: Option<search_refresh::Key>,
     search_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     search_task: Option<Task<()>>,
@@ -226,7 +225,6 @@ impl EditorView {
                 ))
             },
             recovered_sources: Default::default(),
-            search_request: None,
             search_key: None,
             search_generation: Default::default(),
             search_task: None,
@@ -960,7 +958,7 @@ impl EditorView {
                 .buffer
                 .path
                 .as_ref()
-                .is_some_and(|p| crate::lsp::path_key(p) == crate::lsp::path_key(path))
+                .is_some_and(|p| crate::paths::path_key(p) == crate::paths::path_key(path))
         {
             if let Ok(at) = crate::lsp::offset(&self.model.editor.buffer.text, *position, *encoding)
             {
@@ -988,12 +986,18 @@ impl EditorView {
         }
         cx.notify();
     }
-    /// Dispatch side effects, serializing file/search jobs while edits remain possible.
+    /// Dispatch search independently of the serialized file jobs.
     /// Results return to their owning document; reload/search also validate revision.
     fn request(&mut self, mut request: Request, cx: &mut Context<Self>) {
         if matches!(request, Request::Search { .. }) {
-            let action = self.search_request.take().unwrap_or((false, None));
-            self.start_search(request, action, false, cx);
+            self.start_search(
+                request,
+                search_refresh::Intent::Command {
+                    backwards: false,
+                    replacement: None,
+                },
+                cx,
+            );
             return;
         }
         // Reject before changing close/reload intent: a second save must not
@@ -1076,7 +1080,7 @@ impl EditorView {
                     if buffer
                         .path
                         .as_ref()
-                        .is_some_and(|p| crate::lsp::path_key(p) == crate::lsp::path_key(path))
+                        .is_some_and(|p| crate::paths::path_key(p) == crate::paths::path_key(path))
                     {
                         *expected = buffer
                             .disk_state
@@ -1736,19 +1740,22 @@ impl EditorView {
         replacement: Option<(String, bool)>,
         cx: &mut Context<Self>,
     ) {
-        self.search_request = Some((backwards, replacement.clone()));
         let editor = &self.model.editor;
         let start = if backwards || replacement.is_some() || editor.search_ranges.is_empty() {
             editor.buffer.cursor
         } else {
             editor.buffer.next(editor.buffer.cursor)
         };
-        self.request(
+        self.start_search(
             Request::Search {
                 text: editor.buffer.text.clone(),
                 query: editor.last_search.clone(),
                 start,
                 revision: editor.buffer.revision,
+            },
+            search_refresh::Intent::Command {
+                backwards,
+                replacement,
             },
             cx,
         );

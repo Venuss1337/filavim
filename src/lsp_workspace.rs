@@ -1181,7 +1181,18 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
                     flags: u32,
                 ) -> i32;
             }
-            unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) }
+            const AT_FDCWD: i32 = -100;
+            const RENAME_NOREPLACE: u32 = 1;
+            // Both C strings remain alive until the synchronous rename returns.
+            unsafe {
+                renameat2(
+                    AT_FDCWD,
+                    from.as_ptr(),
+                    AT_FDCWD,
+                    to.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            }
         };
         #[cfg(target_os = "macos")]
         let result = {
@@ -1192,7 +1203,9 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
                     flags: u32,
                 ) -> i32;
             }
-            unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 4) }
+            const RENAME_EXCL: u32 = 4;
+            // Both C strings remain alive until the synchronous rename returns.
+            unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) }
         };
         ensure!(
             result == 0,

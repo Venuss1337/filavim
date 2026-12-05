@@ -288,7 +288,7 @@ pub(crate) fn file_identity(file: &File) -> Result<Option<[u64; 2]>> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
     // The file owns this handle for the duration of the call; the API fills the
     // initialized output structure and does not retain either pointer.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {

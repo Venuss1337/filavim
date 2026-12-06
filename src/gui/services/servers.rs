@@ -1,9 +1,13 @@
 //! Runtime selection, process lifetime and document synchronization. Server events are
 //! collected fairly before dispatch, so applying an event cannot change the collection order.
-use super::{
-    Buffer, Choice, Documents, Encoding, Row, ServerPoll, Services, Value, background, json, lsp,
-};
+use super::{Choice, Documents, Row, ServerPoll, Services, responses::ResponseWorker};
 use crate::gui::toast;
+use crate::{
+    background,
+    buffer::Buffer,
+    lsp::{self, Encoding},
+};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -26,9 +30,9 @@ pub struct RuntimeInfo {
     pub stderr: String,
 }
 
-pub(super) struct SyncedDocument {
-    pub(super) uri: String,
-    pub(super) revision: u64,
+struct SyncedDocument {
+    uri: String,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,12 +46,12 @@ pub(super) struct Server {
     pub(super) client: lsp::Client,
     pub(super) ready: bool,
     pub(super) encoding: Encoding,
-    pub(super) documents: BTreeMap<u64, SyncedDocument>,
+    documents: BTreeMap<u64, SyncedDocument>,
     pub(super) stopped: bool,
     pub(super) resolve: bool,
     save_notification: SaveNotification,
     pub(super) id: String,
-    pub(super) root: PathBuf,
+    root: PathBuf,
     config: lsp::ServerConfig,
     pub(super) started: std::time::Instant,
     startup: Option<Duration>,
@@ -138,6 +142,26 @@ impl Server {
                 revision: buffer.revision,
             },
         );
+    }
+
+    pub(super) fn tracks_document(&self, document: u64) -> bool {
+        self.documents.contains_key(&document)
+    }
+
+    /// Match publishDiagnostics against the URI and last revision sent to this process.
+    /// Servers may omit the protocol version.
+    pub(super) fn diagnostic_document(
+        &self,
+        uri: &str,
+        version: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let (&document, synced) = self
+            .documents
+            .iter()
+            .find(|(_, synced)| same_document_uri(&synced.uri, uri))?;
+        version
+            .is_none_or(|version| version == synced.revision)
+            .then_some((document, synced.revision))
     }
 
     pub(super) fn close_document(&mut self, id: u64) {
@@ -305,10 +329,10 @@ impl ServerRuntimes {
         events
     }
 
-    pub(super) fn reap_stopped(&mut self, mut retire: impl FnMut(lsp::Client)) {
+    pub(super) fn reap_stopped(&mut self, worker: &mut ResponseWorker) {
         for client in std::mem::take(&mut self.retired) {
             if client.stopped.load(Ordering::Acquire) {
-                retire(client);
+                worker.retire(client);
             } else {
                 self.retired.push(client);
             }
@@ -548,6 +572,7 @@ impl Services {
     /// Defer completion retries until the caller has published prepared replies.
     pub(super) fn poll_language_servers(&mut self, docs: &mut Documents) -> ServerPoll {
         let mut effects = ServerPoll::default();
+
         for (key, event) in self.runtimes.collect_events() {
             match event {
                 lsp::Event::Ready {
@@ -843,7 +868,7 @@ impl Services {
     pub fn restart(&mut self) {
         self.signature = None;
         if let Some(old) = self.completion.take() {
-            self.retire(old);
+            self.preparation.retire(old);
         }
         for (key, server) in std::mem::take(&mut self.runtimes.active) {
             self.runtimes
@@ -857,9 +882,7 @@ impl Services {
         self.accept_when_ready = None;
         self.diagnostics.retire_reports(&mut self.preparation);
         self.panel = None;
-        if let Some(w) = &mut self.preparation {
-            w.cancel_all();
-        }
+        self.preparation.cancel_all();
         self.epoch += 1;
     }
 
@@ -888,4 +911,12 @@ impl Services {
                 .iter()
                 .all(|s| s.stopped.load(Ordering::Acquire))
     }
+}
+
+pub(super) fn same_document_uri(a: &str, b: &str) -> bool {
+    a == b
+        || match (lsp::path(a), lsp::path(b)) {
+            (Ok(a), Ok(b)) => crate::paths::path_key(&a) == crate::paths::path_key(&b),
+            _ => false,
+        }
 }

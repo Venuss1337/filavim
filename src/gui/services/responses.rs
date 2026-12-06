@@ -1,6 +1,10 @@
 //! Decode bounded LSP payloads on the keyed worker. Publication and freshness checks run on the editor thread.
 use super::analysis::DiagnosticPublication;
-use super::{Choice, Diagnostic, Encoding, Kind, Pending, Row, background, lsp};
+use super::{Choice, Diagnostic, Kind, Row, requests::Pending};
+use crate::{
+    background::{self, KeyedWorker},
+    lsp::{self, Encoding},
+};
 use serde_json::{Value, json};
 
 const MAX_DIAGNOSTICS_PER_RESPONSE: usize = 50_000;
@@ -24,6 +28,45 @@ pub(super) enum Prepared {
         truncated: bool,
     },
     Panel(Pending, Vec<Row>),
+}
+
+/// A single lazy worker coalesces decoding jobs by key and drops retired payloads
+/// off the editor thread. Polling an idle editor never starts it.
+#[derive(Default)]
+pub(super) struct ResponseWorker {
+    worker: Option<KeyedWorker<String, Job, Prepared>>,
+}
+
+impl ResponseWorker {
+    fn worker(&mut self) -> &mut KeyedWorker<String, Job, Prepared> {
+        self.worker.get_or_insert_with(|| KeyedWorker::new(prepare))
+    }
+
+    pub(super) fn submit(&mut self, key: String, job: Job) {
+        self.worker().submit(key, job);
+    }
+
+    pub(super) fn retire<T: Send + 'static>(&mut self, value: T) {
+        self.worker().retire(value);
+    }
+
+    pub(super) fn take_ready(&mut self) -> Vec<Prepared> {
+        const MAX_PREPARED_RESULTS_PER_POLL: usize = 16;
+        let mut ready = Vec::new();
+        if let Some(worker) = &mut self.worker {
+            for _ in 0..MAX_PREPARED_RESULTS_PER_POLL {
+                let Some(result) = worker.poll() else { break };
+                ready.push(result);
+            }
+        }
+        ready
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.cancel_all();
+        }
+    }
 }
 
 pub(super) fn clean(s: &str, limit: usize) -> String {
@@ -249,7 +292,7 @@ fn symbol_rows(value: &Value, encoding: Encoding, rows: &mut Vec<Row>, depth: us
     }
 }
 
-pub(super) fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
+fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
     match job {
         Job::Diagnostics { publication, value } => {
             let source = value.as_array();

@@ -49,7 +49,7 @@ flowchart TD
 | UI coordination | [gui/view.rs](../src/gui/view.rs), `EditorView`: routes focus/keys/commands, dispatches effects, owns service/explorer adapters and visible-row cache. The tool-manager overlay lives in `manager_view.rs`. [view/smoke.rs](../src/gui/view/smoke.rs) exercises the real handlers in explicit native smoke mode. |
 | Viewport/shaping | [gui/viewport.rs](../src/gui/viewport.rs), `VisibleLine`: clipped display strings and scalar/byte mapping. `EditorView::prepare` shapes visible rows and reuses compatible cached rows; `paint` draws geometry/decorations. |
 | Cursor | [gui/cursor.rs](../src/gui/cursor.rs) is time-based four-corner simulation; [cursor_view.rs](../src/gui/cursor_view.rs) owns GPUI scheduling/clipping. The root caches editor content separately from cursor frames. No particles. |
-| Language services | [gui/services.rs](../src/gui/services.rs), `Services`: document sync, server selection/runtime instances, pending requests, syntax snapshots, diagnostics and popup state. `update`, `poll`, `request`, `accept` are the main integration points. |
+| Language services | [gui/services.rs](../src/gui/services.rs) coordinates document updates, worker wakes and publication on the editor thread. The language-service module map below identifies the owners of each step. |
 | Completion | [gui/completion.rs](../src/gui/completion.rs), `Session`/`Source`: context lifetime, provider snapshots, matching, edit rebasing and application of the selected completion as one undo group. [completion_context.rs](../src/gui/completion_context.rs) provides conservative local TypeScript type keywords. |
 | Popup policy/chrome | [gui/popup.rs](../src/gui/popup.rs): headless placement and input routing. [floating.rs](../src/gui/floating.rs): shared GPUI styling/content helpers. The view owns focus, keyboard/mouse dispatch and popup rendering. |
 | Notifications | [gui/toast.rs](../src/gui/toast.rs): controlled-time, bounded lifetime/stack model. [toast_view.rs](../src/gui/toast_view.rs): native translucent overlay, independent entity and single owned animation timer. Services queues application notices; command feedback remains in Editor. |
@@ -150,6 +150,14 @@ flushes pending cleanup before exit. TestWindow fixtures disable automatic acces
 to persistent recovery storage; storage tests use isolated temporary directories.
 
 ### LSP, completion and syntax
+
+| To investigate | Start here |
+|---|---|
+| A server starts, stops or sees an old URI | [servers.rs](../src/gui/services/servers.rs) selects and retires runtimes, rotates event collection, and owns the last URI and revision sent to each process. |
+| A popup arrives late or accepts the wrong candidate | [requests.rs](../src/gui/services/requests.rs) owns pending request identity, cancellation and publication. Follow `publish_provider_candidates` for session reuse and `publish_resolved_candidate` for selection identity. |
+| A response has incorrect rows or ranges | [responses.rs](../src/gui/services/responses.rs) converts wire payloads on one keyed worker. It returns the original request or diagnostic publication identity with the result. |
+| A diagnostic or highlight outlives its document | [analysis.rs](../src/gui/services/analysis.rs) validates diagnostic origin, revision and invalidation epoch, and pairs parser results with the latest requested generation. Rendering and navigation borrow the accepted snapshots. |
+| An edit awaits approval or its server disappears | [services/workspace.rs](../src/gui/services/workspace.rs) owns the approval, cancellation, progress and reply address. It rechecks the initiating instance before execution and delivery. Disk planning and execution belong to [lsp_workspace.rs](../src/lsp_workspace.rs). |
 
 `Services::update` resolves selected tools/project roots and lazily starts compatible
 server instances. The installer resolves executables; `lsp::Client` handles process

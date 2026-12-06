@@ -1,8 +1,10 @@
 //! Editor-side workspace edit lifecycle, from a client or server request through
 //! approval, commit, document reconciliation and the reply to its originating instance.
 //! Disk planning and execution remain in crate::lsp::workspace.
-use super::{BTreeSet, Documents, Encoding, Kind, Ordering, PathBuf, Services, Value, json, lsp};
+use super::{Documents, Kind, Services};
 use crate::buffer::Buffer;
+use crate::lsp::{self, Encoding};
+use serde_json::{Value, json};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize},
@@ -10,6 +12,7 @@ use std::sync::{
 };
 #[cfg(all(test, feature = "gpui-tests"))]
 use std::time::Duration;
+use std::{collections::BTreeSet, path::PathBuf, sync::atomic::Ordering};
 
 pub struct WorkspaceApproval {
     pub token: u64,
@@ -33,7 +36,33 @@ pub(super) struct WorkspaceContext {
 
     reply: Option<WorkspaceReplyTarget>,
     command: Option<(String, Value)>,
-    subscriptions: Vec<(String, std::time::Instant, Value)>,
+    subscriptions: Vec<FileSubscription>,
+}
+
+impl WorkspaceContext {
+    /// Approval covers exactly the original set of named buffers, paths and revisions.
+    fn matches_workspace(&self, root: &std::path::Path, docs: &Documents) -> bool {
+        crate::paths::path_key(&self.root) == crate::paths::path_key(root)
+            && self.documents.iter().all(|d| {
+                docs.get(d.id).is_some_and(|e| {
+                    e.buffer.path.as_ref() == Some(&d.path)
+                        && e.buffer.revision == d.snapshot.revision
+                })
+            })
+            && docs
+                .order
+                .iter()
+                .filter_map(|id| docs.get(*id))
+                .filter(|e| e.buffer.path.is_some())
+                .count()
+                == self.documents.len()
+    }
+}
+
+struct FileSubscription {
+    server_key: String,
+    server_started: std::time::Instant,
+    options: Value,
 }
 
 pub(super) struct FileNotifications {
@@ -67,6 +96,10 @@ pub(super) enum WorkspaceResult {
     ),
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "There is one coordinator per editor. Keeping its single approval inline preserves allocation-free phase transitions."
+)]
 #[derive(Default)]
 enum WorkspacePhase {
     #[default]
@@ -146,10 +179,13 @@ impl WorkspaceEdits {
                     let notifications = context
                         .subscriptions
                         .iter()
-                        .map(|(key, started, options)| FileNotifications {
-                            key: key.clone(),
-                            started: *started,
-                            messages: lsp::workspace::notifications(&outcome, options),
+                        .map(|subscription| FileNotifications {
+                            key: subscription.server_key.clone(),
+                            started: subscription.server_started,
+                            messages: lsp::workspace::notifications(
+                                &outcome,
+                                &subscription.options,
+                            ),
                         })
                         .collect();
                     WorkspaceResult::Committed(context, outcome, notifications)
@@ -346,21 +382,7 @@ impl Services {
         }
 
         let mut approval = self.workspace.take_approval().unwrap();
-        let valid = crate::paths::path_key(&approval.context.root)
-            == crate::paths::path_key(&self.root)
-            && approval.context.documents.iter().all(|d| {
-                docs.get(d.id).is_some_and(|e| {
-                    e.buffer.path.as_ref() == Some(&d.path)
-                        && e.buffer.revision == d.snapshot.revision
-                })
-            })
-            && docs
-                .order
-                .iter()
-                .filter_map(|id| docs.get(*id))
-                .filter(|e| e.buffer.path.is_some())
-                .count()
-                == approval.context.documents.len();
+        let documents_match = approval.context.matches_workspace(&self.root, docs);
         let owner_alive = approval.context.reply.as_ref().is_none_or(|target| {
             self.runtimes
                 .active
@@ -372,7 +394,7 @@ impl Services {
                 })
         });
 
-        if !approved || !valid || !owner_alive || self.file_busy || self.shutting_down {
+        if !approved || !documents_match || !owner_alive || self.file_busy || self.shutting_down {
             let reason = if !approved {
                 "Workspace edit rejected/cancelled by user"
             } else {
@@ -391,12 +413,10 @@ impl Services {
             .runtimes
             .active
             .iter()
-            .map(|(key, server)| {
-                (
-                    key.clone(),
-                    server.started,
-                    server.capabilities["workspace"]["fileOperations"].clone(),
-                )
+            .map(|(key, server)| FileSubscription {
+                server_key: key.clone(),
+                server_started: server.started,
+                options: server.capabilities["workspace"]["fileOperations"].clone(),
             })
             .collect();
         self.workspace.total = approval.plan.steps.len();

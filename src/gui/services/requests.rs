@@ -3,14 +3,15 @@
 //! Completion may reuse a compatible typing session; other panels require the
 //! original document, revision, cursor and mode.
 use super::{
-    Choice, Documents, Encoding, Job, Panel, Row, ServerPoll, ServerRuntimes, Services,
-    completion_row, json, lsp,
+    Choice, Documents, Encoding, Panel, Row, ServerPoll, ServerRuntimes, Services,
+    responses::{Job, completion_row},
 };
 use crate::gui::{
     completion::{self, apply_completion},
     completion_context, popup,
 };
-use serde_json::Value;
+use crate::lsp;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +181,7 @@ impl Services {
                 self.publish_completion(docs);
             }
         } else if let Some(old) = self.completion.take() {
-            self.retire(old);
+            self.preparation.retire(old);
 
             if self
                 .panel
@@ -305,39 +306,9 @@ impl Services {
             }
         }
 
-        let local_key = completion::LOCAL_TYPES;
-
-        if !self.completion.as_ref().is_some_and(|s| s.local_checked) {
-            self.completion
-                .as_mut()
-                .expect("session initialized")
-                .local_checked = true;
-            let rows: Vec<_> = completion_context::keywords(&editor.buffer)
-                .iter()
-                .map(|word| {
-                    completion_row(json!({"label":word,"insertText":word,"kind":14,
-                    "detail":"TypeScript type keyword · local","filavimResolved":true}))
-                })
-                .collect();
-
-            if !rows.is_empty() {
-                self.completion
-                    .as_mut()
-                    .expect("session initialized")
-                    .sources
-                    .insert(
-                        local_key.into(),
-                        completion::Source {
-                            rows,
-                            text: editor.buffer.text.clone(),
-                            revision: editor.buffer.revision,
-                            encoding: Encoding::Utf16,
-                            incomplete: false,
-                            query: String::new(),
-                        },
-                    );
-                self.publish_completion(docs);
-            }
+        let session = self.completion.as_mut().expect("session initialized");
+        if add_local_keywords(session, &editor.buffer) {
+            self.publish_completion(docs);
         }
 
         if manual {
@@ -366,7 +337,7 @@ impl Services {
         for (key, server) in &self.runtimes.active {
             if !server.ready
                 || server.stopped
-                || !server.documents.contains_key(&docs.id())
+                || !server.tracks_document(docs.id())
                 || !supports(&server.capabilities, Kind::Completion)
             {
                 continue;
@@ -598,8 +569,7 @@ impl Services {
                 preferred.as_ref().is_none_or(|preferred| preferred == *key)
                     && server.ready
                     && !server.stopped
-                    && (executing_on_preferred_server
-                        || server.documents.contains_key(&e.document_id))
+                    && (executing_on_preferred_server || server.tracks_document(e.document_id))
                     && supports(&server.capabilities, kind)
             })
             .min_by_key(|(_, server)| (server.id == "ruff") != prefer_ruff)
@@ -733,7 +703,7 @@ impl Services {
                 self.message = Some(error);
                 effects.changed = true;
             } else {
-                self.submit(
+                self.preparation.submit(
                     format!("r:{}:{}:{:?}", p.server, p.document, p.kind),
                     Job::Reply {
                         pending: p,
@@ -742,7 +712,7 @@ impl Services {
                 );
             }
         } else {
-            self.retire(result);
+            self.preparation.retire(result);
         }
     }
 
@@ -824,7 +794,7 @@ impl Services {
             }
             true
         } else {
-            self.retire(rows);
+            self.preparation.retire(rows);
             false
         }
     }
@@ -860,7 +830,7 @@ impl Services {
                     },
                 );
                 if let Some(old) = old {
-                    self.retire(old);
+                    self.preparation.retire(old);
                 }
             }
 
@@ -871,7 +841,7 @@ impl Services {
             }
             true
         } else {
-            self.retire(rows);
+            self.preparation.retire(rows);
             false
         }
     }
@@ -902,7 +872,7 @@ impl Services {
             self.install_information(p.kind, panel);
             true
         } else {
-            self.retire(rows);
+            self.preparation.retire(rows);
             p.kind == Kind::Execute
         }
     }
@@ -1088,7 +1058,7 @@ impl Services {
 
         if self.runtimes.active.values().any(|s| {
             s.ready
-                && s.documents.contains_key(&docs.id())
+                && s.tracks_document(docs.id())
                 && s.capabilities["signatureHelpProvider"]["triggerCharacters"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(&trigger)))
@@ -1107,7 +1077,7 @@ impl Services {
 
         self.accept_when_ready = None;
         if let Some(old) = self.completion.take() {
-            self.retire(old);
+            self.preparation.retire(old);
         }
         let panel = self.panel.take()?;
 
@@ -1233,7 +1203,7 @@ impl Services {
     pub fn dismiss(&mut self) {
         self.signature = None;
         if let Some(old) = self.completion.take() {
-            self.retire(old);
+            self.preparation.retire(old);
         }
         self.accept_when_ready = None;
         self.panel = None;
@@ -1244,6 +1214,41 @@ impl Services {
         self.runtimes
             .active
             .values()
-            .any(|s| s.ready && !s.stopped && s.documents.contains_key(&docs.id()))
+            .any(|s| s.ready && !s.stopped && s.tracks_document(docs.id()))
     }
+}
+
+/// Check the local TypeScript source once per typing session. Its rows can be
+/// displayed immediately, while provider requests are still in flight.
+fn add_local_keywords(session: &mut completion::Session, buffer: &crate::buffer::Buffer) -> bool {
+    if session.local_checked {
+        return false;
+    }
+    session.local_checked = true;
+
+    let rows: Vec<_> = completion_context::keywords(buffer)
+        .iter()
+        .map(|word| {
+            completion_row(json!({
+                "label":word, "insertText":word, "kind":14,
+                "detail":"TypeScript type keyword · local", "filavimResolved":true
+            }))
+        })
+        .collect();
+    if rows.is_empty() {
+        return false;
+    }
+
+    session.sources.insert(
+        completion::LOCAL_TYPES.into(),
+        completion::Source {
+            rows,
+            text: buffer.text.clone(),
+            revision: buffer.revision,
+            encoding: Encoding::Utf16,
+            incomplete: false,
+            query: String::new(),
+        },
+    );
+    true
 }

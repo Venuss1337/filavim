@@ -1,12 +1,17 @@
 //! Editor-thread publication of document analysis. Syntax results identify a parser
 //! generation; diagnostics identify the publishing server, buffer revision and
 //! workspace invalidation epoch.
-use super::{Choice, Documents, Encoding, Job, Row, Services, lsp, same_document_uri};
+use super::{
+    Choice, Documents, Encoding, Row, Services,
+    responses::{Job, ResponseWorker},
+};
+use crate::lsp;
 use crate::syntax::{self, Highlight, SyntaxService};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// Parser output for one document revision. Highlight ranges are UTF-8 bytes.
 pub struct SyntaxSnapshot {
     pub revision: u64,
     pub highlights: Vec<Highlight>,
@@ -18,6 +23,7 @@ pub(super) struct DocumentSyntax {
     snapshots: BTreeMap<u64, SyntaxSnapshot>,
     requests: BTreeMap<u64, SyntaxRequest>,
 }
+
 struct SyntaxRequest {
     revision: u64,
     generation: u64,
@@ -25,26 +31,21 @@ struct SyntaxRequest {
 }
 
 impl DocumentSyntax {
-    pub(super) fn snapshot(&self, document: u64) -> Option<&SyntaxSnapshot> {
-        self.snapshots.get(&document)
-    }
-
     pub(super) fn retain_documents(&mut self, live: &BTreeSet<u64>) {
         self.snapshots.retain(|id, _| live.contains(id));
         self.requests.retain(|id, _| live.contains(id));
-    }
-
-    pub(super) fn retain_worker_documents(&self, live: &BTreeSet<u64>) {
-        if let Some(worker) = &self.worker {
-            worker.retain_documents(live);
-        }
     }
 
     pub(super) fn invalidate(&mut self, document: u64) {
         self.requests.remove(&document);
         self.snapshots.remove(&document);
     }
-    pub(super) fn schedule(&mut self, editor: &crate::editor::Editor) {
+
+    pub(super) fn schedule(&mut self, editor: &crate::editor::Editor, live: &BTreeSet<u64>) {
+        if let Some(worker) = &self.worker {
+            worker.retain_documents(live);
+        }
+
         let id = editor.document_id;
         let buffer = &editor.buffer;
 
@@ -82,6 +83,7 @@ impl DocumentSyntax {
             },
         );
     }
+
     pub(super) fn poll(&mut self, docs: &Documents, epoch: &mut u64) -> bool {
         let mut changed = false;
 
@@ -108,6 +110,7 @@ impl DocumentSyntax {
 
         changed
     }
+
     pub fn highlights(
         &self,
         e: &crate::editor::Editor,
@@ -123,6 +126,7 @@ impl DocumentSyntax {
 
         syntax::project_highlights(&snapshot.highlights, &changes, range)
     }
+
     pub fn pairing_token(&self, docs: &Documents) -> Option<syntax::Token> {
         let e = &docs.editor;
         let snapshot = self.snapshots.get(&docs.id())?;
@@ -155,11 +159,13 @@ struct DiagnosticSource {
     document: u64,
 }
 
-pub(super) struct StoredDiagnostics {
+struct StoredDiagnostics {
     pub revision: u64,
     pub encoding: Encoding,
     pub items: Vec<Diagnostic>,
 }
+
+/// Borrowed diagnostics from one server for one synchronized buffer revision.
 pub struct DiagnosticReport<'a> {
     pub document: u64,
     pub revision: u64,
@@ -179,14 +185,14 @@ impl DiagnosticStore {
         self.epochs.get(&document).copied().unwrap_or(0)
     }
 
-    pub(super) fn remove_closed(
-        &mut self,
-        live: &BTreeSet<u64>,
-    ) -> impl Iterator<Item = StoredDiagnostics> {
+    pub(super) fn retain_documents(&mut self, live: &BTreeSet<u64>, worker: &mut ResponseWorker) {
         self.epochs.retain(|id, _| live.contains(id));
-        self.reports
+        for (_, report) in self
+            .reports
             .extract_if(.., |source, _| !live.contains(&source.document))
-            .map(|(_, report)| report)
+        {
+            worker.retire(report);
+        }
     }
 
     pub(super) fn remove_server(&mut self, server: &str) {
@@ -201,17 +207,13 @@ impl DiagnosticStore {
             .retain(|source, _| !affected.contains(&source.document));
     }
 
-    pub(super) fn retire_reports(
-        &mut self,
-        worker: &mut Option<super::KeyedWorker<String, Job, super::Prepared>>,
-    ) {
-        let old = std::mem::take(&mut self.reports);
-        if !old.is_empty() {
-            worker
-                .get_or_insert_with(|| super::KeyedWorker::new(super::prepare))
-                .retire(old);
+    pub(super) fn retire_reports(&mut self, worker: &mut ResponseWorker) {
+        let reports = std::mem::take(&mut self.reports);
+        if !reports.is_empty() {
+            worker.retire(reports);
         }
     }
+
     fn reports(&self) -> impl Iterator<Item = DiagnosticReport<'_>> {
         self.reports
             .iter()
@@ -226,8 +228,9 @@ impl DiagnosticStore {
 }
 
 impl Services {
+    /// Latest accepted parse. Use `highlights` to project it through edits for painting.
     pub fn syntax_snapshot(&self, document: u64) -> Option<&SyntaxSnapshot> {
-        self.syntax.snapshot(document)
+        self.syntax.snapshots.get(&document)
     }
 
     pub fn highlights(
@@ -242,6 +245,7 @@ impl Services {
         self.syntax.pairing_token(docs)
     }
 
+    /// Includes older revisions while fresh results are in flight.
     pub fn diagnostic_reports(&self) -> impl Iterator<Item = DiagnosticReport<'_>> {
         self.diagnostics.reports()
     }
@@ -254,6 +258,7 @@ impl Services {
         self.diagnostic_reports()
             .filter(move |report| report.document == document && report.revision == revision)
     }
+
     pub fn navigate_diagnostic(&mut self, docs: &mut Documents, backwards: bool) {
         let text = &docs.editor.buffer.text;
         let mut positions: Vec<_> = self
@@ -376,17 +381,11 @@ pub(super) struct DiagnosticPublication {
 impl Services {
     pub(super) fn receive_diagnostics(&mut self, key: &str, mut params: Value) {
         let uri = params["uri"].as_str().unwrap_or("");
-        let s = &self.runtimes.active[key];
-
-        if let Some((&document, synced)) = s
-            .documents
-            .iter()
-            .find(|(_, synced)| same_document_uri(&synced.uri, uri))
-            && params["version"]
-                .as_u64()
-                .is_none_or(|v| v == synced.revision)
+        let server = &self.runtimes.active[key];
+        if let Some((document, revision)) =
+            server.diagnostic_document(uri, params["version"].as_u64())
         {
-            self.submit(
+            self.preparation.submit(
                 format!("d:{key}:{document}"),
                 Job::Diagnostics {
                     publication: DiagnosticPublication {
@@ -394,10 +393,10 @@ impl Services {
                             server: key.to_owned(),
                             document,
                         },
-                        server_started: Some(s.started),
+                        server_started: Some(server.started),
                         epoch: self.diagnostics.epoch(document),
-                        revision: synced.revision,
-                        encoding: s.encoding,
+                        revision,
+                        encoding: server.encoding,
                     },
                     value: params["diagnostics"].take(),
                 },
@@ -424,7 +423,7 @@ impl Services {
                 .get(source.document)
                 .is_none_or(|editor| editor.buffer.revision != publication.revision)
         {
-            self.retire(items);
+            self.preparation.retire(items);
             return false;
         }
 
@@ -434,7 +433,7 @@ impl Services {
             items,
         };
         if let Some(previous) = self.diagnostics.reports.insert(source, report) {
-            self.retire(previous);
+            self.preparation.retire(previous);
         }
         if truncated {
             self.notification(
@@ -528,7 +527,7 @@ mod replay_benchmark {
 
             if loaded {
                 let diagnostic = json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"synthetic diagnostic","severity":1});
-                services.submit(
+                services.preparation.submit(
                     "stress".into(),
                     Job::Diagnostics {
                         publication: DiagnosticPublication {

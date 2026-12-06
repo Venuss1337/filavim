@@ -18,7 +18,7 @@ declarations to determine whether a source file is active in this frontend.
 - `src/gui/model.rs`, `documents.rs`: per-document input/IME state and tab ownership.
 - `src/gui/view.rs`: input routing, commands, effect dispatch, viewport/layout glue.
   `src/gui/view/smoke.rs` contains the explicit native smoke scenarios.
-- `src/gui/services.rs`, `completion.rs`: syntax/LSP orchestration and completion sessions.
+- `src/gui/services.rs` orders editor updates and worker wakes. Its `services/` modules own server synchronization, request tracking, response decoding, document analysis and workspace approval. `src/gui/completion.rs` owns reusable typing sessions and edit rebasing.
 - `src/gui/toast.rs`, `toast_view.rs`: notification lifetimes and independent native
   overlay. Keep application notices separate from Editor's command-feedback channel.
 - `src/lsp.rs`, `lsp_catalog.rs`, `lsp_manager.rs`: transport, curated tools and installation.

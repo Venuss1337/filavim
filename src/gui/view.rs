@@ -29,6 +29,11 @@ struct CompletionPosition {
     cursor_char: usize,
 }
 
+struct ReloadTarget {
+    document_id: u64,
+    expected_revision: u64,
+}
+
 struct NavigationTarget {
     path: PathBuf,
     position: lsp_types::Position,
@@ -67,7 +72,7 @@ struct Row {
     number: ShapedLine,
     active_number: ShapedLine,
     origin: Point<Pixels>,
-    search: Vec<(usize, usize)>,
+    search_bytes: Vec<Range<usize>>,
 }
 
 struct Cache {
@@ -112,6 +117,7 @@ pub struct EditorView {
     busy: bool,
     prompt: bool,
     dragging: bool,
+    // Wheel events can move less than one row or column. Carry the remainder to the next event.
     scroll_y: f32,
     scroll_x: f32,
 
@@ -150,7 +156,7 @@ pub struct EditorView {
     quit_window: Option<WindowHandle<super::application::NativeWindow>>,
 
     destination: Option<NavigationTarget>,
-    reload: Option<(u64, u64)>,
+    reload: Option<ReloadTarget>,
 
     tool_busy: bool,
     typed_character: Option<char>,
@@ -690,8 +696,11 @@ impl EditorView {
                 buffer.disk_state = Some(disk_state);
                 buffer.indentation = indentation;
 
-                if let Some((id, revision)) = self.reload.take() {
-                    if let Err(error) = self.model.reload(id, revision, buffer) {
+                if let Some(target) = self.reload.take() {
+                    if let Err(error) =
+                        self.model
+                            .reload(target.document_id, target.expected_revision, buffer)
+                    {
                         self.model.editor.notify(error.to_string(), true);
                     }
                 } else if let Err(error) = self.model.add(buffer, true) {
@@ -973,7 +982,7 @@ impl EditorView {
         }
     }
 
-    fn answer_close(&mut self, answer: usize, cx: &mut Context<Self>) {
+    fn answer_confirmation(&mut self, answer: usize, cx: &mut Context<Self>) {
         let Some(confirm) = self.confirmation.take() else {
             return;
         };
@@ -1034,7 +1043,10 @@ impl EditorView {
             } else {
                 match answer {
                     0 => {
-                        self.reload = Some((confirm.document, confirm.revision));
+                        self.reload = Some(ReloadTarget {
+                            document_id: confirm.document,
+                            expected_revision: confirm.revision,
+                        });
                         self.request(
                             Request::Open {
                                 path,
@@ -1121,7 +1133,7 @@ impl EditorView {
         self.tool_busy = true;
         let appearance =
             key.starts_with("theme.") || key == "theme_name" || key.starts_with("background.");
-        let visual_only =
+        let keeps_language_services =
             appearance || key.starts_with("cursor.") || key.starts_with("completion.");
         let task = cx.background_executor().spawn(async move {
             crate::setup::save_setting(&crate::config::Config::path(), &key, &value)
@@ -1148,7 +1160,7 @@ impl EditorView {
                             });
                         }
 
-                        if !visual_only {
+                        if !keeps_language_services {
                             v.cache = None;
                             v.services.restart();
                         }
@@ -1706,7 +1718,10 @@ impl EditorView {
             "LspRestart" => self.services.restart(),
             "e!" if arg.is_empty() => {
                 if let Some(path) = self.model.editor.buffer.path.clone() {
-                    self.reload = Some((self.model.id(), self.model.editor.buffer.revision));
+                    self.reload = Some(ReloadTarget {
+                        document_id: self.model.id(),
+                        expected_revision: self.model.editor.buffer.revision,
+                    });
                     self.request(
                         Request::Open {
                             path,
@@ -1798,10 +1813,10 @@ impl EditorView {
         }
 
         match k.key.as_str() {
-            "escape" => self.answer_close(cancel_choice, cx),
+            "escape" => self.answer_confirmation(cancel_choice, cx),
             "enter" => {
                 let selected = confirmation.selected;
-                self.answer_close(selected, cx);
+                self.answer_confirmation(selected, cx);
             }
             "left" | "up" => {
                 confirmation.selected = (confirmation.selected + choices - 1) % choices
@@ -2246,18 +2261,21 @@ impl EditorView {
         }
         self.scroll_y -= y / self.line_height();
         self.scroll_x -= x / f32::from(self.cell).max(1.);
-        let dy = self.scroll_y.trunc() as isize;
-        let dx = self.scroll_x.trunc() as isize;
-        self.scroll_y -= dy as f32;
-        self.scroll_x -= dx as f32;
+        let whole_rows = self.scroll_y.trunc() as isize;
+        let whole_columns = self.scroll_x.trunc() as isize;
+        self.scroll_y -= whole_rows as f32;
+        self.scroll_x -= whole_columns as f32;
 
-        if dx != 0 || dy != 0 {
+        if whole_columns != 0 || whole_rows != 0 {
             let editor = &mut self.model.editor;
             editor.top = editor
                 .top
-                .saturating_add_signed(dy)
+                .saturating_add_signed(whole_rows)
                 .min(editor.buffer.text.len_lines().saturating_sub(1));
-            editor.left = editor.left.saturating_add_signed(dx).min(10_000_000);
+            editor.left = editor
+                .left
+                .saturating_add_signed(whole_columns)
+                .min(10_000_000);
             self.follow_cursor = false;
             cx.notify();
         }
@@ -2363,7 +2381,7 @@ impl EditorView {
                 let byte_range = editor.buffer.text.char_to_byte(source.start)
                     ..editor.buffer.text.char_to_byte(source.end);
                 let spans = self.services.highlights(editor, byte_range);
-                let search = if editor.search_projected_revision == editor.buffer.revision {
+                let search_bytes = if editor.search_projected_revision == editor.buffer.revision {
                     let first = editor
                         .search_ranges
                         .partition_point(|r| r.end < source.start);
@@ -2371,17 +2389,16 @@ impl EditorView {
                         .iter()
                         .take_while(|r| r.start <= source.end)
                         .map(|r| {
-                            (
-                                source.byte_for_char(r.start.max(source.start)),
-                                source.byte_for_char(r.end.min(source.end)),
-                            )
+                            let start = source.byte_for_char(r.start.max(source.start));
+                            let end = source.byte_for_char(r.end.min(source.end));
+                            start..end
                         })
                         .collect()
                 } else {
                     Vec::new()
                 };
 
-                let runs = syntax_runs(&source, &editor.buffer, &spans, &search, &self.theme);
+                let runs = syntax_runs(&source, &editor.buffer, &spans, &search_bytes, &self.theme);
                 let shaped = window.text_system().shape_line(
                     source.text.clone().into(),
                     px(editor.config.font_size),
@@ -2402,7 +2419,7 @@ impl EditorView {
                     self.theme.accent,
                 );
                 lines.push(Row {
-                    search,
+                    search_bytes,
                     source,
                     shape: shaped,
                     number,
@@ -2937,7 +2954,7 @@ impl EditorView {
                         MouseButton::Left,
                         cx.listener(move |v, _, _, cx| {
                             cx.stop_propagation();
-                            v.answer_close(i, cx);
+                            v.answer_confirmation(i, cx);
                         }),
                     )
                     .into_any_element()
@@ -3388,15 +3405,15 @@ impl EditorView {
                     && (row.source.start..=row.source.end).contains(&cursor))
                 .then(|| row.source.byte_for_char(cursor));
 
-                for &(start, end) in &row.search {
-                    let left = row.shape.x_for_index(start);
-                    let right = row.shape.x_for_index(end);
+                for range in &row.search_bytes {
+                    let left = row.shape.x_for_index(range.start);
+                    let right = row.shape.x_for_index(range.end);
                     window.paint_quad(fill(
                         Bounds::new(
                             point(row.origin.x + left, row.origin.y),
                             size((right - left).max(px(1.)), px(self.line_height())),
                         ),
-                        if active_match_byte == Some(start) {
+                        if active_match_byte == Some(range.start) {
                             self.theme.selection
                         } else {
                             self.theme.search
@@ -3523,7 +3540,7 @@ fn syntax_runs(
     source: &VisibleLine,
     buffer: &crate::buffer::Buffer,
     spans: &[crate::syntax::Highlight],
-    search: &[(usize, usize)],
+    search_bytes: &[Range<usize>],
     theme: &Theme,
 ) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = Vec::new();
@@ -3553,7 +3570,7 @@ fn syntax_runs(
             },
             |token| theme.token(token),
         );
-        if search.iter().any(|&(a, b)| start >= a && start < b) {
+        if search_bytes.iter().any(|range| range.contains(&start)) {
             color = theme.search_text;
         }
         let mut run_font = font(FONT_FAMILY);

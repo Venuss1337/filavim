@@ -21,7 +21,7 @@ pub(super) struct ManagerUi {
     query: String,
     selected: usize,
     filter: Filter,
-    workspace: bool,
+    workspace_scope: bool,
     confirmation: Option<Operation>,
     scroll: ScrollHandle,
 }
@@ -54,7 +54,7 @@ impl EditorView {
     pub(super) fn open_manager(&mut self, cx: &mut Context<Self>) {
         self.dismiss_popup();
         self.manager_ui.open = true;
-        self.manager_ui.workspace = true;
+        self.manager_ui.workspace_scope = true;
 
         let paths = self
             .model
@@ -184,7 +184,7 @@ impl EditorView {
         }
 
         if matches!(action, Action::Scope) {
-            self.manager_ui.workspace = !self.manager_ui.workspace;
+            self.manager_ui.workspace_scope = !self.manager_ui.workspace_scope;
             cx.notify();
             return;
         }
@@ -213,12 +213,12 @@ impl EditorView {
             Action::Master if !self.model.editor.config.lsp.enabled => {
                 self.setting("lsp.enabled".into(), "true".into(), cx);
                 Some(Operation::Configure {
-                    workspace: self.manager_ui.workspace,
+                    workspace: self.manager_ui.workspace_scope,
                     change: Change::All(false),
                 })
             }
             Action::Master => Some(Operation::Configure {
-                workspace: self.manager_ui.workspace,
+                workspace: self.manager_ui.workspace_scope,
                 change: Change::All(self.services.manager.preferences().all_disabled != Some(true)),
             }),
             Action::Confirm => self.manager_ui.confirmation.take(),
@@ -265,12 +265,12 @@ impl EditorView {
                         };
 
                         Some(Operation::Configure {
-                            workspace: self.manager_ui.workspace,
+                            workspace: self.manager_ui.workspace_scope,
                             change,
                         })
                     }
                     Action::Select => Some(Operation::Configure {
-                        workspace: self.manager_ui.workspace,
+                        workspace: self.manager_ui.workspace_scope,
                         change: Change::Select(id),
                     }),
                     Action::Start | Action::Restart | Action::Stop => {
@@ -289,7 +289,7 @@ impl EditorView {
                             multiple: false,
                             prompt: Some("Choose language-server executable".into()),
                         });
-                        let local = self.manager_ui.workspace;
+                        let local = self.manager_ui.workspace_scope;
                         cx.spawn(async move |view, cx| {
                             if let Ok(Ok(Some(paths))) = paths.await
                                 && let Some(path) = paths.into_iter().next()
@@ -383,7 +383,7 @@ impl EditorView {
                 .get(entry.id)
                 .cloned()
                 .unwrap_or_default();
-            let installed = status.launch.is_some();
+            let can_launch = status.launch.is_some() && !busy;
             let previous = self.services.manager.snapshot.store.previous.get(entry.id);
             let mut actions = div()
                 .flex()
@@ -550,18 +550,12 @@ impl EditorView {
                     .mt(px(10.))
                     .flex()
                     .gap(px(6.))
-                    .child(self.manager_button(
-                        "lsp-start",
-                        "Start",
-                        Action::Start,
-                        installed && !busy,
-                        cx,
-                    ))
+                    .child(self.manager_button("lsp-start", "Start", Action::Start, can_launch, cx))
                     .child(self.manager_button(
                         "lsp-restart",
                         "Restart",
                         Action::Restart,
-                        installed && !busy,
+                        can_launch,
                         cx,
                     ))
                     .child(self.manager_button("lsp-stop", "Stop", Action::Stop, !busy, cx)),
@@ -811,7 +805,7 @@ impl EditorView {
                     ))
                     .child(self.manager_button(
                         "lsp-scope",
-                        if self.manager_ui.workspace {
+                        if self.manager_ui.workspace_scope {
                             "Scope: workspace"
                         } else {
                             "Scope: global"

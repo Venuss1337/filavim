@@ -374,12 +374,12 @@ fn language_ecosystems_acceptance() {
 
     std::fs::write(
         root.join("tsconfig.json"),
-        r#"{"compilerOptions":{"strict":true},"files":["main.ts"]}"#,
+        r#"{"compilerOptions":{"strict":true,"jsx":"preserve"},"include":["*.ts","*.tsx"]}"#,
     )
     .unwrap();
     std::fs::write(
         root.join("eslint.config.cjs"),
-        "module.exports = [{ files: ['**/*.ts'], rules: { semi: ['error', 'always'] } }];\n",
+        "module.exports = [{ files: ['**/*.ts', '**/*.tsx'], languageOptions: { parser: require('@typescript-eslint/parser') }, rules: { semi: ['error', 'always'] } }];\n",
     )
     .unwrap();
     let ts =
@@ -398,7 +398,16 @@ fn language_ecosystems_acceptance() {
     assert!(editor.services.runtime("eslint").is_empty());
     eprintln!("REAL ESLint: missing project dependency surfaced in manager");
 
-    project_dependencies(&data, &root, &["eslint@9.39.1", "tailwindcss@3.4.19"]);
+    project_dependencies(
+        &data,
+        &root,
+        &[
+            "eslint@9.39.1",
+            "@typescript-eslint/parser@8.48.1",
+            "typescript@5.9.3",
+            "tailwindcss@3.4.19",
+        ],
+    );
     std::fs::write(
         root.join("tailwind.config.cjs"),
         "module.exports = { content: ['./*.html'], theme: { extend: {} }, plugins: [] };\n",
@@ -465,6 +474,35 @@ fn language_ecosystems_acceptance() {
     assert_eq!(editor.documents.editor.buffer.text.to_string(), ts);
     eprintln!(
         "REAL ESLint: applied and undid quick fix, isolated diagnostic clearing/stop/restart, retained TS completion"
+    );
+
+    let tsx = "const title: string = 'example'\nconst wrong: string = 42;\nexport const view = <section>{title}</section>;\n";
+    editor.open("sample.tsx", tsx, tsx.find('\n').unwrap(), Mode::Normal);
+    editor.services.control("eslint", true, true);
+    editor.ready("eslint");
+    editor.wait("TSX diagnostics from ESLint and TypeScript", |fixture| {
+        fixture.diagnostic("eslint", "Missing semicolon")
+            && fixture.diagnostic("typescript-language-server", "not assignable")
+    });
+    editor.request(Kind::Actions);
+    editor.select(Kind::Actions, |row| {
+        row.label.to_lowercase().contains("semi")
+            && matches!(&row.choice, Choice::Action(action) if action.server.starts_with("eslint@"))
+    });
+    editor.accept_edit();
+    assert!(
+        editor
+            .documents
+            .editor
+            .buffer
+            .text
+            .to_string()
+            .starts_with("const title: string = 'example';")
+    );
+    assert!(editor.documents.editor.buffer.undo());
+    assert_eq!(editor.documents.editor.buffer.text.to_string(), tsx);
+    eprintln!(
+        "REAL ESLint TSX: TypeScript parser 8.48.1, JSX and types parsed, fix accepted and undone"
     );
 
     let html = "<div class=\"flex-co\"></div>";

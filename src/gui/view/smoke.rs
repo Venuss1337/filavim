@@ -315,6 +315,18 @@ impl EditorView {
     ) -> anyhow::Result<u8> {
         use crate::gui::services::Kind;
 
+        if self
+            .model
+            .editor
+            .buffer
+            .path
+            .as_deref()
+            .and_then(crate::lsp::language)
+            == Some("html")
+        {
+            return self.html_lsp_smoke_step(stage, window, cx);
+        }
+
         match stage {
             0 => {
                 let manager = &mut self.services.manager;
@@ -520,6 +532,94 @@ impl EditorView {
             }
             8 => Ok(if self.services.stopped() { 9 } else { 8 }),
             _ => Ok(9),
+        }
+    }
+
+    fn html_lsp_smoke_step(
+        &mut self,
+        stage: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<u8> {
+        use crate::{gui::services::Kind, lsp_manager::Operation};
+
+        match stage {
+            0 => {
+                let manager = &mut self.services.manager;
+                anyhow::ensure!(
+                    manager.error.is_none(),
+                    "HTML smoke manager: {:?}",
+                    manager.error
+                );
+                if self.files.has_pending_job() || !manager.loaded || manager.busy {
+                    return Ok(0);
+                }
+                if !manager
+                    .snapshot
+                    .statuses
+                    .get("html-language-server")
+                    .is_some_and(|status| status.managed)
+                {
+                    manager.submit(Operation::Install("html-language-server".into()));
+                    return Ok(0);
+                }
+                if !manager.snapshot.trusted {
+                    manager.submit(Operation::TrustWorkspace(true));
+                    return Ok(0);
+                }
+                if !self.services.completion_ready(&self.model) {
+                    return Ok(0);
+                }
+                let buffer = &mut self.model.editor.buffer;
+                anyhow::ensure!(
+                    buffer.text == "<but",
+                    "HTML smoke fixture must contain <but"
+                );
+                buffer.cursor = buffer.text.len_chars();
+                self.model.editor.set_mode(Mode::Insert);
+                anyhow::ensure!(
+                    self.input_enabled(),
+                    "HTML smoke fixture could not accept input"
+                );
+                self.reconcile_editor_state(cx);
+                self.press_smoke_key("ctrl-space", window, cx)?;
+                window.refresh();
+                Ok(1)
+            }
+            1 => {
+                if let Some(panel) = &mut self.services.panel
+                    && panel.kind == Kind::Completion
+                    && let Some(index) = panel
+                        .rows
+                        .iter()
+                        .position(|row| row.label.starts_with("button"))
+                {
+                    panel.selected = index;
+                    self.services.selection_changed(&self.model);
+                    cx.notify();
+                    return Ok(2);
+                }
+                Ok(1)
+            }
+            2 => {
+                if self.popup.bounds.is_empty() || self.services.panel.is_none() {
+                    window.refresh();
+                    return Ok(2);
+                }
+                self.press_smoke_key("enter", window, cx)?;
+                Ok(3)
+            }
+            _ if self
+                .model
+                .editor
+                .buffer
+                .text
+                .to_string()
+                .starts_with("<button") =>
+            {
+                Ok(9)
+            }
+            _ => Ok(3),
         }
     }
 

@@ -171,6 +171,11 @@ to persistent recovery storage; storage tests use isolated temporary directories
 server instances. The installer resolves executables; `lsp::Client` handles process
 startup/initialize and emits readiness/capability events. Opening/editing/saving/
 closing documents schedules protocol synchronization. No service wait belongs in paint.
+Companion selection checks project markers on the manager worker. A synchronized
+document can belong to multiple runtimes. Push diagnostics and bounded,
+revision-tagged diagnostic pulls converge in the same per-producer store.
+Code action replies share a picker and carry their own server and position
+encoding through resolution and application.
 
 The manager gates both executable discovery and activation on project trust.
 The worker verifies the approved directory identity and resolves contained document

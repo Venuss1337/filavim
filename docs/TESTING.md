@@ -17,8 +17,26 @@ revision-current diagnostics, advertised navigation and editing, and Stop/restar
 through editor services. It also checks selected real code actions, interrupted
 staging and Node repair, and runtime cleanup after lease release. It retries
 navigation during upstream indexing/content-modified replies.
+
+The ecosystem fixtures use the same editor services and wait on worker events.
+Run with Go on PATH for full acceptance. The second fixture requires a separate
+process with Go omitted from PATH. On an interactive Windows desktop, the HTML
+smoke opens a GPUI window, installs the shared package in temporary storage,
+renders a real completion popup and accepts `button` through the Enter handler.
+
+```powershell
+cargo test --locked --no-default-features --lib language_ecosystems_acceptance -- --ignored --nocapture --test-threads=1
+cargo test --locked --no-default-features --lib missing_go_toolchain_acceptance -- --ignored --nocapture --test-threads=1
+# Use an isolated directory and an HTML fixture containing exactly <but
+filavim --lsp-smoke-test <report-path> <fixture-path>
+```
+
+By default acceptance downloads into temporary storage. Set
+`FILAVIM_ECOSYSTEM_TOOLS` to an isolated fixture directory to reuse receipts while
+debugging server operations.
+
 Local downloader fixtures use a test-only loopback policy; production only accepts
-the curated HTTPS origins. No OS desktop is controlled by these tests.
+the curated HTTPS origins. The Cargo acceptance fixtures run without a desktop.
 
 Use standard Cargo tests and the existing GPUI TestPlatform. No custom test
 framework, external language server, paid service, or desktop session is needed.

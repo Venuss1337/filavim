@@ -90,12 +90,14 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
 
 pub fn smoke_lsp(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
     let mut config = crate::config::Config::default();
-    config.lsp.servers.retain(|s| s.name == "rust");
-    config.lsp.servers[0].initialization_options = serde_json::json!({
-        "checkOnSave": false,
-        "cargo": {"buildScripts": {"enable": false}},
-        "procMacro": {"enable": false}
-    });
+    if crate::lsp::language(&path) != Some("html") {
+        config.lsp.servers.retain(|s| s.name == "rust");
+        config.lsp.servers[0].initialization_options = serde_json::json!({
+            "checkOnSave": false,
+            "cargo": {"buildScripts": {"enable": false}},
+            "procMacro": {"enable": false}
+        });
+    }
     let tools = tempfile::tempdir()?;
     run_inner(
         Some(path),

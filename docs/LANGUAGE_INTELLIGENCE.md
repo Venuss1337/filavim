@@ -42,6 +42,50 @@ Explicit primary and custom executable preferences are preserved. An explicitly
 configured custom primary takes precedence over the new defaults. Ruff remains
 complementary; two primary servers are not deliberately activated together.
 
+## Additional integrations
+
+| Tool | Documents | Managed distribution and launch |
+|---|---|---|
+| HTML Language Server | `.html`, `.htm` | `vscode-langservers-extracted`, `vscode-html-language-server --stdio` |
+| CSS Language Server | `.css`, `.scss`, `.less` | Same npm package, `vscode-css-language-server --stdio`. The client sends `css`, `scss`, or `less` as appropriate. |
+| ESLint | JavaScript, TypeScript, JSX, TSX, including module extensions | Same npm package, `vscode-eslint-language-server --stdio`. Requires a project ESLint config and a project-local `eslint` installation. |
+| Tailwind CSS | HTML, CSS dialects, JavaScript, TypeScript, JSX and TSX | Official `@tailwindcss/language-server`, `tailwindcss-language-server --stdio`. |
+| YAML Language Server | `.yaml`, `.yml` | Red Hat `yaml-language-server --stdio`. Use a `# yaml-language-server: $schema=…` modeline or `yaml.schemas` for local schemas. |
+| Tombi | `.toml` | Official `tombi lsp` ZIP/tar.gz binaries with GitHub asset SHA-256. |
+| Lua Language Server | `.lua` | Official LuaLS ZIP/tar.gz release with GitHub asset SHA-256. Runs stdio by default and needs its bundled resources. |
+| gopls | `.go` | Go's official module source. The installer builds the selected stable version in a temporary directory with the public Go proxy and checksum database. Runs `gopls serve`. |
+
+The npm entries use the existing Node runtime (Node 22.22.2 or newer under the
+current policy). Tombi and gopls are offered on Windows, macOS and Linux on x64
+and arm64. LuaLS ships x64 and arm64 assets for macOS and Linux and an x64
+Windows asset in the curated matrix. Tombi's Linux assets use musl. Installing
+gopls requires a Go toolchain on PATH that can build the selected release
+(Go 1.27 or newer for gopls v0.24.0). Go must also be on PATH when gopls loads a
+module. The manager reports the missing toolchain and preserves any installed
+receipt. It leaves Go installation and updates to the user.
+
+HTML, CSS, and ESLint keep separate executable identities, Enable/Stop controls,
+and settings. Installing any of the three prepares a single package generation
+and probes each executable. Update, rollback, repair and uninstall operate on
+that shared package.
+
+Companions require workspace trust. For a supported document, the manager
+looks for the nearest matching project within the approved workspace. ESLint
+recognizes `eslint.config.*`, `.eslintrc*`, and the `eslintConfig` field in
+`package.json`. A missing `node_modules/eslint` dependency is reported in
+Language Tools. Install the dependency with the project's package manager
+and refresh the manager. TypeScript syntax requires the project's ESLint
+parser or plugin configuration. Configurations relying on Yarn Plug'n'Play
+without `node_modules` are outside the current ESLint discovery path.
+
+Tailwind starts for a `tailwind.config.*` file or a `tailwindcss` declaration
+in package dependencies, dev dependencies or peer dependencies. Tailwind v4
+uses its normal CSS entrypoint discovery once the companion starts. The project
+supplies Tailwind and its CSS entrypoints or configuration. Refresh the manager
+after adding or removing project markers or installing dependencies. Configured
+companions run alongside the selected language server and follow project
+switching, trust revocation and individual Stop or Restart.
+
 The catalog in `src/lsp_catalog.rs` is shipped with the application. It defines
 sources, languages, extensions, root markers, platforms, entrypoints and arguments.
 Remote metadata supplies versions, not executable recipes. Install always resolves
@@ -135,10 +179,15 @@ IME composition and conflicting edits cancel sessions safely.
 Commands include Definition, Declaration, TypeDefinition, Implementation,
 References, DocumentSymbols, WorkspaceSymbols (optional query), DiagnosticNext,
 DiagnosticPrevious, CodeActions, Rename, Format and FormatRange.
-Code action requests include bounded diagnostics from the selected server and
-current revision. Actions can resolve, apply validated text edits, and execute
-advertised commands after successful edits. Same-position insertions preserve
-protocol array order. Multi-file text edits remain unsaved editor changes.
+The Code Actions picker combines responses from eligible servers, using each
+server's own revision-current diagnostics for its request. Completion resolution,
+action resolution and action commands go to the server that supplied the item.
+Formatting and rename select one eligible server. Primary servers take priority,
+with Ruff retaining its whole-document formatting priority. Actions can resolve,
+apply validated text edits, and execute advertised commands after successful edits.
+Pull and push diagnostics are stored per producing server and document, so one
+server's clear, Stop or Restart leaves the other server's current findings visible.
+Same-position insertions preserve protocol array order. Multi-file text edits remain unsaved editor changes.
 Ordered text document changes are evaluated sequentially, including repeated edits
 to one document, then applied as one undoable change per document. Previously closed
 files retain their verified disk baseline when opened by a workspace edit, so later
@@ -210,7 +259,6 @@ bundling these artifacts in a future release requires a separate license review.
   Installer fixtures cover success, cancellation, timeout and excessive output.
   The configured Linux and macOS jobs run the same headless process fixtures.
   Native desktop qualification is separate from those jobs.
-- Catalog expansion remains deferred to Milestone 4.3.
 
 ### Windows x64 real-server results
 
@@ -229,3 +277,30 @@ the tested server version did not advertise the capability.
 | JSON Language Server | 1.3.4 | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
 
 The opt-in test command and test boundaries are in [TESTING.md](TESTING.md).
+
+## Milestone 4.3 real-server acceptance
+
+The Windows x64 acceptance used managed Node 24.23.0, Go 1.27.4, and the normal
+manager, document buffers, completion picker, code action and edit application
+paths. The fixture installed project dependencies explicitly in isolated projects.
+A Windows GPUI window also installed the shared package, rendered the HTML
+completion picker, and accepted the button through its Enter handler.
+The routine CI matrix uses local fixtures on Ubuntu, macOS and Windows. It does
+not download or exercise these upstream packages.
+
+| Ecosystem and tested version | Observed result |
+|---|---|
+| HTML, extracted package 4.10.0 | Inserted a `button` tag completion. |
+| CSS, SCSS and Less, extracted package 4.10.0 | Inserted `display:` in each dialect. SCSS used a `$tone` variable and Less an `@tone` variable. The fixture checked the three language IDs. |
+| Tailwind 0.16.0 with project Tailwind 3.4.19 | Inserted `flex-col` from class completion. The same project retained HTML completion. The companion stayed idle after switching to an unrelated trusted project. |
+| ESLint, extracted package 4.10.0 with project ESLint 9.39.1 and TypeScript Language Server 6.1.0 | Observed both findings in one TypeScript buffer. Applied and undid the semicolon fix. Verified that clearing, restarting, and stopping ESLint preserved the TypeScript finding, and TypeScript completion worked after Stop. The manager reported the missing project dependency before activation. |
+| YAML Language Server 2.0.0 | A local JSON Schema rejected a boolean where a string was required. |
+| Tombi 1.11.4 | Formatted `answer=  42` to `answer = 42` and checked the full buffer. |
+| LuaLS 3.19.2 | Resolved the definition of `answer` in a separate Lua module. |
+| gopls 0.24.0 | Resolved the definition of `answer` in a separate Go file. A separate run without Go exercised the manager prerequisite. |
+
+HTML and CSS did not advertise formatting in the tested configuration. Tombi's
+workspace file watcher registration is outside the current client's dynamic
+registration support; reopen or restart after changing external Tombi config.
+Tailwind v4 and ESLint JSX/TSX parser setups were outside this real-package run.
+See [TESTING.md](TESTING.md) for reproduction commands.

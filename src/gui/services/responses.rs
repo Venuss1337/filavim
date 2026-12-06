@@ -447,7 +447,12 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                             choice: if v["disabled"].is_object() {
                                 Choice::Text
                             } else {
-                                Choice::Action(v.clone())
+                                Choice::Action(super::RoutedAction {
+                                    value: v.clone(),
+                                    server: pending.server.clone(),
+                                    encoding: pending.encoding,
+                                    resolved: false,
+                                })
                             },
                         });
                     }
@@ -462,12 +467,15 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                         return Prepared::Panel(pending, rows);
                     }
 
-                    let mut value = value;
-                    value["filavimResolved"] = Value::Bool(true);
                     rows.push(Row {
                         label: clean(value["title"].as_str().unwrap_or("Apply action"), 256),
                         detail: String::new(),
-                        choice: Choice::Action(value),
+                        choice: Choice::Action(super::RoutedAction {
+                            value,
+                            server: pending.server.clone(),
+                            encoding: pending.encoding,
+                            resolved: true,
+                        }),
                     });
                 }
                 Kind::Execute => rows.push(Row {

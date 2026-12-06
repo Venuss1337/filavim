@@ -165,10 +165,15 @@ pub(super) fn trusted(url: &str) -> Result<()> {
             "api.github.com" =>
                 path.starts_with("/repos/rust-lang/rust-analyzer/releases/")
                     || path.starts_with("/repos/clangd/clangd/releases/")
-                    || path.starts_with("/repos/astral-sh/ruff/releases/"),
+                    || path.starts_with("/repos/astral-sh/ruff/releases/")
+                    || path.starts_with("/repos/LuaLS/lua-language-server/releases/")
+                    || path.starts_with("/repos/tombi-toml/tombi/releases/"),
+            "proxy.golang.org" => path == "/golang.org/x/tools/gopls/@latest",
             "github.com" =>
                 path.starts_with("/rust-lang/rust-analyzer/releases/download/")
-                    || path.starts_with("/clangd/clangd/releases/download/"),
+                    || path.starts_with("/clangd/clangd/releases/download/")
+                    || path.starts_with("/LuaLS/lua-language-server/releases/download/")
+                    || path.starts_with("/tombi-toml/tombi/releases/download/"),
             "release-assets.githubusercontent.com" => true,
             "pypi.org" => path.starts_with("/pypi/ruff/"),
             _ => false,
@@ -452,56 +457,129 @@ pub(super) fn install_rust_analyzer(
     Ok(())
 }
 
-pub(super) fn install_clang(
+pub(super) fn native_executable(entry: &Entry) -> String {
+    if cfg!(windows) {
+        format!("{}.exe", entry.executable)
+    } else {
+        entry.executable.into()
+    }
+}
+
+fn release_archive_name(entry: &Entry, version: &str, os: &str, arch: &str) -> Result<String> {
+    let name = match entry.method {
+        Method::GithubClang => {
+            let platform = if os == "macos" { "mac" } else { os };
+            format!("clangd-{platform}-{version}.zip")
+        }
+        Method::GithubLua => {
+            let platform = match os {
+                "windows" => "win32",
+                "macos" => "darwin",
+                _ => os,
+            };
+            let arch = if arch == "aarch64" { "arm64" } else { "x64" };
+            let extension = if os == "windows" { "zip" } else { "tar.gz" };
+            format!("lua-language-server-{version}-{platform}-{arch}.{extension}")
+        }
+        Method::GithubTombi => {
+            let (target, extension) = match os {
+                "windows" => ("pc-windows-msvc", "zip"),
+                "macos" => ("apple-darwin", "tar.gz"),
+                _ => ("unknown-linux-musl", "tar.gz"),
+            };
+            let version = version.trim_start_matches('v');
+            format!("tombi-cli-{version}-{arch}-{target}.{extension}")
+        }
+        _ => bail!("Unsupported release archive"),
+    };
+    Ok(name)
+}
+
+pub(super) fn install_archive(
+    entry: &Entry,
     release: &Value,
     directory: &Path,
     cancel: &AtomicBool,
     report: &impl Fn(&str),
 ) -> Result<()> {
-    let platform = match std::env::consts::OS {
-        "windows" => "windows",
-        "linux" => "linux",
-        "macos" => "mac",
-        _ => bail!("Unsupported clangd platform"),
-    };
     let version = release["tag_name"]
         .as_str()
-        .context("Missing clangd version")?;
-    let name = format!("clangd-{platform}-{version}.zip");
+        .context("Missing release version")?;
+    let name = release_archive_name(entry, version, std::env::consts::OS, std::env::consts::ARCH)?;
     let asset = release["assets"]
         .as_array()
-        .and_then(|a| a.iter().find(|v| v["name"] == name))
-        .context("No compatible clangd release")?;
+        .and_then(|assets| assets.iter().find(|asset| asset["name"] == name))
+        .with_context(|| format!("Release does not contain {name}"))?;
     let url = asset["browser_download_url"]
         .as_str()
-        .context("Missing clangd URL")?;
-    trusted(url)?;
+        .context("Missing release asset URL")?;
     let digest = asset["digest"]
         .as_str()
         .and_then(|s| s.strip_prefix("sha256:"))
-        .context("No published clangd SHA-256; refusing installation")?;
-    let archive = directory.join("download.zip");
-    report(&format!("Downloading clangd {version}"));
+        .context("No published release asset SHA-256")?;
+    let archive = directory.join("download");
+    report(&format!("Downloading {} {version}", entry.id));
     download_progress(url, &archive, cancel, 256 * 1024 * 1024, report)?;
     verify(&archive, digest, cancel)?;
-    extract(&archive, directory, true, cancel)?;
+    extract(&archive, directory, name.ends_with(".zip"), cancel)?;
     std::fs::remove_file(archive)?;
-    let executable = find_executable(
-        directory,
-        if cfg!(windows) {
-            "clangd.exe"
-        } else {
-            "clangd"
-        },
-    )?;
 
+    let executable = find_executable(directory, &native_executable(entry))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     }
     let _ = executable;
+    Ok(())
+}
 
+pub(super) fn go_toolchain() -> Result<PathBuf> {
+    tool("go").context("Install or update Go and put its bin directory on PATH for gopls")
+}
+
+pub(super) fn install_gopls(
+    go: &Path,
+    version: &str,
+    directory: &Path,
+    cancel: &AtomicBool,
+    report: &impl Fn(&str),
+) -> Result<()> {
+    let build = tempfile::tempdir()?;
+    let mut command = Command::new(go);
+    // Keep the build independent of the current project and Go's user configuration.
+    command
+        .current_dir(build.path())
+        .env("GOBIN", directory)
+        .env("GOPATH", build.path())
+        .env("GOCACHE", build.path().join("cache"))
+        .env("GOMODCACHE", build.path().join("modules"))
+        .env("GOENV", "off")
+        .env("GOWORK", "off")
+        .env("GOTOOLCHAIN", "local")
+        .env("GOFLAGS", "")
+        .env("GOOS", std::env::consts::OS.replace("macos", "darwin"))
+        .env(
+            "GOARCH",
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "amd64"
+            },
+        )
+        .env("CGO_ENABLED", "0")
+        .env("GOPROXY", "https://proxy.golang.org")
+        .env("GOSUMDB", "sum.golang.org")
+        .env("GOPRIVATE", "")
+        .env("GOINSECURE", "")
+        .env("GONOPROXY", "none")
+        .env("GONOSUMDB", "none")
+        .args(["install", &format!("golang.org/x/tools/gopls@{version}")]);
+    let started = Instant::now();
+    run_with_tick(command, cancel, 600, || {
+        report(&format!("Building verified gopls {version} ({} s elapsed)", started.elapsed().as_secs()))
+    })
+    .context("Could not build gopls. Check the installed Go version and access to proxy.golang.org and sum.golang.org")?;
     Ok(())
 }
 

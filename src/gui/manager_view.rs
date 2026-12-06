@@ -250,7 +250,7 @@ impl EditorView {
                             .snapshot
                             .store
                             .previous
-                            .contains_key(&id) =>
+                            .contains_key(entry.package_owner()) =>
                     {
                         self.manager_ui.confirmation = Some(Operation::Rollback(id));
                         None
@@ -384,7 +384,13 @@ impl EditorView {
                 .cloned()
                 .unwrap_or_default();
             let can_launch = status.launch.is_some() && !busy;
-            let previous = self.services.manager.snapshot.store.previous.get(entry.id);
+            let previous = self
+                .services
+                .manager
+                .snapshot
+                .store
+                .previous
+                .get(entry.package_owner());
             let mut actions = div()
                 .flex()
                 .flex_wrap()
@@ -919,9 +925,12 @@ impl EditorView {
                 Operation::Install(id) => format!(
                     "Install/update {id}? This downloads and runs executable software from its official source. Managed runtimes are installed in FilaVim's private tools directory when needed. The existing managed version stays active if validation fails."
                 ),
-                Operation::Remove(id) => format!(
-                    "Remove Filavim-managed {id} and its retained generations? External/project executables remain untouched. Stop any other Filavim instance using it first."
-                ),
+                Operation::Remove(id) => {
+                    let owner = lsp_catalog::entry(id).map_or(id.as_str(), |entry| entry.package_owner());
+                    let members = lsp_catalog::CATALOG.iter().filter(|entry| entry.package_owner() == owner)
+                        .map(|entry| entry.id).collect::<Vec<_>>().join(", ");
+                    format!("Remove managed {members} and retained generations? Stop any other Filavim instance using the package first.")
+                }
                 Operation::Rollback(id) => format!(
                     "Validate and activate the previous managed {id} version? The active version is preserved if validation fails."
                 ),

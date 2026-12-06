@@ -70,6 +70,7 @@ fn center(corners: [Point; 4]) -> Point {
     }
 }
 
+// Clockwise screen-space corners must turn in the same direction at every edge.
 fn convex(corners: [Point; 4]) -> bool {
     (0..4).all(|i| {
         let a = corners[i];
@@ -79,9 +80,11 @@ fn convex(corners: [Point; 4]) -> bool {
     })
 }
 
-fn ease(t: f32) -> f32 {
+fn ease_out_cubic(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
+
+const MAX_FRAME_GAP_SECONDS: f32 = 0.18;
 
 #[derive(Default)]
 pub struct Cursor {
@@ -120,7 +123,12 @@ impl Cursor {
 
     /// Continuous critically damped tracking; retargets retain velocity, not an animation queue.
     pub fn track(&mut self, target: Geometry, dt: f32, snap: bool, config: &CursorConfig) {
-        if !config.active() || snap || !dt.is_finite() || dt > 0.18 || self.target.is_none() {
+        if !config.active()
+            || snap
+            || !dt.is_finite()
+            || dt > MAX_FRAME_GAP_SECONDS
+            || self.target.is_none()
+        {
             self.snap(target);
             return;
         }
@@ -175,7 +183,12 @@ impl Cursor {
         config: &CursorConfig,
         cell_width: f32,
     ) {
-        if !config.active() || snap || !dt.is_finite() || dt > 0.18 || self.target.is_none() {
+        if !config.active()
+            || snap
+            || !dt.is_finite()
+            || dt > MAX_FRAME_GAP_SECONDS
+            || self.target.is_none()
+        {
             self.snap(target);
             return;
         }
@@ -223,8 +236,8 @@ impl Cursor {
 
         let strength = if config.smear { config.trail_size } else { 0. };
 
-        let rear = ease(self.elapsed / self.duration);
-        let front = ease(self.elapsed / (self.duration * (1. - 0.9 * strength)));
+        let rear = ease_out_cubic(self.elapsed / self.duration);
+        let front = ease_out_cubic(self.elapsed / (self.duration * (1. - 0.9 * strength)));
         let progress = (front + rear) * 0.5;
         let stretch = (self.travel * (front - rear) * 0.5).min(target.height * 2.0);
         let destination = target.corners();

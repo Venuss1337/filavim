@@ -89,11 +89,11 @@ impl CursorView {
             .scene
             .as_ref()
             .is_some_and(|previous| scene.can_animate_from(previous));
-        let crossing = compatible
+        let crossing_command_bar = compatible
             && self.scene.as_ref().is_some_and(|previous| {
                 (previous.mode == Mode::Command) != (scene.mode == Mode::Command)
             });
-        if crossing && self.target.is_some() && target.is_some() {
+        if crossing_command_bar && self.target.is_some() && target.is_some() {
             self.bridge_clip = Some(self.clip.union(&clip));
             self.surface_transition = true;
         }
@@ -161,12 +161,12 @@ impl CursorView {
             config.enabled = false;
         }
         let cell_width = self.scene.as_ref().map_or(target.width, |s| s.cell_width);
-        let input = self
+        let tracks_typing = self
             .scene
             .as_ref()
             .is_some_and(|s| matches!(s.mode, Mode::Insert | Mode::Command));
 
-        if input && !self.surface_transition {
+        if tracks_typing && !self.surface_transition {
             self.simulation.track(target, dt, self.snap, &config);
         } else {
             self.simulation
@@ -232,16 +232,16 @@ impl CursorView {
             self.slow_frames = 0;
         }
 
-        let cleanup = self.slow_frames >= 3;
+        let suspend_animation = self.slow_frames >= 3;
 
-        if cleanup {
+        if suspend_animation {
             self.suspended_until = Some(started + Duration::from_secs(1));
             self.simulation.clear();
             self.snap = true;
             self.slow_frames = 0;
         }
 
-        if (cleanup || self.simulation.active()) && self.frame.is_none() {
+        if (suspend_animation || self.simulation.active()) && self.frame.is_none() {
             let executor = cx.background_executor().clone();
             let delay = Duration::from_secs_f64(1. / f64::from(self.config.fps));
             self.frame = Some(cx.spawn(async move |view, cx| {

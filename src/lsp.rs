@@ -88,6 +88,26 @@ impl Default for Config {
                     ],
                 ),
                 ("clangd", "clangd", vec![], vec!["c", "cpp"]),
+                (
+                    "html",
+                    "vscode-html-language-server",
+                    vec!["--stdio"],
+                    vec!["html"],
+                ),
+                (
+                    "css",
+                    "vscode-css-language-server",
+                    vec!["--stdio"],
+                    vec!["css", "scss", "less"],
+                ),
+                (
+                    "yaml",
+                    "yaml-language-server",
+                    vec!["--stdio"],
+                    vec!["yaml"],
+                ),
+                ("toml", "tombi", vec!["lsp"], vec!["toml"]),
+                ("lua", "lua-language-server", vec![], vec!["lua"]),
                 ("go", "gopls", vec![], vec!["go"]),
                 (
                     "json",
@@ -120,6 +140,13 @@ pub fn language(path: &Path) -> Option<&'static str> {
         "c" | "h" => Some("c"),
         "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some("cpp"),
         "go" => Some("go"),
+        "html" | "htm" => Some("html"),
+        "css" => Some("css"),
+        "scss" => Some("scss"),
+        "less" => Some("less"),
+        "yaml" | "yml" => Some("yaml"),
+        "toml" => Some("toml"),
+        "lua" => Some("lua"),
         "json" => Some("json"),
         "jsonc" => Some("jsonc"),
         _ => None,
@@ -315,7 +342,8 @@ enum Input {
 const QUEUE_DEPTH: usize = 256;
 const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(2);
-const SHUTDOWN_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
+// The extracted ESLint server delays process.exit by one second to flush its final notification.
+const SHUTDOWN_EXIT_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct DocumentUpdate {
     uri: String,
@@ -648,6 +676,7 @@ fn initialize_request(root: &std::path::Path, root_uri: &str, config: &ServerCon
                 },
                 "workspace": {
                     "configuration": true,
+                    "diagnostics": {"refreshSupport": true},
                     "applyEdit": true,
                     "fileOperations": {
                         "dynamicRegistration": false,
@@ -694,6 +723,7 @@ fn initialize_request(root: &std::path::Path, root_uri: &str, config: &ServerCon
                     "hover": {
                         "contentFormat": ["markdown", "plaintext"]
                     },
+                    "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false},
                     "publishDiagnostics": {
                         "versionSupport": true
                     },
@@ -737,7 +767,10 @@ fn shutdown_server(
         }
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Input::Wire(Ok(v))) if v["id"].as_str() == Some(SHUTDOWN_ID) => {
-                break v.get("result").is_some_and(Value::is_null);
+                // LuaLS acknowledges with true. Still require a successful reply and leader exit.
+                break v
+                    .get("result")
+                    .is_some_and(|result| result.is_null() || result == true);
             }
             Ok(Input::Wire(Ok(v))) if v["method"].is_string() && !v["id"].is_null() => {
                 // Some servers request workspace settings as startup work

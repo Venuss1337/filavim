@@ -33,6 +33,14 @@ pub struct RuntimeInfo {
 struct SyncedDocument {
     uri: String,
     revision: u64,
+    diagnostic_request: Option<DiagnosticPull>,
+    diagnostics_dirty: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DiagnosticPull {
+    request: u64,
+    revision: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,23 +107,38 @@ impl Server {
         }
     }
 
-    fn sync_document(&mut self, id: u64, path: &std::path::Path, language: &str, buffer: &Buffer) {
+    fn sync_document(
+        &mut self,
+        id: u64,
+        path: &std::path::Path,
+        language: &str,
+        buffer: &Buffer,
+    ) -> bool {
         if self.stopped {
-            return;
+            return false;
         }
 
-        let Ok(uri) = lsp::uri(path) else { return };
+        let Ok(uri) = lsp::uri(path) else {
+            return false;
+        };
 
         let previous = self.documents.get(&id);
 
         if previous.is_some_and(|synced| synced.uri == uri && synced.revision == buffer.revision) {
-            return;
+            return false;
         }
 
         // A path change closes the old URI before opening the same buffer under its new name.
         let previous_revision = match previous {
             Some(synced) if synced.uri == uri => Some(synced.revision),
-            Some(SyncedDocument { uri: old_uri, .. }) => {
+            Some(SyncedDocument {
+                uri: old_uri,
+                diagnostic_request,
+                ..
+            }) => {
+                if let Some(pull) = diagnostic_request {
+                    self.client.cancel(pull.request);
+                }
                 self.client.notify(
                     "textDocument/didClose",
                     json!({"textDocument": {"uri": old_uri}}),
@@ -137,13 +160,21 @@ impl Server {
             previous_revision.is_none(),
             changes,
         );
+        let diagnostic_request =
+            previous_revision.and_then(|_| previous.and_then(|old| old.diagnostic_request));
         self.documents.insert(
             id,
             SyncedDocument {
                 uri,
                 revision: buffer.revision,
+                diagnostic_request,
+                diagnostics_dirty: true,
             },
         );
+        if self.capabilities["diagnosticProvider"]["interFileDependencies"] == true {
+            self.mark_diagnostics_dirty();
+        }
+        true
     }
 
     pub(super) fn tracks_document(&self, document: u64) -> bool {
@@ -166,11 +197,73 @@ impl Server {
             .then_some((document, synced.revision))
     }
 
-    pub(super) fn close_document(&mut self, id: u64) {
-        if let Some(SyncedDocument { uri, .. }) = self.documents.remove(&id) {
+    pub(super) fn close_document(&mut self, id: u64, serial: &mut u64) {
+        if let Some(SyncedDocument {
+            uri,
+            diagnostic_request,
+            ..
+        }) = self.documents.remove(&id)
+        {
+            if let Some(pull) = diagnostic_request {
+                self.client.cancel(pull.request);
+            }
             self.client
                 .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
+            if self.capabilities["diagnosticProvider"]["interFileDependencies"] == true {
+                self.mark_diagnostics_dirty();
+            }
+            self.request_diagnostics(serial);
         }
+    }
+
+    fn request_diagnostics(&mut self, serial: &mut u64) {
+        if self.stopped || !self.capabilities["diagnosticProvider"].is_object() {
+            return;
+        }
+        let provider = &self.capabilities["diagnosticProvider"];
+        // Reserve transport capacity for synchronization and foreground requests.
+        const MAX_PULLS: usize = 8;
+        let slots = MAX_PULLS.saturating_sub(
+            self.documents
+                .values()
+                .filter(|doc| doc.diagnostic_request.is_some())
+                .count(),
+        );
+        for document in self
+            .documents
+            .values_mut()
+            .filter(|doc| doc.diagnostics_dirty && doc.diagnostic_request.is_none())
+            .take(slots)
+        {
+            let mut params = json!({"textDocument": {"uri": document.uri}});
+            if let Some(identifier) = provider["identifier"].as_str() {
+                params["identifier"] = json!(identifier);
+            }
+            *serial += 1;
+            self.client
+                .request(*serial, "textDocument/diagnostic", params);
+            document.diagnostic_request = Some(DiagnosticPull {
+                request: *serial,
+                revision: document.revision,
+            });
+            document.diagnostics_dirty = false;
+        }
+    }
+
+    fn mark_diagnostics_dirty(&mut self) {
+        for document in self.documents.values_mut() {
+            document.diagnostics_dirty = true;
+        }
+    }
+
+    /// Retire the pull even if the buffer changed, so the latest revision can be requested.
+    fn finish_diagnostic_pull(&mut self, id: u64) -> Option<(String, u64)> {
+        let document = self.documents.values_mut().find(|doc| {
+            doc.diagnostic_request
+                .is_some_and(|pull| pull.request == id)
+        })?;
+        let pull = document.diagnostic_request.take()?;
+        Some((document.uri.clone(), pull.revision))
     }
 
     fn initialized(&mut self, encoding: Encoding, capabilities: Value) {
@@ -363,7 +456,7 @@ impl Services {
                 .collect();
 
             for id in closed {
-                server.close_document(id);
+                server.close_document(id, &mut self.serial);
             }
         }
 
@@ -408,7 +501,8 @@ impl Services {
             return;
         }
 
-        let mut desired = BTreeSet::new();
+        let mut desired = BTreeMap::<String, BTreeSet<u64>>::new();
+        let mut synchronized = BTreeSet::new();
         let defaults = lsp::Config::default();
         let preferences = self.manager.preferences();
 
@@ -441,7 +535,7 @@ impl Services {
 
                 let config = resolved.config;
                 let key = format!("{}@{}", config.name, crate::paths::path_key(&resolved.root));
-                desired.insert(key.clone());
+                desired.entry(key.clone()).or_default().insert(*id);
                 if self.runtimes.paused.contains(&resolved.id)
                     || self.runtimes.retiring.contains_key(&key)
                 {
@@ -470,7 +564,7 @@ impl Services {
                     self.runtimes.retiring.remove(&key);
                 }
 
-                let server = self.runtimes.active.entry(key).or_insert_with(|| {
+                let server = self.runtimes.active.entry(key.clone()).or_insert_with(|| {
                     let authorization = authorization.clone();
                     let root = resolved.root.clone();
                     let document = path.clone();
@@ -483,27 +577,56 @@ impl Services {
                         move || authorization.check(&root, Some(&document)),
                     )
                 });
-                server.sync_document(*id, path, language, &e.buffer);
+                if server.sync_document(*id, path, language, &e.buffer) {
+                    synchronized.insert(key);
+                }
             }
+        }
+
+        for key in synchronized {
+            self.runtimes
+                .active
+                .get_mut(&key)
+                .unwrap()
+                .request_diagnostics(&mut self.serial);
         }
 
         // A path-resolution refresh must not retire a compatible process between
         // closing its old URI and opening the new one. Likewise, acknowledge a
         // server edit and queue its command before releasing its process lease.
         if self.manager.busy {
-            desired.extend(self.runtimes.active.keys().cloned());
+            return;
         }
-        desired.extend(self.workspace.leased_servers().iter().cloned());
-        desired.extend(self.pending.executing_servers().cloned());
         let obsolete: Vec<_> = self
             .runtimes
             .active
             .keys()
-            .filter(|key| !desired.contains(*key))
+            .filter(|key| {
+                !desired.contains_key(*key)
+                    && !self.workspace.leased_servers().contains(*key)
+                    && !self
+                        .pending
+                        .executing_servers()
+                        .any(|server| server == *key)
+            })
             .cloned()
             .collect();
         for key in obsolete {
             self.stop_instance(&key);
+        }
+        for (key, documents) in desired {
+            if let Some(server) = self.runtimes.active.get_mut(&key) {
+                let detached: Vec<_> = server
+                    .documents
+                    .keys()
+                    .filter(|id| !documents.contains(id))
+                    .copied()
+                    .collect();
+                for id in detached {
+                    server.close_document(id, &mut self.serial);
+                    self.diagnostics.remove_document_source(&key, id);
+                }
+            }
         }
     }
 
@@ -526,7 +649,8 @@ impl Services {
         // Preserve legacy custom configurations until the user explicitly
         // chooses a catalog primary for this language and scope.
         let manager_primary_override = preferences.primary.contains_key(language);
-        if custom && !manager_primary_override || !catalog_language {
+        let use_editor_config = custom && !manager_primary_override || !catalog_language;
+        let mut configurations: Vec<_> = if use_editor_config {
             e.config
                 .lsp
                 .servers
@@ -539,19 +663,27 @@ impl Services {
                 })
                 .collect()
         } else {
-            self.manager
-                .snapshot
-                .resolved
-                .get(&crate::paths::path_key(path))
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter(|item| explicit.is_some() || preferences.enabled.contains(&item.id))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
+            Vec::new()
+        };
+
+        if let Some(resolved) = self
+            .manager
+            .snapshot
+            .resolved
+            .get(&crate::paths::path_key(path))
+        {
+            for item in resolved {
+                if (!use_editor_config
+                    || crate::lsp_catalog::entry(&item.id)
+                        .is_some_and(|entry| entry.project_scoped()))
+                    && (explicit.is_some() || preferences.enabled.contains(&item.id))
+                    && !configurations.iter().any(|existing| existing.id == item.id)
+                {
+                    configurations.push(item.clone());
+                }
+            }
         }
+        configurations
     }
 
     fn server_stopped(&mut self, key: &str, message: String, docs: &Documents) {
@@ -568,6 +700,7 @@ impl Services {
 
         self.diagnostics.remove_server(key);
         self.pending.forget_server(key);
+        self.remove_server_panel(key);
         if let Some(session) = &mut self.completion {
             session.sources.remove(key);
         }
@@ -588,11 +721,9 @@ impl Services {
                     encoding,
                     capabilities,
                 } => {
-                    self.runtimes
-                        .active
-                        .get_mut(&key)
-                        .unwrap()
-                        .initialized(encoding, capabilities);
+                    let server = self.runtimes.active.get_mut(&key).unwrap();
+                    server.initialized(encoding, capabilities);
+                    server.request_diagnostics(&mut self.serial);
                     self.automatic_completion(docs);
                     self.notification(
                         toast::Category::Information,
@@ -606,6 +737,13 @@ impl Services {
                     effects.changed = true;
                 }
                 lsp::Event::ServerRequest { id, method, params } => {
+                    if method == "workspace/diagnostic/refresh" {
+                        let server = self.runtimes.active.get_mut(&key).unwrap();
+                        server.client.respond(id, Value::Null);
+                        server.mark_diagnostics_dirty();
+                        server.request_diagnostics(&mut self.serial);
+                        continue;
+                    }
                     if method == "workspace/applyEdit" {
                         self.receive_workspace_edit(docs, &key, id, params);
                         continue;
@@ -628,8 +766,25 @@ impl Services {
                 {
                     self.receive_diagnostics(&key, params);
                 }
-                lsp::Event::Reply { id, result, error } => {
-                    self.receive_reply(docs, id, result, error, &mut effects);
+                lsp::Event::Reply {
+                    id,
+                    mut result,
+                    error,
+                } => {
+                    let server = self.runtimes.active.get_mut(&key).unwrap();
+                    if let Some((uri, revision)) = server.finish_diagnostic_pull(id) {
+                        server.request_diagnostics(&mut self.serial);
+                        if result["kind"] == "full" && result["items"].is_array() {
+                            self.prepare_diagnostics(
+                                &key,
+                                &uri,
+                                Some(revision),
+                                result["items"].take(),
+                            );
+                        }
+                    } else {
+                        self.receive_reply(docs, id, result, error, &mut effects);
+                    }
                 }
                 _ => {}
             }
@@ -785,6 +940,20 @@ impl Services {
         self.show(docs, "Language servers", rows);
     }
 
+    fn remove_server_panel(&mut self, key: &str) {
+        if self.panel.as_ref().is_some_and(|panel| {
+            panel.server.as_deref() == Some(key)
+                || panel.rows.iter().any(|row| match &row.choice {
+                    Choice::Action(action) => action.server == key,
+                    Choice::Completion(item) => item["filavimProvider"].as_str() == Some(key),
+                    _ => false,
+                })
+        }) {
+            self.panel = None;
+            self.accept_when_ready = None;
+        }
+    }
+
     fn stop_instance(&mut self, key: &str) {
         if self
             .signature
@@ -806,13 +975,7 @@ impl Services {
             self.pending.forget_server(key);
             self.diagnostics.remove_server(key);
 
-            if self
-                .panel
-                .as_ref()
-                .is_some_and(|p| p.server.as_deref() == Some(key))
-            {
-                self.panel = None;
-            }
+            self.remove_server_panel(key);
         }
     }
 

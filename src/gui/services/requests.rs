@@ -86,7 +86,7 @@ fn supports(capabilities: &Value, kind: Kind) -> bool {
 #[derive(Clone)]
 pub(super) struct Pending {
     id: u64,
-    server: String,
+    pub(super) server: String,
     document: u64,
     revision: u64,
     cursor: usize,
@@ -642,13 +642,8 @@ impl Services {
             return;
         }
 
-        // Ruff takes precedence for actions and whole-document formatting.
-        let prefer_ruff = matches!(
-            kind,
-            Kind::Actions | Kind::ActionResolve | Kind::Execute | Kind::Formatting
-        );
         let executing_on_preferred_server = kind == Kind::Execute && preferred.is_some();
-        let Some((key, server)) = self
+        let mut providers: Vec<_> = self
             .runtimes
             .active
             .iter()
@@ -659,18 +654,56 @@ impl Services {
                     && (executing_on_preferred_server || server.tracks_document(e.document_id))
                     && supports(&server.capabilities, kind)
             })
-            .min_by_key(|(_, server)| (server.id == "ruff") != prefer_ruff)
-        else {
+            .map(|(key, server)| {
+                let complementary =
+                    crate::lsp_catalog::entry(&server.id).is_some_and(|entry| entry.complementary);
+                // Keep Ruff's existing whole-document formatting priority.
+                let priority = match (kind, server.id.as_str()) {
+                    (Kind::Formatting, "ruff") => 0,
+                    _ if complementary => 2,
+                    _ => 1,
+                };
+                (priority, key.clone())
+            })
+            .collect();
+        if providers.is_empty() {
             let message = if self.manager.has_snapshot && !self.manager.snapshot.trusted {
                 "Trust this project in :LspManager to start language servers"
             } else {
                 "Language server unavailable or initializing; use :LspRestart to retry"
             };
-
             self.message = Some(message.into());
             return;
-        };
+        }
 
+        self.pending.cancel_matching(&self.runtimes, |p| {
+            p.document == docs.id() && (p.kind == kind || p.kind == Kind::Actions)
+        });
+        let mut group = 0;
+        providers.sort_unstable();
+        if kind == Kind::Actions {
+            self.panel = None;
+            self.serial += 1;
+            group = self.serial;
+        } else {
+            providers.truncate(1);
+        }
+        for (_, key) in providers {
+            self.send_feature_request(docs, kind, extra.as_ref(), key, group);
+        }
+    }
+
+    fn send_feature_request(
+        &mut self,
+        docs: &Documents,
+        kind: Kind,
+        extra: Option<&Value>,
+        key: String,
+        group: u64,
+    ) {
+        let e = &docs.editor;
+        let path = e.buffer.path.as_ref();
+        let server = &self.runtimes.active[&key];
         let uri = path.and_then(|p| lsp::uri(p).ok()).unwrap_or_default();
         let position = lsp::position(&e.buffer.text, e.buffer.cursor, server.encoding);
         let mut params = match kind {
@@ -703,7 +736,7 @@ impl Services {
                 let position_key = |p: lsp_types::Position| (p.line, p.character);
                 let diagnostics: Vec<_> = self
                     .current_diagnostics(docs.id(), e.buffer.revision)
-                    .filter(|report| report.server == key)
+                    .filter(|report| report.server == key.as_str())
                     .flat_map(|report| report.items)
                     .filter(|item| {
                         position_key(item.range.start) <= position_key(range.end)
@@ -738,11 +771,7 @@ impl Services {
             return;
         }
 
-        self.pending.cancel_matching(&self.runtimes, |p| {
-            p.document == docs.id() && p.kind == kind
-        });
-
-        let (key, encoding) = (key.clone(), server.encoding);
+        let encoding = server.encoding;
         self.serial += 1;
         let id = self.serial;
         self.runtimes.active[&key]
@@ -767,7 +796,7 @@ impl Services {
                 started: std::time::Instant::now(),
                 #[cfg(feature = "perf")]
                 prepared: std::time::Instant::now(),
-                parent: 0,
+                parent: group,
                 selected: 0,
                 mode: e.mode,
             },
@@ -980,11 +1009,39 @@ impl Services {
 
     fn publish_feature_panel(&mut self, docs: &Documents, p: Pending, rows: Vec<Row>) -> bool {
         if self.pending.by_id.remove(&p.id).is_some() && p.matches_editor(docs) {
+            if p.kind == Kind::Actions {
+                if let Some(panel) = &mut self.panel
+                    && panel.kind == Kind::Actions
+                    && panel.request == p.parent
+                {
+                    if rows.is_empty() {
+                        return false;
+                    }
+                    if panel.server.as_deref() != Some(p.server.as_str()) {
+                        panel.server = None;
+                    }
+                    panel.rows.extend(rows);
+                    return true;
+                }
+                if rows.is_empty()
+                    && self
+                        .pending
+                        .by_id
+                        .values()
+                        .any(|request| request.kind == Kind::Actions && request.parent == p.parent)
+                {
+                    return false;
+                }
+            }
             if rows.is_empty() {
                 self.message = Some(format!("No results for {}", p.kind.method()));
             }
             let panel = (!rows.is_empty()).then_some(Panel {
-                request: p.id,
+                request: if p.kind == Kind::Actions {
+                    p.parent
+                } else {
+                    p.id
+                },
                 server: Some(p.server.clone()),
                 title: p.kind.method().trim_start_matches("textDocument/").into(),
                 presentation: match p.kind {
@@ -1267,10 +1324,25 @@ impl Services {
                         encoding,
                     })
             }
-            Choice::Action(mut value) => {
-                let server = panel.server?;
+            Choice::Action(super::RoutedAction {
+                mut value,
+                server,
+                encoding,
+                resolved,
+            }) => {
+                self.pending.cancel_matching(&self.runtimes, |request| {
+                    request.kind == Kind::Actions && request.parent == panel.request
+                });
+                if !self
+                    .runtimes
+                    .active
+                    .get(&server)
+                    .is_some_and(|server| server.ready && !server.stopped)
+                {
+                    return None;
+                }
 
-                if value["edit"].is_null() && value["filavimResolved"] != true {
+                if value["edit"].is_null() && !resolved {
                     if self.runtimes.active.get(&server).is_some_and(|s| {
                         s.capabilities["codeActionProvider"]["resolveProvider"] == true
                     }) && (value["command"].is_null() || !value["data"].is_null())
@@ -1305,7 +1377,7 @@ impl Services {
                         self.request(docs, Kind::Execute, Some(command));
                     }
                 } else {
-                    self.workspace_edit(docs, value["edit"].clone(), panel.encoding, command);
+                    self.workspace_edit(docs, value["edit"].clone(), encoding, command);
                 }
 
                 None

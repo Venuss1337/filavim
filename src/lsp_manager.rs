@@ -11,6 +11,10 @@ mod managed;
 #[path = "lsp_manager/acceptance.rs"]
 mod acceptance;
 
+#[cfg(test)]
+#[path = "lsp_manager/ecosystems.rs"]
+mod ecosystems;
+
 use crate::{
     lsp::ServerConfig,
     lsp_catalog::{self, Entry, Method},
@@ -627,8 +631,11 @@ fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
 
     let version = match entry.method {
         Method::Npm(_) => value["version"].as_str(),
+        Method::GoModule => value["Version"].as_str(),
         Method::Python(_) => value["info"]["version"].as_str(),
-        Method::GithubRust | Method::GithubClang => value["tag_name"].as_str(),
+        Method::GithubRust | Method::GithubClang | Method::GithubLua | Method::GithubTombi => {
+            value["tag_name"].as_str()
+        }
     }
     .context("Source did not report a stable version")?
     .to_owned();
@@ -645,10 +652,10 @@ fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
         "Stable release required"
     );
 
-    if matches!(entry.method, Method::Npm(_)) {
+    if matches!(entry.method, Method::Npm(_) | Method::GoModule) {
         ensure!(
             !version.contains('-'),
-            "Prerelease npm packages are not installed by default"
+            "Prerelease packages are not installed by default"
         );
     }
 
@@ -737,18 +744,26 @@ fn installed_launch(entry: &Entry, dir: &Path) -> Result<Launch> {
             }),
             args: vec![],
         }),
-        Method::GithubClang => {
-            let executable = managed::find_executable(
-                dir,
-                if cfg!(windows) {
-                    "clangd.exe"
-                } else {
-                    "clangd"
-                },
-            )?;
+        Method::GithubClang | Method::GithubTombi => {
+            let executable = managed::find_executable(dir, &managed::native_executable(entry))?;
 
             Ok(Launch {
                 command: executable,
+                args: vec![],
+            })
+        }
+        Method::GithubLua | Method::GoModule => {
+            let name = if cfg!(windows) {
+                format!("{}.exe", entry.executable)
+            } else {
+                entry.executable.into()
+            };
+            Ok(Launch {
+                command: if entry.method == Method::GithubLua {
+                    dir.join("bin").join(name)
+                } else {
+                    dir.join(name)
+                },
                 args: vec![],
             })
         }
@@ -780,7 +795,11 @@ fn detect_version(
     }
 
     let mut c = command(&launch.command, &launch.args);
-    c.arg("--version");
+    c.arg(if entry.method == Method::GoModule {
+        "version"
+    } else {
+        "--version"
+    });
 
     Ok(run(c, cancel, 5)?.trim().chars().take(200).collect())
 }
@@ -816,6 +835,9 @@ fn install(
         entry.supports_host(),
         "This server is not supported on this OS/architecture by the curated installer"
     );
+    let go = (entry.method == Method::GoModule)
+        .then(managed::go_toolchain)
+        .transpose()?;
     let (version, release) = available(entry, cancel)?;
     report(&format!("Preparing {} {version}", entry.id));
     let parent = data.join("packages").join(entry.id);
@@ -958,7 +980,16 @@ fn install(
                 ))
             })?;
         }
-        Method::GithubClang => managed::install_clang(&release, staging.path(), cancel, report)?,
+        Method::GithubClang | Method::GithubLua | Method::GithubTombi => {
+            managed::install_archive(entry, &release, staging.path(), cancel, report)?;
+        }
+        Method::GoModule => managed::install_gopls(
+            go.as_deref().unwrap(),
+            &version,
+            staging.path(),
+            cancel,
+            report,
+        )?,
         Method::GithubRust => {
             managed::install_rust_analyzer(&release, staging.path(), cancel, report)?
         }
@@ -977,6 +1008,13 @@ fn install(
         );
     }
 
+    if entry.method == Method::GoModule {
+        ensure!(
+            actual.contains(&version),
+            "Installed gopls version differs from pinned source"
+        );
+    }
+
     if entry.id == "typescript-native" {
         let mut c = command(&launch.command, &launch.args);
         c.arg("--version");
@@ -988,18 +1026,16 @@ fn install(
 
     launch.args.extend(entry.args.iter().map(|s| s.to_string()));
     report("Checking LSP initialize / shutdown in an empty temporary workspace");
-    probe(entry, &launch, cancel)?;
-    check(cancel)?;
     let mut updated = store.clone();
-    let old = updated.installed.insert(
-        entry.id.into(),
-        Installation {
-            directory: staging.path().to_owned(),
-            version,
-            launch,
-            source: entry.source.into(),
-        },
-    );
+    let installation = Installation {
+        directory: staging.path().to_owned(),
+        version,
+        launch,
+        source: entry.source.into(),
+    };
+    validate_package(entry, &installation, cancel, probe)?;
+    check(cancel)?;
+    let old = updated.installed.insert(entry.id.into(), installation);
     if let Some(old) = old {
         updated.previous.insert(entry.id.into(), old);
     }
@@ -1012,6 +1048,47 @@ fn install(
         let _ = runtime.keep();
     }
     *store = updated;
+    Ok(())
+}
+
+fn package_owner(id: &str) -> Result<&'static Entry> {
+    let entry = lsp_catalog::entry(id).context("Unknown server")?;
+    lsp_catalog::entry(entry.package_owner()).context("Unknown package owner")
+}
+
+fn receipted_launch(entry: &Entry, receipt: &Installation) -> Result<Launch> {
+    if entry.id == entry.package_owner() {
+        return Ok(receipt.launch.clone());
+    }
+    let Method::Npm(package) = entry.method else {
+        bail!("Shared package must expose npm executables");
+    };
+    let mut launch = package_launch_with_node(
+        &receipt.directory.join("node_modules").join(package),
+        entry.executable,
+        Some(receipt.launch.command.clone()),
+    )?;
+    launch
+        .args
+        .extend(entry.args.iter().map(|arg| (*arg).into()));
+    Ok(launch)
+}
+
+fn validate_package(
+    owner: &Entry,
+    receipt: &Installation,
+    cancel: &AtomicBool,
+    validate: impl Fn(&Entry, &Launch, &AtomicBool) -> Result<()>,
+) -> Result<()> {
+    for entry in lsp_catalog::CATALOG
+        .iter()
+        .filter(|entry| entry.package_owner() == owner.id)
+    {
+        check(cancel)?;
+        let launch = receipted_launch(entry, receipt)?;
+        validate_launch(&launch)?;
+        validate(entry, &launch, cancel).with_context(|| format!("Validating {}", entry.id))?;
+    }
     Ok(())
 }
 
@@ -1030,6 +1107,22 @@ fn resolve(
             entry.supports_host(),
             "Unsupported OS/architecture for this catalog entry"
         );
+
+        if entry.method == Method::GoModule {
+            managed::go_toolchain()?;
+        }
+        if entry.id == "eslint" && entry.project_matches(root) {
+            ensure!(
+                root.ancestors()
+                    .take_while(|path| crate::lsp::workspace::relative_path(
+                        path,
+                        &authorization.canonical
+                    )
+                    .is_some())
+                    .any(|path| path.join("node_modules/eslint/package.json").is_file()),
+                "ESLint is missing from this project. Install its ESLint dependency with your project's package manager, then refresh Language Tools."
+            );
+        }
 
         if let Some(custom) = prefs.custom.get(entry.id) {
             validate_launch(custom)?;
@@ -1065,10 +1158,11 @@ fn resolve(
             return Ok((launch, v, LaunchOrigin::Workspace));
         }
 
-        if let Some(i) = store.installed.get(entry.id) {
-            verify_owned_generation(data, entry.id, &i.directory)?;
-            validate_launch(&i.launch)?;
-            return Ok((i.launch.clone(), i.version.clone(), LaunchOrigin::Managed));
+        if let Some(i) = store.installed.get(entry.package_owner()) {
+            verify_owned_generation(data, entry.package_owner(), &i.directory)?;
+            let launch = receipted_launch(entry, i)?;
+            validate_launch(&launch)?;
+            return Ok((launch, i.version.clone(), LaunchOrigin::Managed));
         }
 
         if matches!(entry.method, Method::Python(_)) {
@@ -1151,10 +1245,10 @@ fn resolve(
             ..Status::default()
         },
         Err(e) => Status {
-            managed: store.installed.contains_key(entry.id),
+            managed: store.installed.contains_key(entry.package_owner()),
             version: store
                 .installed
-                .get(entry.id)
+                .get(entry.package_owner())
                 .map(|receipt| receipt.version.clone()),
             warning: Some(format!("{e:#}")),
             ..Status::default()
@@ -1229,6 +1323,7 @@ fn scan(
         ..Snapshot::default()
     };
 
+    let mut resolved_roots = BTreeMap::new();
     for entry in lsp_catalog::CATALOG {
         check(cancel)?;
         let mut status = if let Some(authorization) = &authorization {
@@ -1251,7 +1346,10 @@ fn scan(
                 Method::Python(_) => python()
                     .err()
                     .map(|e| format!("Installation dependency: {e:#}")),
-                Method::GithubClang => None,
+                Method::GithubClang
+                | Method::GithubLua
+                | Method::GithubTombi
+                | Method::GoModule => None,
                 Method::GithubRust => {
                     if crate::setup::executable("curl").is_none() {
                         Some("curl is required for official release downloads".into())
@@ -1268,7 +1366,14 @@ fn scan(
         } else {
             None
         };
-        status.available = store.latest.get(entry.id).map(|v| v.version.clone());
+        status.available = store
+            .latest
+            .get(entry.package_owner())
+            .map(|v| v.version.clone());
+        resolved_roots.insert(
+            (entry.id, crate::paths::path_key(workspace)),
+            status.clone(),
+        );
         snapshot.statuses.insert(entry.id.into(), status);
     }
 
@@ -1297,47 +1402,60 @@ fn scan(
             .iter()
             .filter(|e| selected_for(e, language, &prefs))
         {
-            let root = lsp_catalog::root(&canonical_path, entry);
+            let root = if entry.project_scoped() {
+                let Some(root) = canonical_path
+                    .parent()
+                    .into_iter()
+                    .flat_map(Path::ancestors)
+                    .take_while(|root| {
+                        crate::lsp::workspace::relative_path(root, &workspace_root).is_some()
+                    })
+                    .find(|root| entry.project_matches(root))
+                else {
+                    continue;
+                };
+                root.to_owned()
+            } else {
+                lsp_catalog::root(&canonical_path, entry)
+            };
             let root = if crate::lsp::workspace::relative_path(&root, &workspace_root).is_some() {
                 root
             } else {
                 workspace_root.clone()
             };
 
-            let status = if crate::paths::path_key(&root) == crate::paths::path_key(workspace) {
-                snapshot.statuses[entry.id].clone()
-            } else {
-                resolve(entry, &root, data, &store, &prefs, cancel, &authorization)
-            };
+            let status = resolved_roots
+                .entry((entry.id, crate::paths::path_key(&root)))
+                .or_insert_with(|| {
+                    resolve(entry, &root, data, &store, &prefs, cancel, &authorization)
+                });
 
-            if snapshot
-                .statuses
-                .get(entry.id)
-                .is_none_or(|s| s.launch.is_none())
-                && status.launch.is_some()
+            if snapshot.statuses[entry.id].launch.is_none() && status.launch.is_some()
+                || entry.project_scoped() && status.warning.is_some()
             {
-                snapshot.statuses.insert(entry.id.into(), status.clone());
+                let mut status = status.clone();
+                status.available = store
+                    .latest
+                    .get(entry.package_owner())
+                    .map(|v| v.version.clone());
+                snapshot.statuses.insert(entry.id.into(), status);
             }
 
-            if let Some(launch) = status.launch {
+            if let Some(launch) = &status.launch {
                 snapshot
                     .resolved
                     .entry(crate::paths::path_key(path))
                     .or_default()
                     .push(Resolved {
                         id: entry.id.into(),
-                        root,
+                        root: root.clone(),
                         config: ServerConfig {
                             name: entry.id.into(),
                             command: launch.command.to_string_lossy().into_owned(),
-                            args: launch.args,
+                            args: launch.args.clone(),
                             languages: entry.languages.iter().map(|s| s.to_string()).collect(),
                             initialization_options: entry.initialization_options(),
-                            settings: prefs
-                                .settings
-                                .get(entry.id)
-                                .cloned()
-                                .unwrap_or_else(|| serde_json::json!({})),
+                            settings: entry.settings(&root, prefs.settings.get(entry.id)),
                             ..ServerConfig::default()
                         },
                     });
@@ -1368,18 +1486,22 @@ fn scan(
 }
 
 fn untrusted_status(entry: &Entry, data: &Path, store: &Store) -> Status {
-    let Some(installation) = store.installed.get(entry.id) else {
+    let Some(installation) = store.installed.get(entry.package_owner()) else {
         return Status::default();
     };
 
-    let valid = verify_owned_generation(data, entry.id, &installation.directory)
-        .and_then(|()| validate_launch(&installation.launch));
+    let launch = verify_owned_generation(data, entry.package_owner(), &installation.directory)
+        .and_then(|()| receipted_launch(entry, installation))
+        .and_then(|launch| {
+            validate_launch(&launch)?;
+            Ok(launch)
+        });
     Status {
-        launch: valid.is_ok().then(|| installation.launch.clone()),
+        launch: launch.as_ref().ok().cloned(),
         version: Some(installation.version.clone()),
         managed: true,
         origin: Some(LaunchOrigin::Managed),
-        warning: valid.err().map(|error| format!("{error:#}")),
+        warning: launch.err().map(|error| format!("{error:#}")),
         ..Status::default()
     }
 }
@@ -1575,7 +1697,7 @@ fn repair_runtime(
             "Validating {id} {} with replacement Node",
             installation.version
         ));
-        validate(entry, &installation.launch, cancel)?;
+        validate_package(entry, installation, cancel, &validate)?;
     }
 
     check(cancel)?;
@@ -1647,24 +1769,18 @@ fn execute(
 
             save(data, &store)?;
         }
-        Operation::Install(id) => install(
-            data,
-            lsp_catalog::entry(&id).context("Unknown server")?,
-            &mut store,
-            cancel,
-            report,
-        )?,
+        Operation::Install(id) => install(data, package_owner(&id)?, &mut store, cancel, report)?,
         Operation::Rollback(id) => {
-            let entry = lsp_catalog::entry(&id).context("Unknown server")?;
+            let entry = package_owner(&id)?;
+            let id = entry.id.to_owned();
             let previous = store
                 .previous
                 .get(&id)
                 .cloned()
                 .context("No previous managed installation")?;
             verify_owned_generation(data, &id, &previous.directory)?;
-            validate_launch(&previous.launch)?;
             report("Checking the previous version in an empty temporary workspace");
-            probe(entry, &previous.launch, cancel)?;
+            validate_package(entry, &previous, cancel, probe)?;
             check(cancel)?;
             let active = store
                 .installed
@@ -1674,15 +1790,16 @@ fn execute(
             save(data, &store)?;
         }
         Operation::Remove(id) => {
+            let id = package_owner(&id)?.id;
             let i = store
                 .installed
-                .get(&id)
+                .get(id)
                 .context("Only Filavim-owned installations can be removed")?;
             if i.directory.exists() {
-                verify_owned_generation(data, &id, &i.directory)?;
+                verify_owned_generation(data, id, &i.directory)?;
             }
-            store.installed.remove(&id);
-            store.previous.remove(&id);
+            store.installed.remove(id);
+            store.previous.remove(id);
             save(data, &store)?;
             if let Err(error) = cleanup(data, &store, cancel, report) {
                 operation_notice = Some(format!(
@@ -1756,7 +1873,10 @@ fn execute(
     snapshot.operation_notice = operation_notice;
 
     if updates {
-        for e in lsp_catalog::CATALOG {
+        for e in lsp_catalog::CATALOG
+            .iter()
+            .filter(|entry| entry.package_owner() == entry.id)
+        {
             check(cancel)?;
             report(&format!("Checking {} stable version", e.id));
 
@@ -1771,7 +1891,16 @@ fn execute(
                                 .as_secs(),
                         },
                     );
-                    snapshot.statuses.entry(e.id.into()).or_default().available = Some(v);
+                    for entry in lsp_catalog::CATALOG
+                        .iter()
+                        .filter(|entry| entry.package_owner() == e.id)
+                    {
+                        snapshot
+                            .statuses
+                            .entry(entry.id.into())
+                            .or_default()
+                            .available = Some(v.clone());
+                    }
                 }
                 Err(error) => {
                     snapshot.statuses.entry(e.id.into()).or_default().warning =

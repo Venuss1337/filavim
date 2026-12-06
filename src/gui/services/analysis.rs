@@ -201,6 +201,11 @@ impl DiagnosticStore {
         self.reports.retain(|source, _| source.server != server);
     }
 
+    pub(super) fn remove_document_source(&mut self, server: &str, document: u64) {
+        self.reports
+            .retain(|source, _| source.document != document || source.server != server);
+    }
+
     pub(super) fn invalidate(&mut self, affected: &BTreeSet<u64>) {
         for id in affected {
             *self.epochs.entry(*id).or_default() += 1;
@@ -372,9 +377,14 @@ impl Services {
     }
 }
 
+struct DiagnosticOrigin {
+    started: std::time::Instant,
+    uri: String,
+}
+
 pub(super) struct DiagnosticPublication {
     source: DiagnosticSource,
-    server_started: Option<std::time::Instant>,
+    origin: Option<DiagnosticOrigin>,
     epoch: u64,
     revision: u64,
     encoding: Encoding,
@@ -382,11 +392,24 @@ pub(super) struct DiagnosticPublication {
 
 impl Services {
     pub(super) fn receive_diagnostics(&mut self, key: &str, mut params: Value) {
-        let uri = params["uri"].as_str().unwrap_or("");
+        let items = params["diagnostics"].take();
+        self.prepare_diagnostics(
+            key,
+            params["uri"].as_str().unwrap_or(""),
+            params["version"].as_u64(),
+            items,
+        );
+    }
+
+    pub(super) fn prepare_diagnostics(
+        &mut self,
+        key: &str,
+        uri: &str,
+        version: Option<u64>,
+        items: Value,
+    ) {
         let server = &self.runtimes.active[key];
-        if let Some((document, revision)) =
-            server.diagnostic_document(uri, params["version"].as_u64())
-        {
+        if let Some((document, revision)) = server.diagnostic_document(uri, version) {
             self.preparation.submit(
                 format!("d:{key}:{document}"),
                 Job::Diagnostics {
@@ -395,12 +418,15 @@ impl Services {
                             server: key.to_owned(),
                             document,
                         },
-                        server_started: Some(server.started),
+                        origin: Some(DiagnosticOrigin {
+                            started: server.started,
+                            uri: uri.to_owned(),
+                        }),
                         epoch: self.diagnostics.epoch(document),
                         revision,
                         encoding: server.encoding,
                     },
-                    value: params["diagnostics"].take(),
+                    value: items,
                 },
             );
         }
@@ -415,11 +441,16 @@ impl Services {
     ) -> bool {
         let source = publication.source;
         if self.diagnostics.epoch(source.document) != publication.epoch
-            || publication.server_started.is_some_and(|started| {
+            || publication.origin.as_ref().is_some_and(|origin| {
                 self.runtimes
                     .active
                     .get(&source.server)
-                    .is_none_or(|server| server.started != started || server.stopped)
+                    .is_none_or(|server| {
+                        server.started != origin.started
+                            || server.stopped
+                            || server.diagnostic_document(&origin.uri, Some(publication.revision))
+                                != Some((source.document, publication.revision))
+                    })
             })
             || docs
                 .get(source.document)
@@ -539,7 +570,7 @@ mod replay_benchmark {
                                 server: "fixture".into(),
                                 document: docs.id(),
                             },
-                            server_started: None,
+                            origin: None,
                             epoch: 0,
                             revision: 0,
                             encoding: Encoding::Utf16,

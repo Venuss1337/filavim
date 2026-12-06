@@ -233,10 +233,10 @@ fn real_editor_code_action(
                         let Choice::Action(action) = &panel.rows[index].choice else {
                             panic!("Expected an actionable real-server row");
                         };
-                        let command = if action["command"].is_string() {
-                            &action["command"]
+                        let command = if action.value["command"].is_string() {
+                            &action.value["command"]
                         } else {
-                            &action["command"]["command"]
+                            &action.value["command"]["command"]
                         };
                         command_advertised = caps["executeCommandProvider"]["commands"]
                             .as_array()
@@ -244,8 +244,8 @@ fn real_editor_code_action(
                         eprintln!(
                             "REAL ACTION {id}: {} (edit {}, command {}, resolve capability {})",
                             panel.rows[index].label,
-                            !action["edit"].is_null(),
-                            !action["command"].is_null(),
+                            !action.value["edit"].is_null(),
+                            !action.value["command"].is_null(),
                             caps["codeActionProvider"]["resolveProvider"]
                         );
                         services.accept(docs);

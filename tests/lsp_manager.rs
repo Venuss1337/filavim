@@ -584,3 +584,180 @@ fn crashed_server_retries_twice_then_requires_explicit_restart() {
         services.stopped()
     });
 }
+
+#[test]
+fn eslint_companion_keeps_primary_diagnostics_and_routes_resolved_actions() {
+    use filavim::{background::WakeGuard, gui::services::Choice, lsp_manager::Operation};
+    use serde_json::json;
+    use std::sync::{Arc, mpsc};
+
+    let (wake, wakes) = mpsc::sync_channel(1);
+    let _guard = WakeGuard::install(Arc::new(move || {
+        let _ = wake.try_send(());
+    }));
+    let temp = support::tempdir();
+    let root = temp.path().join("project");
+    let plain = root.join("plain");
+    let linted = root.join("linted");
+    let data = temp.path().join("tools");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::create_dir_all(linted.join("node_modules/eslint")).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    std::fs::write(plain.join("package.json"), "{}").unwrap();
+    std::fs::write(linted.join("eslint.config.cjs"), "module.exports = [];").unwrap();
+    std::fs::write(linted.join("node_modules/eslint/package.json"), "{}").unwrap();
+    let executable = support::mock_executable(temp.path());
+    let primary_log = temp.path().join("primary.log");
+    let eslint_log = temp.path().join("eslint.log");
+    let state = json!({"global":{"custom":{
+        "typescript-language-server":{"command":executable,"args":[primary_log, "--primary-diagnostics"]},
+        "eslint":{"command":executable,"args":[eslint_log, "--pull-diagnostics"]}
+    }}});
+    std::fs::write(data.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let mut docs = Documents::new(
+        Model::new(Config {
+            syntax: false,
+            ..Config::default()
+        })
+        .unwrap(),
+    );
+    let mut services = Services::new(root.clone());
+    services.manager = support::trusted_manager(data, root);
+    let wait = |services: &mut Services,
+                docs: &mut Documents,
+                predicate: &dyn Fn(&Services, &Documents) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            services.poll(docs);
+            if predicate(services, docs) {
+                break;
+            }
+            wakes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("Companion fixture event deadline exceeded");
+        }
+    };
+    let ready = |services: &Services, server| {
+        services
+            .runtime(server)
+            .iter()
+            .any(|runtime| runtime.state == "Running")
+    };
+    let diagnostic_count = |services: &Services, document, revision, server: &str| {
+        services
+            .current_diagnostics(document, revision)
+            .find(|report| report.server.starts_with(server))
+            .map(|report| report.items.len())
+    };
+
+    add(&mut docs, &plain.join("main.ts"));
+    services.update(&docs);
+    wait(&mut services, &mut docs, &|s, _| {
+        ready(s, "typescript-language-server")
+    });
+    assert!(services.runtime("eslint").is_empty());
+    assert!(!eslint_log.exists());
+    add(&mut docs, &linted.join("main.ts"));
+    services.update(&docs);
+    wait(&mut services, &mut docs, &|s, d| {
+        diagnostic_count(s, d.id(), 0, "eslint@") == Some(1)
+            && diagnostic_count(s, d.id(), 0, "typescript-language-server@") == Some(1)
+    });
+
+    services.request(&docs, Kind::Actions, None);
+    wait(&mut services, &mut docs, &|s, _| {
+        s.panel
+            .as_ref()
+            .is_some_and(|panel| panel.kind == Kind::Actions && panel.rows.len() == 4)
+    });
+    let panel = services.panel.as_mut().unwrap();
+    panel.selected = panel.rows.iter().position(|row| row.label == "Resolve mock fix"
+        && matches!(&row.choice, Choice::Action(action) if action.server.starts_with("eslint@"))).unwrap();
+    services.accept(&mut docs);
+    wait(&mut services, &mut docs, &|s, _| {
+        s.panel
+            .as_ref()
+            .is_some_and(|panel| panel.kind == Kind::ActionResolve)
+    });
+    services.accept(&mut docs);
+    wait(&mut services, &mut docs, &|s, d| {
+        d.editor.buffer.text.char(0) == 'R'
+            && s.panel
+                .as_ref()
+                .is_some_and(|panel| panel.kind == Kind::Execute)
+    });
+    assert!(
+        std::fs::read_to_string(&eslint_log)
+            .unwrap()
+            .contains("codeAction/resolve")
+    );
+    assert!(
+        std::fs::read_to_string(&eslint_log)
+            .unwrap()
+            .contains("workspace/executeCommand")
+    );
+    assert!(
+        !std::fs::read_to_string(&primary_log)
+            .unwrap()
+            .contains("codeAction/resolve")
+    );
+    assert!(
+        !std::fs::read_to_string(&primary_log)
+            .unwrap()
+            .contains("workspace/executeCommand")
+    );
+    assert!(docs.editor.buffer.undo());
+
+    docs.editor.buffer.insert("clear");
+    services.update(&docs);
+    let revision = docs.editor.buffer.revision;
+    wait(&mut services, &mut docs, &|s, d| {
+        diagnostic_count(s, d.id(), revision, "eslint@") == Some(0)
+            && diagnostic_count(s, d.id(), revision, "typescript-language-server@") == Some(1)
+    });
+    services.control("eslint", false, false);
+    services.update(&docs);
+    assert!(services.runtime("eslint").is_empty());
+    assert_eq!(
+        diagnostic_count(&services, docs.id(), revision, "eslint@"),
+        None
+    );
+    assert_eq!(
+        diagnostic_count(
+            &services,
+            docs.id(),
+            revision,
+            "typescript-language-server@"
+        ),
+        Some(1)
+    );
+    services.request(&docs, Kind::Hover, None);
+    wait(&mut services, &mut docs, &|s, _| {
+        s.panel
+            .as_ref()
+            .is_some_and(|panel| panel.kind == Kind::Hover)
+    });
+    assert!(
+        services
+            .panel
+            .as_ref()
+            .unwrap()
+            .server
+            .as_deref()
+            .unwrap()
+            .starts_with("typescript-language-server@")
+    );
+
+    services.control("eslint", true, true);
+    services.update(&docs);
+    wait(&mut services, &mut docs, &|s, _| ready(s, "eslint"));
+    assert!(services.manager.submit(Operation::TrustWorkspace(false)));
+    wait(&mut services, &mut docs, &|s, _| {
+        !s.manager.snapshot.trusted
+            && s.runtime("eslint").is_empty()
+            && s.runtime("typescript-language-server").is_empty()
+    });
+    services.shutdown();
+    wait(&mut services, &mut docs, &|s, _| s.stopped());
+}

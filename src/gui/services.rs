@@ -46,7 +46,15 @@ pub enum Choice {
     Position(lsp_types::Position, Encoding),
     Completion(Value),
     Edit(Value),
-    Action(Value),
+    Action(RoutedAction),
+}
+
+#[derive(Clone)]
+pub struct RoutedAction {
+    pub value: Value,
+    pub server: String,
+    pub encoding: Encoding,
+    pub resolved: bool,
 }
 
 #[derive(Clone)]

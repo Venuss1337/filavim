@@ -557,7 +557,7 @@ impl Services {
 
         for server in self.runtimes.active.values_mut() {
             for id in &affected {
-                server.close_document(*id);
+                server.close_document(*id, &mut self.serial);
             }
         }
     }

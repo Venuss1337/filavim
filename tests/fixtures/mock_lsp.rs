@@ -45,6 +45,7 @@ fn main() {
         }
         return;
     }
+    let pulls_diagnostics = args.iter().any(|arg| arg == "--pull-diagnostics");
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -178,6 +179,12 @@ fn main() {
                 if args.iter().any(|a| a == "--utf8") {
                     capabilities = capabilities.replace("utf-16", "utf-8");
                 }
+                if pulls_diagnostics {
+                    capabilities = capabilities.replace(
+                        r#""textDocumentSync":1"#,
+                        r#""textDocumentSync":1,"diagnosticProvider":{"identifier":"fixture","interFileDependencies":false}"#,
+                    );
+                }
                 send(&capabilities);
                 if args.iter().any(|a| a == "--dynamic-completion") {
                     send(
@@ -195,6 +202,9 @@ fn main() {
             "textDocument/didOpen" => {
                 document_text = field(&message, "text").into();
                 uri = field(&message, "uri").into();
+                if pulls_diagnostics {
+                    continue;
+                }
                 if args.iter().any(|a| a == "--flood") {
                     let diagnostic = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"message":"large diagnostic fixture"}"#;
                     let diagnostics = vec![diagnostic; 20_000].join(",");
@@ -213,6 +223,17 @@ fn main() {
                 }
                 send(&format!(
                     r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{uri}","version":0,"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":1}}}},"severity":1,"message":"mock diagnostic"}}]}}}}"#
+                ));
+            }
+            "textDocument/diagnostic" if pulls_diagnostics => {
+                assert!(message.contains(r#""identifier":"fixture""#));
+                let items = if document_text.contains("clear") {
+                    "[]"
+                } else {
+                    r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":2,"message":"companion diagnostic"}]"#
+                };
+                send(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{request},"result":{{"kind":"full","items":{items}}}}}"#
                 ));
             }
             "textDocument/completion" if args.iter().any(|a| a.starts_with("--recover")) => {
@@ -285,7 +306,21 @@ fn main() {
                 r#"{{"jsonrpc":"2.0","id":{request},"result":{{"activeSignature":0,"activeParameter":{},"signatures":[{{"label":"f(first: i32, second: str) -> bool","parameters":[{{"label":"first: i32"}},{{"label":"second: str"}}]}}]}}}}"#,
                 usize::from(document_text.contains(','))
             )),
-            "textDocument/didChange" => document_text = field(&message, "text").into(),
+            "textDocument/didChange" => {
+                document_text = field(&message, "text").into();
+                if args.iter().any(|arg| arg == "--primary-diagnostics") {
+                    let version = message
+                        .split_once(r#""version":"#)
+                        .unwrap()
+                        .1
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .unwrap();
+                    send(&format!(
+                        r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{uri}","version":{version},"diagnostics":[{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":1}}}},"message":"mock diagnostic"}}]}}}}"#
+                    ));
+                }
+            }
             "textDocument/definition"
             | "textDocument/declaration"
             | "textDocument/typeDefinition"

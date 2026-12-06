@@ -370,7 +370,11 @@ impl Render for EditorView {
                 cx.listener(|v, event: &MouseDownEvent, _, cx| {
                     if v.confirmation.is_none()
                         && v.services.panel.is_some()
-                        && !v.popup_bounds.iter().any(|b| b.contains(&event.position))
+                        && !v
+                            .popup
+                            .popup_bounds
+                            .iter()
+                            .any(|b| b.contains(&event.position))
                     {
                         v.dismiss_popup();
                         cx.notify();

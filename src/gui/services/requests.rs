@@ -1003,6 +1003,16 @@ impl Services {
         })
     }
 
+    /// A native row callback can outlive the panel for which GPUI built it.
+    #[cfg(feature = "native")]
+    pub(in crate::gui) fn select_panel_row(&mut self, request: u64, index: usize) -> bool {
+        let Some(panel) = self.panel.as_mut().filter(|panel| panel.request == request) else {
+            return false;
+        };
+        panel.selected = index;
+        true
+    }
+
     pub fn selection_changed(&mut self, docs: &Documents) {
         self.accept_when_ready = None;
         self.resolve_selected(docs);

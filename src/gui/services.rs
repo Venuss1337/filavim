@@ -44,6 +44,7 @@ pub enum Choice {
     },
     Command(String),
     Git(GitChoice),
+    Snippet(String),
     Replacement(usize),
     ApplyReplacements,
     Location {

@@ -409,7 +409,6 @@ impl Action {
 
         match self {
             Terminal => Some("The native terminal is planned for a later milestone"),
-            Snippets => Some("The native snippet browser is not available yet"),
             NewTab | NextTab | PreviousTab => {
                 Some("Tab-page actions are not available; use document buffer actions")
             }
@@ -425,7 +424,7 @@ impl Action {
             | Cut | Paste | Save | Quit | New | Help | Submit | SearchNext | Noop | FindFiles
             | LiveGrep | Buffers | Palette | Projects | Explorer | CloseBuffer | NextBuffer
             | PreviousBuffer | SplitVertical | SplitHorizontal | FocusNext | FocusPrevious
-            | GrowSplit | ShrinkSplit | CloseView | RecentFiles => None,
+            | GrowSplit | ShrinkSplit | CloseView | RecentFiles | Snippets => None,
         }
     }
 }
@@ -788,7 +787,7 @@ mod availability_tests {
     fn explicit_unavailable_actions_explain_the_missing_feature() {
         let mut editor = crate::editor::Editor::new(Config::default());
 
-        for action in [Action::Terminal, Action::Snippets, Action::NewTab] {
+        for action in [Action::Terminal, Action::NewTab] {
             assert!(action.unavailable_reason().is_some());
             editor.act(action);
             assert!(editor.error);

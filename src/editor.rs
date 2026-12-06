@@ -229,18 +229,18 @@ impl Editor {
 
     /// Intentional single-character input only. Paste, IME and programmatic edits bypass this path.
     pub fn type_character(&mut self, c: char) {
-        let range = self
-            .selection()
-            .unwrap_or(self.buffer.cursor..self.buffer.cursor);
-        if self.replace_snippet(range, &c.to_string()) {
-            return;
-        }
-
         self.type_character_with_context(c, None);
     }
 
     pub fn type_character_with_context(&mut self, c: char, token: Option<crate::syntax::Token>) {
         if self.mode != Mode::Insert && self.mode != Mode::Visual {
+            return;
+        }
+
+        let range = self
+            .selection()
+            .unwrap_or(self.buffer.cursor..self.buffer.cursor);
+        if self.replace_snippet(range, &c.to_string()) {
             return;
         }
 

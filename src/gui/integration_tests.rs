@@ -975,6 +975,34 @@ fn gpui_git_hunks_preserve_the_editor_buffer_and_unrelated_index_entries(cx: &mu
 }
 
 #[gpui::test]
+fn gpui_local_snippet_picker_inserts_a_real_placeholder_session(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "", Some("fixture.html"));
+    view.update(cx, |v, cx| v.snippet_picker("section".into(), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.mode, Mode::Insert);
+        assert_eq!(v.model.editor.selection(), Some(13..17));
+        assert!(v.model.editor.buffer.text.to_string().contains("<section"));
+    });
+    cx.simulate_input("café");
+    cx.simulate_keystrokes("tab");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.snippet.is_none());
+        assert!(
+            v.model
+                .editor
+                .buffer
+                .text
+                .to_string()
+                .contains("id=\"café\"")
+        );
+    });
+    cx.simulate_keystrokes("escape u u");
+    view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.text, ""));
+}
+
+#[gpui::test]
 fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppContext) {
     use crate::gui::services::Choice;
     let temp = tempfile::tempdir().unwrap();

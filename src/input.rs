@@ -666,7 +666,7 @@ impl Keymap {
         if self
             .bindings
             .keys()
-            .any(|(m, k)| *m == mode && k.starts_with(&prefix))
+            .any(|(binding_mode, sequence)| *binding_mode == mode && sequence.starts_with(&prefix))
         {
             self.pending = candidate;
             return Some(Action::Noop);
@@ -729,9 +729,9 @@ pub fn key_name(event: KeyEvent) -> String {
     if event.modifiers.contains(KeyModifiers::ALT) {
         name.push_str("alt-");
     }
-    let printable_shift = matches!(event.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    let uppercase_binding = matches!(event.code, KeyCode::Char(c) if c.is_ascii_uppercase());
 
-    if printable_shift
+    if uppercase_binding
         || (event.modifiers.contains(KeyModifiers::SHIFT)
             && !matches!(event.code, KeyCode::Char(_)))
     {

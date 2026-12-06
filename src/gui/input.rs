@@ -45,13 +45,13 @@ pub fn translate(keystroke: &Keystroke) -> Option<KeyEvent> {
                 return None;
             }
 
-            KeyCode::Char(
-                if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
-                    c.to_ascii_uppercase()
-                } else {
-                    c
-                },
-            )
+            let binding_char = if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase()
+            {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            };
+            KeyCode::Char(binding_char)
         }
     };
 

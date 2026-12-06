@@ -189,6 +189,109 @@ impl EditorView {
         Ok(())
     }
 
+    pub(in crate::gui) fn smoke_split_setup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.command("VSplit".into(), window, cx);
+        self.command("Split".into(), window, cx);
+        self.command("bnext".into(), window, cx);
+        anyhow::ensure!(
+            self.model.panes.iter().count() == 3,
+            "Nested split creation failed"
+        );
+        anyhow::ensure!(
+            self.model
+                .panes
+                .documents()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == 2,
+            "The active pane did not open a different tab"
+        );
+        Ok(())
+    }
+
+    pub(in crate::gui) fn smoke_split_pointer_targets(
+        &self,
+    ) -> anyhow::Result<[gpui::Point<gpui::Pixels>; 3]> {
+        use crate::gui::panes::Layout;
+        let Layout::Split {
+            id,
+            fraction,
+            first,
+            ..
+        } = self.model.panes.layout()
+        else {
+            anyhow::bail!("Native split layout missing");
+        };
+        let Layout::Pane(pane) = first.as_ref() else {
+            anyhow::bail!("Native left pane missing");
+        };
+        let split = self
+            .split_bounds
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Native divider not laid out"))?;
+        let left = self
+            .parked_viewports
+            .get(pane)
+            .and_then(|viewport| viewport.bounds)
+            .ok_or_else(|| anyhow::anyhow!("Native left pane not painted"))?;
+        let divider = point(
+            split.left() + split.size.width * *fraction,
+            split.top() + px(22.),
+        );
+        let dragged = point(split.left() + split.size.width * 0.62, divider.y);
+        let text = point(left.left() + px(80.), left.top() + px(22.));
+        Ok([divider, dragged, text])
+    }
+
+    pub(in crate::gui) fn smoke_split_finish(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        use crate::gui::panes::Layout;
+        let Layout::Split {
+            fraction, first, ..
+        } = self.model.panes.layout()
+        else {
+            anyhow::bail!("Native split layout missing");
+        };
+        anyhow::ensure!(*fraction > 0.57, "Pointer drag did not resize the divider");
+        anyhow::ensure!(
+            matches!(first.as_ref(), Layout::Pane(id) if *id == self.model.panes.active()),
+            "Pointer click did not focus the intended pane"
+        );
+        let id = self.model.id();
+        let original = self.model.editor.buffer.text.clone();
+        self.press_smoke_key("i", window, cx)?;
+        self.replace_text_in_range(None, "shared 😀", window, cx);
+        self.press_smoke_key("escape", window, cx)?;
+        self.command("NextPane".into(), window, cx);
+        anyhow::ensure!(
+            self.model.id() == id,
+            "Keyboard focus moved to the wrong pane"
+        );
+        anyhow::ensure!(
+            self.model.editor.buffer.text != original,
+            "Other pane cannot see the edit"
+        );
+        self.press_smoke_key("u", window, cx)?;
+        anyhow::ensure!(
+            self.model.editor.buffer.text == original,
+            "Undo lost shared text"
+        );
+        self.command("ClosePane".into(), window, cx);
+        self.command("OnlyPane".into(), window, cx);
+        anyhow::ensure!(
+            self.model.order.len() == 2 && self.model.panes.iter().count() == 1,
+            "Closing panes lost tabs"
+        );
+        Ok(())
+    }
+
     pub(in crate::gui) fn smoke_popup(
         &mut self,
         window: &mut Window,
@@ -570,6 +673,11 @@ impl EditorView {
                 if !self.services.completion_ready(&self.model) {
                     return Ok(0);
                 }
+                self.command("VSplit".into(), window, cx);
+                anyhow::ensure!(
+                    self.model.panes.neighbor(false).is_some(),
+                    "HTML completion smoke requires two panes"
+                );
                 let buffer = &mut self.model.editor.buffer;
                 anyhow::ensure!(
                     buffer.text == "<but",
@@ -606,6 +714,15 @@ impl EditorView {
                     window.refresh();
                     return Ok(2);
                 }
+                let caret = self
+                    .caret_bounds()
+                    .ok_or_else(|| anyhow::anyhow!("Focused pane has no caret geometry"))?;
+                anyhow::ensure!(
+                    self.viewport
+                        .bounds
+                        .is_some_and(|bounds| bounds.contains(&caret.origin)),
+                    "Completion caret is outside the focused pane"
+                );
                 self.press_smoke_key("enter", window, cx)?;
                 Ok(3)
             }
@@ -617,6 +734,12 @@ impl EditorView {
                 .to_string()
                 .starts_with("<button") =>
             {
+                let owner = self.model.id();
+                self.command("PreviousPane".into(), window, cx);
+                anyhow::ensure!(
+                    self.model.id() == owner && self.model.editor.buffer.text == "<button",
+                    "The other pane did not receive the accepted real completion"
+                );
                 Ok(9)
             }
             _ => Ok(3),

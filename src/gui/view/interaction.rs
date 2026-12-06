@@ -98,22 +98,46 @@ impl EditorView {
     }
 
     fn explorer_key(&mut self, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        match k.key.as_str() {
-            "escape" => self.explorer.focused = false,
-            "up" | "w" => self.explorer.selected = self.explorer.selected.saturating_sub(1),
-            "down" | "s" => {
-                self.explorer.selected =
-                    (self.explorer.selected + 1).min(self.explorer.rows.len().saturating_sub(1))
+        let action = match k.key.as_str() {
+            "f5" => Some(Action::Refresh),
+            "f2" => Some(Action::RenameFile),
+            _ => input::translate(k).and_then(|key| self.model.keymap.resolve(Mode::Explorer, key)),
+        };
+
+        match action {
+            Some(Action::Normal) => self.explorer.focused = false,
+            Some(Action::Up | Action::PageUp) => {
+                let step = if action == Some(Action::PageUp) { 8 } else { 1 };
+                self.explorer.selected = self.explorer.selected.saturating_sub(step);
             }
-            "enter" => self.open_explorer_entry(self.explorer.selected, cx),
-            "left" => self.explorer.move_tree(false),
-            "right" => self.explorer.move_tree(true),
-            "f5" => self.refresh_explorer(),
-            "f2" => self.explorer_operation("RenameEntry", "", cx),
-            "delete" => self.explorer_operation("DeleteEntry", "", cx),
-            "n" if k.modifiers.shift => self.explorer_operation("NewDirectory", "", cx),
-            "n" => self.explorer_operation("NewFile", "", cx),
-            _ => {}
+            Some(Action::Down | Action::PageDown) => {
+                let step = if action == Some(Action::PageDown) {
+                    8
+                } else {
+                    1
+                };
+                self.explorer.selected =
+                    (self.explorer.selected + step).min(self.explorer.rows.len().saturating_sub(1));
+            }
+            Some(Action::Submit) => self.open_explorer_entry(self.explorer.selected, cx),
+            Some(Action::Right) => self.explorer.move_tree(true),
+            Some(Action::FindFiles) => {
+                self.explorer.focused = false;
+                self.model.editor.set_mode(Mode::Command);
+                self.model.editor.command = "Files ".into();
+                self.reconcile_editor_state(cx);
+            }
+            Some(Action::Palette | Action::Explorer) => {
+                self.explorer.focused = false;
+                let command = if action == Some(Action::Palette) {
+                    "Commands"
+                } else {
+                    "Explorer"
+                };
+                self.command(command.into(), window, cx);
+            }
+            Some(action) => self.explorer_action(action, cx),
+            None => {}
         }
 
         self.explorer_scroll
@@ -277,6 +301,14 @@ impl EditorView {
                     String::new(),
                     cx,
                 ),
+                Action::Refresh
+                | Action::CreateFile
+                | Action::CreateDirectory
+                | Action::RenameFile
+                | Action::DeleteFile
+                | Action::ParentDirectory => {
+                    self.explorer_action(action, cx);
+                }
                 Action::Snippets => self.snippet_picker(String::new(), cx),
                 Action::Buffers => self.command("Buffers".into(), window, cx),
                 Action::Palette => self.command("Commands".into(), window, cx),
@@ -340,8 +372,16 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.confirmation.is_some() || self.services.workspace_executing() || self.files.quitting
+        {
+            return;
+        }
+
         self.dismiss_popup();
-        self.explorer.focused = false;
+        if self.explorer.focused {
+            self.model.keymap.clear();
+            self.explorer.focused = false;
+        }
         self.focus(window, cx);
         if self.prompt || self.manager_ui.open || self.model.editor.mode == Mode::Command {
             return;

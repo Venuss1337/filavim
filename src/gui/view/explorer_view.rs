@@ -8,6 +8,18 @@ use serde_json::json;
 use std::path::{Component, Path};
 
 impl EditorView {
+    pub(super) fn explorer_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        match action {
+            Action::Refresh => self.refresh_explorer(),
+            Action::CreateFile => self.explorer_operation("NewFile", "", cx),
+            Action::CreateDirectory => self.explorer_operation("NewDirectory", "", cx),
+            Action::RenameFile => self.explorer_operation("RenameEntry", "", cx),
+            Action::DeleteFile => self.explorer_operation("DeleteEntry", "", cx),
+            Action::ParentDirectory => self.explorer.move_tree(false),
+            _ => {}
+        }
+    }
+
     pub(super) fn open_explorer_entry(&mut self, index: usize, cx: &mut Context<Self>) {
         self.explorer.focused = true;
         if let Some(path) = self.explorer.activate(index) {

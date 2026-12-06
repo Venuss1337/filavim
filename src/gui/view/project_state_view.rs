@@ -123,7 +123,7 @@ impl EditorView {
                 .into_iter()
                 .map(|path| {
                     let available = kind.available(&path);
-                    let label = path.display().to_string();
+                    let label = crate::paths::display_path(&path);
                     let mut item = Item::file(path, label);
                     item.detail = if available {
                         String::new()

@@ -54,6 +54,20 @@ struct CommandLine {
 }
 
 impl EditorView {
+    pub(super) fn invalidate_document_rows(&mut self, document: u64) {
+        for viewport in
+            std::iter::once(&mut self.viewport).chain(self.parked_viewports.values_mut())
+        {
+            if viewport
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.document == document)
+            {
+                viewport.cache = None;
+            }
+        }
+    }
+
     pub(super) fn char_at(&self, position: Point<Pixels>) -> Option<usize> {
         self.viewport.char_at(position, self.line_height())
     }

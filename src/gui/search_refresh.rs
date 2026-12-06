@@ -152,13 +152,13 @@ impl EditorView {
                             );
                         }
 
-                        view.viewport.cache = None;
+                        view.invalidate_document_rows(document);
                         view.reconcile_editor_state(cx);
                     }
                     Err(error) => {
                         view.model.editor.search_error = true;
                         view.model.editor.search_ranges.clear();
-                        view.viewport.cache = None;
+                        view.invalidate_document_rows(view.model.id());
                         view.model
                             .editor
                             .notify(format!("Search failed: {error:#}"), true);

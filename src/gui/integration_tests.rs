@@ -1053,7 +1053,17 @@ fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppCon
     }
     assert!(file.is_file());
 
-    command(cx, &format!("e {}", file.display()));
+    view.update(cx, |v, cx| {
+        v.explorer.focused = false;
+        v.request(
+            Request::Open {
+                path: file.clone(),
+                revision: v.model.editor.buffer.revision,
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
     cx.simulate_keystrokes("i");
     cx.simulate_input("return 42");
     cx.simulate_keystrokes("escape");

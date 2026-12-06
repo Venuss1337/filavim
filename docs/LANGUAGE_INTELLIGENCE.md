@@ -313,6 +313,13 @@ Tailwind v4 and ESLint JSX/TSX parser setups were outside the Milestone 4.3 real
 See [TESTING.md](TESTING.md) for reproduction commands.
 
 
+## Language services in splits
+
+Two panes showing one file share its document ID, revision, parser and LSP
+synchronization. Completion, signature help and other document-scoped popups
+follow the focused pane. Switching focus cancels the previous pane's pending
+popup work. Restoring a workspace session does not grant project trust.
+
 ## Milestone 4.3.1 acceptance
 
 On Windows x64, Tailwind Language Server 0.16.0 with project Tailwind 4.3.5
@@ -322,6 +329,11 @@ showed its hover and published conflicting-utility diagnostics. HTML
 completion remained available alongside Tailwind. The fixture exercised
 individual Stop and Restart, trust revocation and an unrelated trusted project.
 Run the opt-in fixture in [TESTING.md](TESTING.md) to reproduce it.
+
+The Windows x64 ecosystem rerun also verified Tailwind 3.4.19 configuration
+discovery and completion. ESLint 9.39.1 with the TypeScript ESLint parser 8.48.1
+parsed a real TSX fixture with type annotations and JSX. The editor applied and
+undid an ESLint fix while a separate TypeScript diagnostic remained available.
 
 The grammar fixtures exercise the native editor's background syntax worker
 without starting language servers. They check exact token categories and

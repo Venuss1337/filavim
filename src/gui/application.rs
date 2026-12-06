@@ -81,7 +81,8 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
             && text.contains("picker_ready=Ok(Ok(()))")
             && text.contains("floating_confirmation=Ok(Ok(()))")
             && text.contains("floating_information=Ok(Ok(()))")
-            && text.contains("cursor_motion=Ok(())"),
+            && text.contains("cursor_motion=Ok(())")
+            && (!cfg!(windows) || text.contains("split_interaction=Ok(Ok(()))")),
         "native smoke checks failed: {text}"
     );
 
@@ -296,6 +297,18 @@ fn schedule_smoke(
             })
         });
         executor.timer(std::time::Duration::from_millis(250)).await;
+        let split_setup = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_split_setup(window, cx))
+        });
+        executor.timer(std::time::Duration::from_millis(250)).await;
+        let split_input = window.update(cx, |root, w, cx| {
+            let targets = root.with_editor(w, cx, |view, _, _| view.smoke_split_pointer_targets())?;
+            post_smoke_pointer(w, targets)
+        });
+        executor.timer(std::time::Duration::from_millis(250)).await;
+        let split_interaction = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_split_finish(window, cx))
+        });
         let mut motion = Ok(());
 
         if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
@@ -337,7 +350,7 @@ fn schedule_smoke(
             })
             .unwrap_or_else(|e| format!("window error: {e}"));
         let text = format!(
-            "cursor_motion={motion:?}\ninput_and_undo={exercised:?}\nresize_and_cursor_geometry={geometry:?}\nfloating_picker={popup:?}\npicker_ready={popup_ready:?}\nfloating_confirmation={confirmation:?}\nfloating_information={information:?}\nproject_and_save={project:?}\nproject_ready={project_ready:?}\nafter settling: {first}after idle: {second}"
+            "cursor_motion={motion:?}\ninput_and_undo={exercised:?}\nresize_and_cursor_geometry={geometry:?}\nfloating_picker={popup:?}\npicker_ready={popup_ready:?}\nfloating_confirmation={confirmation:?}\nfloating_information={information:?}\nproject_and_save={project:?}\nproject_ready={project_ready:?}\nsplit_setup={split_setup:?}\nsplit_input={split_input:?}\nsplit_interaction={split_interaction:?}\nafter settling: {first}after idle: {second}"
         );
         let _ = executor
             .spawn(async move { std::fs::write(report, text) })
@@ -345,6 +358,47 @@ fn schedule_smoke(
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+fn post_smoke_pointer(window: &Window, targets: [Point<Pixels>; 3]) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
+        const LEFT_BUTTON_DOWN: usize = 0x0001;
+        let handle = HasWindowHandle::window_handle(window)
+            .map_err(|error| anyhow::anyhow!("Cannot access native window: {error:?}"))?;
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            anyhow::bail!("Native smoke requires a Windows HWND");
+        };
+        let [divider, dragged, text] = targets;
+        let events = [
+            (WM_LBUTTONDOWN, LEFT_BUTTON_DOWN, divider),
+            (WM_MOUSEMOVE, LEFT_BUTTON_DOWN, dragged),
+            (WM_LBUTTONUP, 0, dragged),
+            (WM_LBUTTONDOWN, LEFT_BUTTON_DOWN, text),
+            (WM_LBUTTONUP, 0, text),
+        ];
+        for (message, button, position) in events {
+            let scale = window.scale_factor();
+            let x = (f32::from(position.x) * scale).round() as u16;
+            let y = (f32::from(position.y) * scale).round() as u16;
+            let coordinates = (u32::from(x) | (u32::from(y) << 16)) as isize;
+            anyhow::ensure!(
+                unsafe { PostMessageW(handle.hwnd.get() as _, message, button, coordinates) } != 0,
+                "Cannot post native pointer event: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, targets);
+        anyhow::bail!("Native pointer smoke is available on Windows")
+    }
 }
 
 /// Start the platform move loop only after a real drag, not a title-bar click.

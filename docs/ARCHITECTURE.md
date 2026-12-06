@@ -117,6 +117,28 @@ back into editing or reshape the document just because a corner moved.
 
 ## Asynchronous lifecycles
 
+### Project workflows
+
+The [explorer](../src/gui/explorer.rs) owns indexed paths, expansion and tree
+selection. File creation, rename and deletion use the ordered workspace edit
+planner and reconcile open documents through the same path as server edits.
+Directory creation uses the workspace path checks and the serialized file job.
+
+[Project state](../src/gui/project_state.rs) persists bounded recents and one
+session. It stores tab and pane metadata with no buffer text. Startup reads
+tracked disk snapshots on the executor and gives restored documents fresh IDs.
+Recovery owns unsaved text, and the language manager continues to own trust.
+
+[Navigation](../src/gui/view/navigation_view.rs) retains bounded result rows
+and history locations and cancels superseded search jobs. [Project
+replacement](../src/gui/project_replace.rs) retains only bounded match edits
+and their source identities. The workspace planner verifies captured
+baselines before interpreting positions and revalidates them at execution.
+[Git](../src/git.rs) owns subprocess arguments and index operations, while
+the [Git view](../src/gui/view/git_view.rs) maps rows to explicit actions.
+[Snippet insertion](../src/gui/view/snippet_view.rs) reuses the LSP expansion
+and numbered field session.
+
 ### File operations and documents
 
 `Editor::act`/commands return typed `Request`s. `EditorView::request` handles

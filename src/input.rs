@@ -412,9 +412,6 @@ impl Action {
             NewTab | NextTab | PreviousTab => {
                 Some("Tab-page actions are not available; use document buffer actions")
             }
-            Refresh | CreateFile | CreateDirectory | RenameFile | DeleteFile | ParentDirectory => {
-                Some("This action has no native keyboard implementation; use the explorer controls")
-            }
             ToggleComment | Unindent | ClearInput | Complete | Hover | Definition
             | Implementation | References | RenameSymbol | CodeActions | FormatDocument
             | SignatureHelp | LspInfo | Settings | Setup | GitStatus | GitDiff | GitStage
@@ -424,7 +421,8 @@ impl Action {
             | Cut | Paste | Save | Quit | New | Help | Submit | SearchNext | Noop | FindFiles
             | LiveGrep | Buffers | Palette | Projects | Explorer | CloseBuffer | NextBuffer
             | PreviousBuffer | SplitVertical | SplitHorizontal | FocusNext | FocusPrevious
-            | GrowSplit | ShrinkSplit | CloseView | RecentFiles | Snippets => None,
+            | GrowSplit | ShrinkSplit | CloseView | RecentFiles | Snippets | Refresh
+            | CreateFile | CreateDirectory | RenameFile | DeleteFile | ParentDirectory => None,
         }
     }
 }
@@ -585,9 +583,12 @@ impl Keymap {
             ("a", Action::ParentDirectory),
             ("left", Action::ParentDirectory),
             ("d", Action::Submit),
-            ("right", Action::Submit),
+            ("right", Action::Right),
             ("i", Action::CreateFile),
             ("shift-i", Action::CreateDirectory),
+            ("n", Action::CreateFile),
+            ("shift-n", Action::CreateDirectory),
+            ("delete", Action::DeleteFile),
             ("r", Action::RenameFile),
             ("x", Action::DeleteFile),
             ("ctrl-r", Action::Refresh),

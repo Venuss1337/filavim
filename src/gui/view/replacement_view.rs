@@ -213,8 +213,14 @@ impl EditorView {
                 .first()
                 .is_some_and(|row| matches!(row.choice, Choice::ApplyReplacements))
         });
-        if self.replacement.pending.is_none() && !preview_focused {
+        let entering_replacement =
+            self.replacement.query.is_some() && self.model.editor.mode == Mode::Command;
+        if self.replacement.pending.is_none() && !preview_focused && !entering_replacement {
             return false;
+        }
+        if entering_replacement {
+            self.model.editor.command.clear();
+            self.model.editor.set_mode(Mode::Normal);
         }
         self.replacement.cancel();
         self.dismiss_popup();

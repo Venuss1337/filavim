@@ -668,9 +668,9 @@ fn server_apply_edit_rejection_and_stale_approval_reply_without_mutation() {
         );
         until(|| {
             s.poll(&mut d);
-            s.workspace_approval.is_some()
+            s.workspace_approval().is_some()
         });
-        let token = s.workspace_approval.as_ref().unwrap().token;
+        let token = s.workspace_approval().unwrap().token;
         if stale {
             d.editor.buffer.insert("new");
         }
@@ -715,10 +715,10 @@ fn client_action_and_duplicate_server_request_apply_once_and_remap_uris() {
     s.accept(&mut d);
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
     assert_eq!(d.editor.buffer.text.to_string(), "Ralue");
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     until(|| {
         s.poll(&mut d);
@@ -966,7 +966,7 @@ fn real_rust_analyzer_create_module_resource_action() {
     let module = loop {
         s.poll(&mut d);
         s.update(&d);
-        if let Some(approval) = &s.workspace_approval {
+        if let Some(approval) = s.workspace_approval() {
             let token = approval.token;
             s.workspace_answer(&d, token, true);
         }
@@ -1198,9 +1198,9 @@ fn server_can_reuse_a_completed_request_id_and_partial_failures_report_the_index
     s.request(&d, Kind::Execute, Some(json!({"command":"mock.fix"})));
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, false);
     until(|| wire_response(&log).is_some());
     let created = temp.path().join("created");
@@ -1218,13 +1218,13 @@ fn server_can_reuse_a_completed_request_id_and_partial_failures_report_the_index
     s.request(&d, Kind::Execute, Some(json!({"command":"mock.fix"})));
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
     let original = std::fs::metadata(&kept).unwrap().permissions();
     let mut readonly = original.clone();
     readonly.set_readonly(true);
     std::fs::set_permissions(&kept, readonly).unwrap();
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     let responses = || {
         std::fs::read_to_string(&log)
@@ -1311,9 +1311,9 @@ fn deleting_the_last_file_can_execute_a_command_and_acknowledge_its_nested_edit(
     );
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     until(|| {
         s.poll(&mut d);
@@ -1399,9 +1399,9 @@ fn catalog_rename_reuses_the_running_process_during_asynchronous_path_resolution
     );
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     until(|| {
         s.poll(&mut d);

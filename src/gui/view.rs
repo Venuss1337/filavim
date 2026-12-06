@@ -292,7 +292,7 @@ impl EditorView {
     }
 
     fn input_enabled(&self) -> bool {
-        !self.services.workspace_executing
+        !self.services.workspace_executing()
             && !self.explorer.focused
             && !self.manager_ui.open
             && !self.prompt
@@ -938,7 +938,7 @@ impl EditorView {
     fn workspace_confirmation(&mut self, cx: &mut Context<Self>) {
         if self.confirmation.is_none()
             && !self.busy
-            && let Some(approval) = &self.services.workspace_approval
+            && let Some(approval) = self.services.workspace_approval()
         {
             let token = approval.token;
             self.dismiss_popup();
@@ -1792,8 +1792,7 @@ impl EditorView {
         {
             let count = self
                 .services
-                .workspace_approval
-                .as_ref()
+                .workspace_approval()
                 .filter(|a| a.token == *token)
                 .map_or(0, |a| a.summaries.len() + a.reasons.len());
             *position = match k.key.as_str() {
@@ -1919,7 +1918,7 @@ impl EditorView {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.services.file_busy = self.workspace_file_busy();
 
-        if self.services.workspace_executing
+        if self.services.workspace_executing()
             || self.services.workspace_preparing() && event.keystroke.key == "escape"
         {
             if event.keystroke.key == "escape" {
@@ -2767,8 +2766,7 @@ impl EditorView {
 
         let approval = self
             .services
-            .workspace_approval
-            .as_ref()
+            .workspace_approval()
             .filter(|approval| approval.token == token)?;
 
         if !expanded {
@@ -2908,8 +2906,7 @@ impl EditorView {
             ),
             Decision::Workspace { token, .. } => self
                 .services
-                .workspace_approval
-                .as_ref()
+                .workspace_approval()
                 .filter(|a| a.token == *token)
                 .map_or_else(
                     || "Expired workspace plan".into(),

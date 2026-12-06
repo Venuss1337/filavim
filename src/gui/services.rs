@@ -7,6 +7,9 @@
 //! session in [`super::completion`]. GPUI drawing stays in the native view.
 mod analysis;
 mod responses;
+mod workspace;
+use workspace::WorkspaceEdits;
+pub use workspace::{WorkspaceApproval, apply_plan, reconcile_workspace};
 
 pub use analysis::{Diagnostic, DiagnosticReport, SyntaxSnapshot};
 use analysis::{DiagnosticStore, DocumentSyntax};
@@ -224,50 +227,6 @@ struct Pending {
     mode: crate::editor::Mode,
 }
 
-pub struct WorkspaceApproval {
-    pub token: u64,
-    pub summaries: Vec<String>,
-    pub reasons: Vec<String>,
-    plan: lsp::workspace::Plan,
-    context: WorkspaceContext,
-}
-
-struct WorkspaceReplyTarget {
-    server_key: String,
-    request_id: Value,
-    server_started: std::time::Instant,
-}
-
-struct WorkspaceContext {
-    root: PathBuf,
-    token: u64,
-    indexed: bool,
-    documents: Vec<lsp::workspace::OpenDocument>,
-
-    reply: Option<WorkspaceReplyTarget>,
-    command: Option<(String, Value)>,
-    subscriptions: Vec<(String, std::time::Instant, Value)>,
-}
-
-struct FileNotifications {
-    key: String,
-    started: std::time::Instant,
-    messages: Vec<(String, Value)>,
-}
-
-enum WorkspaceJob {
-    Workspace {
-        value: Value,
-        root: PathBuf,
-        context: WorkspaceContext,
-        encoding: Encoding,
-    },
-    CommitWorkspace {
-        plan: lsp::workspace::Plan,
-        context: WorkspaceContext,
-    },
-}
-
 fn same_document_uri(a: &str, b: &str) -> bool {
     a == b
         || match (lsp::path(a), lsp::path(b)) {
@@ -280,15 +239,7 @@ fn same_document_uri(a: &str, b: &str) -> bool {
 /// Call `update` after logical changes and `poll` on worker wakes; neither waits
 /// for a server reply. Installation state is owned separately by `manager`.
 pub struct Services {
-    workspace_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    workspace_progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    workspace_total: usize,
-    workspace_task: Option<std::sync::mpsc::Receiver<Prepared>>,
-    workspace_requests: BTreeSet<String>,
-    workspace_keep: BTreeSet<String>,
-    pub workspace_approval: Option<WorkspaceApproval>,
-    pub workspace_executing: bool,
-    workspace_planning: bool,
+    workspace: WorkspaceEdits,
     pub file_busy: bool,
     pub workspace_changed: bool,
 
@@ -329,15 +280,7 @@ pub struct Services {
 impl Services {
     pub fn new(root: PathBuf) -> Self {
         Self {
-            workspace_requests: BTreeSet::new(),
-            workspace_keep: BTreeSet::new(),
-            workspace_cancel: Default::default(),
-            workspace_progress: Default::default(),
-            workspace_total: 0,
-            workspace_task: None,
-            workspace_approval: None,
-            workspace_executing: false,
-            workspace_planning: false,
+            workspace: Default::default(),
             file_busy: false,
             workspace_changed: false,
             notifications: Default::default(),
@@ -477,7 +420,7 @@ impl Services {
     }
 
     pub fn update(&mut self, docs: &Documents) {
-        if self.shutting_down || self.workspace_executing {
+        if self.shutting_down || self.workspace_executing() {
             return;
         }
 
@@ -674,7 +617,7 @@ impl Services {
         if self.manager.busy {
             desired.extend(self.servers.keys().cloned());
         }
-        desired.extend(self.workspace_keep.iter().cloned());
+        desired.extend(self.workspace.leased_servers().iter().cloned());
         desired.extend(
             self.pending
                 .values()
@@ -1420,26 +1363,7 @@ impl Services {
                 }
                 lsp::Event::ServerRequest { id, method, params } => {
                     if method == "workspace/applyEdit" {
-                        let encoding = self.servers[&key].encoding;
-                        let started = self.servers[&key].started;
-                        let request_key = format!("{key}:{started:?}:{id}");
-                        // A repeated active request ID cannot redirect an approved
-                        // plan. IDs may be reused legitimately after its reply.
-                        if !self.workspace_requests.insert(request_key) {
-                            continue;
-                        }
-
-                        self.workspace_plan(
-                            docs,
-                            params["edit"].clone(),
-                            encoding,
-                            Some(WorkspaceReplyTarget {
-                                server_key: key.clone(),
-                                request_id: id,
-                                server_started: started,
-                            }),
-                            None,
-                        );
+                        self.receive_workspace_edit(docs, &key, id, params);
                         continue;
                     }
 
@@ -1576,87 +1500,11 @@ impl Services {
         }
     }
 
-    fn finish_workspace_commit(
-        &mut self,
-        docs: &mut Documents,
-        context: WorkspaceContext,
-        mut outcome: lsp::workspace::Outcome,
-        notifications: Vec<FileNotifications>,
-    ) {
-        self.workspace_executing = false;
-
-        if let Err(error) = reconcile_workspace(docs, &outcome) {
-            if let Some(failure) = &mut outcome.failure {
-                failure
-                    .reason
-                    .push_str(&format!("; editor reconciliation: {error}"));
-            } else {
-                outcome.failure = Some(error);
-            }
-        }
-
-        // Keep the initiating server alive through its reply and optional follow-up command.
-        if let Some(target) = &context.reply {
-            self.workspace_keep.insert(target.server_key.clone());
-        }
-        if let Some((key, _)) = &context.command {
-            self.workspace_keep.insert(key.clone());
-        }
-        self.workspace_invalidate(docs, &outcome, &context.documents);
-
-        for FileNotifications {
-            key,
-            started,
-            messages,
-        } in notifications
-        {
-            if let Some(server) = self.servers.get(&key)
-                && server.started == started
-            {
-                for (method, params) in messages {
-                    server.client.notify(&method, params);
-                }
-            }
-        }
-
-        self.update(docs);
-        self.workspace_reply(&context, outcome.response());
-        self.workspace_changed = outcome.applied.iter().any(|a| a.changed_disk());
-        let message = outcome.summary();
-        self.notification(
-            if outcome.failure.is_some() {
-                super::toast::Category::Error
-            } else {
-                super::toast::Category::Success
-            },
-            "Workspace edit",
-            &message,
-        );
-        self.message = Some(message);
-
-        if outcome.failure.is_none()
-            && let Some((server, mut command)) = context.command
-        {
-            command["filavimServer"] = Value::String(server);
-            self.request(docs, Kind::Execute, Some(command));
-        }
-
-        self.workspace_keep.clear();
-        self.update(docs);
-    }
-
     fn publish_prepared(&mut self, docs: &mut Documents) -> bool {
         let mut changed = false;
         let mut ready = Vec::new();
 
-        if let Some(result) = self
-            .workspace_task
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.workspace_task = None;
-            ready.push(result);
-        }
+        let workspace_result = self.workspace.take_result();
 
         if let Some(worker) = &mut self.preparation {
             const MAX_PREPARED_RESULTS_PER_POLL: usize = 16;
@@ -1669,49 +1517,14 @@ impl Services {
             }
         }
 
+        // Collect both sources before publication: applying a workspace result may enqueue new work.
+        if let Some(result) = workspace_result {
+            self.publish_workspace(docs, result);
+            changed = true;
+        }
+
         for result in ready {
             match result {
-                Prepared::Workspace(context, result) => {
-                    self.workspace_planning = false;
-
-                    match result {
-                        Err(error) => {
-                            let reason = error.to_string();
-                            self.workspace_reply(&context, json!({
-                                "applied": false, "failureReason": reason, "failedChange": error.index
-                            }));
-                            self.message = Some(reason);
-                        }
-                        Ok(_) if self.workspace_cancel.load(Ordering::Relaxed) => {
-                            let reason = "Workspace edit cancelled before execution";
-                            self.workspace_reply(
-                                &context,
-                                json!({"applied": false, "failureReason": reason}),
-                            );
-                            self.message = Some(reason.into());
-                        }
-                        Ok(plan) => {
-                            let token = context.token;
-                            let needs_confirmation = !plan.confirmations.is_empty();
-                            self.workspace_approval = Some(WorkspaceApproval {
-                                token,
-                                summaries: plan.steps.iter().map(|s| s.summary.clone()).collect(),
-                                reasons: plan.confirmations.clone(),
-                                plan,
-                                context,
-                            });
-                            if !needs_confirmation {
-                                self.workspace_answer(docs, token, true);
-                            }
-                        }
-                    }
-
-                    changed = true;
-                }
-                Prepared::Committed(context, outcome, notifications) => {
-                    self.finish_workspace_commit(docs, context, outcome, notifications);
-                    changed = true;
-                }
                 Prepared::Diagnostics {
                     publication,
                     items,
@@ -2058,326 +1871,6 @@ impl Services {
                 None
             }
             choice => Some(choice),
-        }
-    }
-
-    pub fn workspace_edit(
-        &mut self,
-        docs: &Documents,
-        value: Value,
-        encoding: Encoding,
-        command: Option<(String, Value)>,
-    ) {
-        self.workspace_plan(docs, value, encoding, None, command);
-    }
-
-    fn workspace_submit(&mut self, job: WorkspaceJob) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.workspace_task = Some(rx);
-        let cancel = self.workspace_cancel.clone();
-        let progress = self.workspace_progress.clone();
-        std::thread::spawn(move || {
-            let result = match job {
-                WorkspaceJob::Workspace {
-                    value,
-                    root,
-                    context,
-                    encoding,
-                } => {
-                    let result = lsp::workspace::plan_cancellable(
-                        &value,
-                        &root,
-                        context.documents.clone(),
-                        encoding,
-                        &cancel,
-                    );
-                    Prepared::Workspace(context, result)
-                }
-                WorkspaceJob::CommitWorkspace { plan, context } => {
-                    let outcome =
-                        lsp::workspace::execute_with_progress(plan, &cancel, |completed, _| {
-                            progress.store(completed, Ordering::Relaxed);
-                            crate::background::wake();
-                        });
-                    let notifications = context
-                        .subscriptions
-                        .iter()
-                        .map(|(key, started, options)| FileNotifications {
-                            key: key.clone(),
-                            started: *started,
-                            messages: lsp::workspace::notifications(&outcome, options),
-                        })
-                        .collect();
-                    Prepared::Committed(context, outcome, notifications)
-                }
-            };
-            let _ = tx.send(result);
-            crate::background::wake();
-        });
-    }
-
-    #[cfg(all(test, feature = "gpui-tests"))]
-    pub(crate) fn wait_workspace_task(&mut self) {
-        if let Some(receiver) = self.workspace_task.take() {
-            let result = receiver
-                .recv_timeout(Duration::from_secs(10))
-                .expect("Workspace worker acknowledgement");
-            let (tx, rx) = std::sync::mpsc::channel();
-            tx.send(result).unwrap();
-            self.workspace_task = Some(rx);
-        }
-    }
-
-    pub fn cancel_workspace(&mut self, docs: &Documents) {
-        if let Some(approval) = &self.workspace_approval {
-            let token = approval.token;
-            self.workspace_answer(docs, token, false);
-        } else if self.workspace_active() {
-            self.workspace_cancel.store(true, Ordering::Relaxed);
-            self.message = Some(
-                "Workspace cancellation requested; committed changes and backups are retained"
-                    .into(),
-            );
-        }
-    }
-
-    pub fn workspace_preparing(&self) -> bool {
-        self.workspace_planning
-    }
-
-    pub fn workspace_status(&self) -> Option<String> {
-        if self.workspace_executing {
-            Some(format!(
-                "Workspace edit: {}/{} processed · Esc cancels",
-                self.workspace_progress.load(Ordering::Relaxed),
-                self.workspace_total
-            ))
-        } else if self.workspace_planning {
-            Some("Planning workspace edit · Esc cancels".into())
-        } else if self.workspace_approval.is_some() {
-            Some("Review workspace edit".into())
-        } else {
-            None
-        }
-    }
-
-    pub fn workspace_active(&self) -> bool {
-        self.workspace_planning || self.workspace_executing || self.workspace_approval.is_some()
-    }
-
-    fn workspace_reply(&mut self, context: &WorkspaceContext, mut result: Value) {
-        if !context.indexed
-            && let Some(result) = result.as_object_mut()
-        {
-            result.remove("failedChange");
-        }
-
-        if let Some(WorkspaceReplyTarget {
-            server_key: key,
-            request_id: id,
-            server_started: started,
-        }) = &context.reply
-        {
-            self.workspace_requests
-                .remove(&format!("{key}:{started:?}:{id}"));
-
-            if let Some(server) = self.servers.get(key)
-                && server.started == *started
-            {
-                server.client.respond(id.clone(), result);
-            }
-        }
-    }
-
-    fn workspace_plan(
-        &mut self,
-        docs: &Documents,
-        value: Value,
-        encoding: Encoding,
-        reply: Option<WorkspaceReplyTarget>,
-        command: Option<(String, Value)>,
-    ) {
-        let documents = docs
-            .order
-            .iter()
-            .filter_map(|id| {
-                let e = docs.get(*id)?;
-
-                Some(lsp::workspace::OpenDocument {
-                    id: *id,
-                    path: e.buffer.path.clone()?,
-                    snapshot: lsp::Snapshot {
-                        text: e.buffer.text.clone(),
-                        revision: e.buffer.revision,
-                    },
-                    baseline: e.buffer.disk_state.clone(),
-                    dirty: e.buffer.dirty(),
-                })
-            })
-            .collect();
-        self.serial += 1;
-        let context = WorkspaceContext {
-            root: self.root.clone(),
-            token: self.serial,
-            indexed: value.get("changes").is_none() && value["documentChanges"].is_array(),
-            documents,
-            reply,
-            command,
-            subscriptions: Vec::new(),
-        };
-
-        if self.workspace_active() || self.file_busy || self.shutting_down {
-            self.workspace_reply(&context,json!({"applied":false,"failureReason":"Another file/workspace operation is active; retry after it finishes"}));
-            self.message = Some(
-                "Workspace edit not started: another file/workspace operation is active".into(),
-            );
-            return;
-        }
-
-        if let Err(error) = lsp::validate_workspace_edit(&value) {
-            let reason = error.to_string();
-            self.workspace_reply(&context, json!({"applied":false,"failureReason":reason}));
-            self.message = Some(reason);
-            return;
-        }
-
-        self.workspace_cancel = Default::default();
-        self.workspace_progress = Default::default();
-        self.workspace_total = 0;
-        self.workspace_planning = true;
-        self.panel = None;
-        self.signature = None;
-        self.workspace_submit(WorkspaceJob::Workspace {
-            value,
-            root: self.root.clone(),
-            context,
-            encoding,
-        });
-    }
-
-    pub fn workspace_answer(&mut self, docs: &Documents, token: u64, approved: bool) {
-        if self
-            .workspace_approval
-            .as_ref()
-            .is_none_or(|a| a.token != token)
-        {
-            return;
-        }
-
-        let mut approval = self.workspace_approval.take().unwrap();
-        let valid = crate::paths::path_key(&approval.context.root)
-            == crate::paths::path_key(&self.root)
-            && approval.context.documents.iter().all(|d| {
-                docs.get(d.id).is_some_and(|e| {
-                    e.buffer.path.as_ref() == Some(&d.path)
-                        && e.buffer.revision == d.snapshot.revision
-                })
-            })
-            && docs
-                .order
-                .iter()
-                .filter_map(|id| docs.get(*id))
-                .filter(|e| e.buffer.path.is_some())
-                .count()
-                == approval.context.documents.len();
-        let owner_alive = approval.context.reply.as_ref().is_none_or(|target| {
-            self.servers.get(&target.server_key).is_some_and(|server| {
-                server.started == target.server_started
-                    && !server.stopped
-                    && !server.client.stopped.load(Ordering::Acquire)
-            })
-        });
-
-        if !approved || !valid || !owner_alive || self.file_busy || self.shutting_down {
-            let reason = if !approved {
-                "Workspace edit rejected/cancelled by user"
-            } else {
-                "Request owner, document or file-operation state changed; request a fresh workspace edit"
-            };
-
-            self.workspace_reply(
-                &approval.context,
-                json!({"applied":false,"failureReason":reason}),
-            );
-            self.message = Some(reason.into());
-            return;
-        }
-
-        approval.context.subscriptions = self
-            .servers
-            .iter()
-            .map(|(key, server)| {
-                (
-                    key.clone(),
-                    server.started,
-                    server.capabilities["workspace"]["fileOperations"].clone(),
-                )
-            })
-            .collect();
-        self.workspace_total = approval.plan.steps.len();
-        self.workspace_executing = true;
-        let affected: BTreeSet<_> = approval
-            .context
-            .documents
-            .iter()
-            .filter(|d| approval.plan.steps.iter().any(|s| s.touches(&d.path)))
-            .map(|d| d.id)
-            .collect();
-        let cancelled: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| p.kind != Kind::Execute && affected.contains(&p.document))
-            .map(|(id, _)| *id)
-            .collect();
-
-        for id in cancelled {
-            if let Some(p) = self.pending.remove(&id)
-                && let Some(server) = self.servers.get(&p.server)
-            {
-                server.client.cancel(id);
-            }
-        }
-
-        self.completion = None;
-        self.panel = None;
-        self.signature = None;
-        self.workspace_submit(WorkspaceJob::CommitWorkspace {
-            plan: approval.plan,
-            context: approval.context,
-        });
-    }
-
-    fn workspace_invalidate(
-        &mut self,
-        docs: &Documents,
-        outcome: &lsp::workspace::Outcome,
-        before: &[lsp::workspace::OpenDocument],
-    ) {
-        let mut affected: BTreeSet<_> = before
-            .iter()
-            .filter(|d| outcome.applied.iter().any(|s| s.touches(&d.path)))
-            .map(|d| d.id)
-            .collect();
-        affected.extend(docs.order.iter().filter_map(|id| {
-            docs.get(*id)
-                .and_then(|e| e.buffer.path.as_ref())
-                .filter(|p| outcome.applied.iter().any(|s| s.touches(p)))
-                .map(|_| *id)
-        }));
-
-        for id in &affected {
-            self.syntax.invalidate(*id);
-        }
-        self.diagnostics.invalidate(&affected);
-
-        for server in self.servers.values_mut() {
-            for id in &affected {
-                if let Some(SyncedDocument { uri, .. }) = server.documents.remove(id) {
-                    server
-                        .client
-                        .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
-                }
-            }
         }
     }
 
@@ -2746,12 +2239,7 @@ impl Services {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(approval) = self.workspace_approval.take() {
-            self.workspace_reply(
-                &approval.context,
-                json!({"applied":false,"failureReason":"Application shutting down"}),
-            );
-        }
+        self.reject_approval_on_shutdown();
 
         self.shutting_down = true;
         self.manager.shutdown();
@@ -2761,8 +2249,8 @@ impl Services {
     }
 
     pub fn stopped(&self) -> bool {
-        !self.workspace_executing
-            && !self.workspace_planning
+        !self.workspace_executing()
+            && !self.workspace_preparing()
             && !self.manager.busy
             && self
                 .servers
@@ -2823,187 +2311,6 @@ pub fn git_rows(event: crate::git::Event) -> (String, Vec<Row>) {
         ),
         _ => ("Git operation completed".into(), Vec::new()),
     }
-}
-
-/// Replay the committed prefix into the editor. Each text step must still match its
-/// planned snapshot. Preserve newer edits and record the first reconciliation failure.
-/// Text edits share one undo group per document and remain unsaved.
-pub fn reconcile_workspace(
-    docs: &mut Documents,
-    outcome: &lsp::workspace::Outcome,
-) -> Result<(), lsp::workspace::Failure> {
-    use lsp::workspace::Operation;
-    let mut grouped = BTreeSet::new();
-    let mut failure = None;
-
-    for applied in &outcome.applied {
-        for removed in &applied.displaced {
-            for id in docs.order.clone() {
-                let editor = docs.get_mut(id).unwrap();
-
-                if editor
-                    .buffer
-                    .path
-                    .as_ref()
-                    .is_some_and(|p| lsp::workspace::relative_path(p, removed).is_some())
-                {
-                    editor.buffer.path = None;
-                    editor.buffer.disk_state = None;
-                    editor.buffer.mark_recovered();
-                    editor.snippet = None;
-                }
-            }
-        }
-
-        match &applied.step.operation {
-            Operation::Text {
-                path,
-                before,
-                edits,
-            } => {
-                let id = if let Some(id) = docs.find(path) {
-                    id
-                } else {
-                    let mut buffer = Buffer::new(before.clone(), Some(path.clone()));
-                    buffer.disk_state = applied.baselines.get(path).cloned();
-
-                    match docs.add(buffer, false) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            failure.get_or_insert_with(|| lsp::workspace::Failure {
-                                index: applied.step.index,
-                                reason: format!("Cannot open workspace document: {error:#}"),
-                            });
-                            continue;
-                        }
-                    }
-                };
-
-                let editor = docs.get_mut(id).unwrap();
-
-                if editor.buffer.text != *before {
-                    failure.get_or_insert_with(|| lsp::workspace::Failure {
-                        index: applied.step.index,
-                        reason: "Document changed during workspace execution; disk prefix retained, new editor text preserved".into(),
-                    });
-                    continue;
-                }
-
-                if grouped.insert(id) {
-                    editor.buffer.end_group();
-                    editor.buffer.begin_group();
-                }
-
-                let mut cursor = editor.buffer.cursor;
-                let mut anchor = editor.anchor;
-
-                for (range, text) in edits {
-                    let inserted = text.chars().count();
-                    cursor = project_workspace_position(cursor, range, inserted);
-                    anchor = anchor.map(|at| project_workspace_position(at, range, inserted));
-                    editor.buffer.replace(range.clone(), text);
-                }
-
-                editor.buffer.cursor = cursor.min(editor.buffer.text.len_chars());
-                editor.buffer.snap_cursor();
-
-                if let Some(at) = anchor {
-                    let saved = editor.buffer.cursor;
-                    editor.buffer.cursor = at.min(editor.buffer.text.len_chars());
-                    editor.buffer.snap_cursor();
-                    editor.anchor = Some(editor.buffer.cursor);
-                    editor.buffer.cursor = saved;
-                }
-
-                editor.snippet = None;
-            }
-            Operation::Rename { from, to, .. } => {
-                for id in docs.order.clone() {
-                    let editor = docs.get_mut(id).unwrap();
-
-                    if let Some(path) = editor
-                        .buffer
-                        .path
-                        .as_ref()
-                        .map(|p| PathBuf::from(crate::paths::display_path(p)))
-                        && let Some(suffix) = lsp::workspace::relative_path(&path, from)
-                    {
-                        let path = if suffix.as_os_str().is_empty() {
-                            to.clone()
-                        } else {
-                            to.join(&suffix)
-                        };
-
-                        editor.buffer.disk_state = applied.baselines.get(&path).cloned();
-                        editor.buffer.path = Some(path);
-                        editor.snippet = None;
-                    }
-                }
-            }
-            Operation::Create { path, .. } => {
-                if let Some(id) = docs.find(path) {
-                    docs.get_mut(id).unwrap().buffer.disk_state =
-                        applied.baselines.get(path).cloned();
-                }
-            }
-            Operation::Delete { .. } | Operation::Ignore => (),
-        }
-    }
-
-    for id in grouped {
-        if let Some(editor) = docs.get_mut(id) {
-            editor.buffer.end_group();
-        }
-    }
-
-    failure.map_or(Ok(()), Err)
-}
-
-fn project_workspace_position(at: usize, range: &std::ops::Range<usize>, inserted: usize) -> usize {
-    if at >= range.end {
-        at.saturating_add_signed(inserted as isize - range.len() as isize)
-    } else if at > range.start {
-        range.start + inserted
-    } else {
-        at
-    }
-}
-
-pub fn apply_plan(docs: &mut Documents, plan: Vec<lsp::PlannedDocument>) -> anyhow::Result<()> {
-    for d in &plan {
-        if let Some(id) = docs.find(&d.path) {
-            let e = docs.get(id).unwrap();
-            anyhow::ensure!(
-                d.revision == Some(e.buffer.revision) && d.before == e.buffer.text,
-                "Document changed before workspace edit"
-            );
-        } else {
-            anyhow::ensure!(
-                d.revision.is_none(),
-                "Document closed before workspace edit"
-            );
-        }
-    }
-
-    for d in plan {
-        let id = if let Some(id) = docs.find(&d.path) {
-            id
-        } else {
-            let mut buffer = Buffer::new(d.before, Some(d.path));
-            buffer.disk_state = d.disk_state;
-            docs.add(buffer, false)?
-        };
-
-        let e = docs.get_mut(id).unwrap();
-        e.buffer.end_group();
-        e.buffer.begin_group();
-        for (r, t) in d.edits {
-            e.buffer.replace(r, &t);
-        }
-        e.buffer.end_group();
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

@@ -1,9 +1,6 @@
 //! Decode bounded LSP payloads on the keyed worker. Publication and freshness checks run on the editor thread.
 use super::analysis::DiagnosticPublication;
-use super::{
-    Choice, Diagnostic, Encoding, FileNotifications, Kind, Pending, Row, WorkspaceContext,
-    background, lsp,
-};
+use super::{Choice, Diagnostic, Encoding, Kind, Pending, Row, background, lsp};
 use serde_json::{Value, json};
 
 const MAX_DIAGNOSTICS_PER_RESPONSE: usize = 50_000;
@@ -21,15 +18,6 @@ pub(super) enum Job {
 }
 
 pub(super) enum Prepared {
-    Workspace(
-        WorkspaceContext,
-        Result<lsp::workspace::Plan, lsp::workspace::Failure>,
-    ),
-    Committed(
-        WorkspaceContext,
-        lsp::workspace::Outcome,
-        Vec<FileNotifications>,
-    ),
     Diagnostics {
         publication: DiagnosticPublication,
         items: Vec<Diagnostic>,

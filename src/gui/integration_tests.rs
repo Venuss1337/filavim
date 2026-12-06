@@ -689,10 +689,7 @@ fn gpui_workspace_annotation_rejection_and_expansion_preserve_selection_and_focu
                 ..
             }
         ));
-        assert!(
-            v.services.workspace_approval.as_ref().unwrap().reasons[0]
-                .contains("Public API change")
-        );
+        assert!(v.services.workspace_approval().unwrap().reasons[0].contains("Public API change"));
         assert_eq!(v.model.editor.buffer.text, "abc");
     });
     cx.simulate_keystrokes("d");
@@ -731,7 +728,7 @@ fn gpui_workspace_approve_rename_blocks_input_and_save_until_reconciled(cx: &mut
     );
     // Reject is the default choice; approval must be explicit.
     cx.simulate_keystrokes("left enter");
-    view.read_with(cx, |v, _| assert!(v.services.workspace_executing));
+    view.read_with(cx, |v, _| assert!(v.services.workspace_executing()));
     cx.simulate_input("unwanted");
     view.update(cx, |v, cx| {
         let request = v.model.editor.save(None, false).unwrap();

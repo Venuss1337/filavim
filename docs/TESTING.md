@@ -1,5 +1,7 @@
 # Testing FilaVim
 
+For symptom-specific tests, diagnostic builds and bug reports, see [Debugging FilaVim](DEBUGGING.md).
+
 Language installer/protocol details and limitations are documented in
 [LANGUAGE_INTELLIGENCE.md](LANGUAGE_INTELLIGENCE.md). The required-server acceptance
 test is opt-in, downloads official executable tools, and uses temporary storage:

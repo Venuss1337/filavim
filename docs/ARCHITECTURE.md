@@ -9,7 +9,7 @@ only the relevant flow. [AGENTS.md](../AGENTS.md) defines engineering convention
 
 [Cargo.toml](../Cargo.toml) is a single package, not a multi-crate workspace.
 Cargo lists its supported tests explicitly. The default `native` feature enables GPUI **0.2.2** and image decoding. The
-`filavim` binary requires `native`; `gpui-tests`, `test-tools` and `perf` are opt-in.
+`filavim` binary requires `native`; `gpui-tests`, `test-tools`, `perf` and `diagnostics` are opt-in.
 [src/lib.rs](../src/lib.rs) and [gui/mod.rs](../src/gui/mod.rs) define the active
 module graph. Several `gui` adapters compile without GPUI for headless testing.
 

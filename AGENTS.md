@@ -52,6 +52,11 @@ declarations to determine whether a source file is active in this frontend.
   before adapting upstream examples. Document non-obvious contracts with `///`,
   subsystem boundaries with `//!`, and implementation reasons with concise `//`.
 
+Keep state and the decisions that explain it with one owner. Use named records for
+domain data, explicit units and logical whitespace. Prefer local readability to
+extra layers. Reuse existing feedback and diagnostics; collect only the identities
+needed to explain a decision. See [debugging workflows](docs/DEBUGGING.md).
+
 ## Validation and preservation
 
 Preserve existing uncommitted work. Do not reset, commit unrelated changes, or alter

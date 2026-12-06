@@ -8,7 +8,7 @@ editor behavior to its owner and traces input, file jobs and language-service
 results. [AGENTS.md](AGENTS.md) describes contribution conventions. Run
 `pwsh -File scripts/test.ps1 -Mode Fast` for focused development and
 `-Mode Full` for shared editing, async or native changes. The
-[testing guide](docs/TESTING.md) explains feature sets, fixtures and coverage.
+[testing guide](docs/TESTING.md) explains feature sets, fixtures and coverage. For failed saves, missing completions or stuck workers, start with the [debugging guide](docs/DEBUGGING.md).
 
 Transient application events use transparent top-right toasts with hover-paused
 lifetime lines; command feedback stays in the command bar. See the
@@ -16,7 +16,7 @@ lifetime lines; command feedback stays in the command bar. See the
 durations, reduced motion and manual checks.
 
 ```powershell
-cargo run --locked -- path\to\file.rs
+cargo run --locked --bin filavim -- path\to\file.rs
 ```
 
 Or open `target/debug/filavim.exe` directly after `cargo build --locked`.

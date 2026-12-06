@@ -757,6 +757,12 @@ impl Services {
             })
             .collect();
 
+        #[cfg(feature = "diagnostics")]
+        let rows = {
+            let mut rows: Vec<Row> = rows;
+            rows.extend(self.completion_diagnostics(docs));
+            rows
+        };
         self.show(docs, "Language servers", rows);
     }
 

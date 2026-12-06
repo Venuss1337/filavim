@@ -462,6 +462,21 @@ fn completion_dynamic_readiness_and_ts_js_contexts_reach_the_popup() {
             .unwrap()
             .contains("\"triggerKind\":2")
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        s.info(&d);
+        let rows = &s.panel.as_ref().unwrap().rows;
+        let decision = &rows.last().unwrap().label;
+        assert!(decision.contains("accepted candidates"));
+        assert!(decision.contains(&format!(
+            "document {} revision {}",
+            d.id(),
+            d.editor.buffer.revision
+        )));
+        assert!(!decision.contains("variable"));
+        assert!(!decision.contains("case10.ts"));
+    }
+
     s.shutdown();
 }
 #[test]

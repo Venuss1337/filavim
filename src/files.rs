@@ -239,9 +239,9 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf> {
 }
 
 pub fn open_tracked(path: &Path) -> Result<(Rope, DiskState)> {
-    let before = disk_state(path)?;
+    let before = disk_state(path).context("Cannot establish disk baseline before opening")?;
     let text = open(path)?;
-    let after = disk_state(path)?;
+    let after = disk_state(path).context("Cannot verify disk baseline after reading")?;
     let snapshot_matches = match &after {
         DiskState::Missing => text.len_bytes() == 0,
         DiskState::Present { digest, .. } => *digest == text_digest(&text),
@@ -256,7 +256,8 @@ pub fn open_tracked(path: &Path) -> Result<(Rope, DiskState)> {
 pub fn save_checked(path: &Path, text: &Rope, expected: &DiskState) -> Result<DiskState> {
     verify_state(path, expected)?;
     let staged_identity = save_impl(path, Some(expected), |file| text.write_to(file))?;
-    let saved = disk_state(path)?;
+    let saved = disk_state(path)
+        .context("File was written but its new disk baseline could not be verified")?;
     let digest = text_digest(text);
 
     if !matches!(

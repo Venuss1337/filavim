@@ -394,13 +394,21 @@ impl Services {
                 })
         });
 
-        if !approved || !documents_match || !owner_alive || self.file_busy || self.shutting_down {
-            let reason = if !approved {
-                "Workspace edit rejected/cancelled by user"
-            } else {
-                "Request owner, document or file-operation state changed; request a fresh workspace edit"
-            };
+        let rejection = if !approved {
+            Some("Workspace edit rejected/cancelled by user")
+        } else if !documents_match {
+            Some("Workspace or open document changed since approval was requested")
+        } else if !owner_alive {
+            Some("The language-server instance requesting approval has stopped")
+        } else if self.file_busy {
+            Some("A conflicting file operation is active")
+        } else if self.shutting_down {
+            Some("Application shutting down")
+        } else {
+            None
+        };
 
+        if let Some(reason) = rejection {
             self.workspace_reply(
                 &approval.context,
                 json!({"applied":false,"failureReason":reason}),

@@ -85,6 +85,12 @@ fn failed_overwrite_rename_reconciles_the_displaced_destination() {
     let outcome = workspace::execute(plan);
     assert_eq!(outcome.response()["applied"], false);
     assert_eq!(outcome.response()["failedChange"], 0);
+    assert!(
+        outcome.response()["failureReason"]
+            .as_str()
+            .unwrap()
+            .contains("displaced before its requested operation could complete")
+    );
     assert_eq!(outcome.applied.len(), 1);
     assert!(matches!(
         outcome.applied[0].step.operation,

@@ -436,11 +436,19 @@ fn run_with_tick(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if cancel.load(Ordering::Acquire)
-            || started.elapsed() > Duration::from_secs(seconds)
-            || out.metadata()?.len() > 8 * 1024 * 1024
-            || err.metadata()?.len() > 8 * 1024 * 1024
+        const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+        let stop_reason = if cancel.load(Ordering::Acquire) {
+            Some("Tool operation cancelled")
+        } else if started.elapsed() > Duration::from_secs(seconds) {
+            Some("Tool process timed out")
+        } else if out.metadata()?.len() > MAX_OUTPUT_BYTES
+            || err.metadata()?.len() > MAX_OUTPUT_BYTES
         {
+            Some("Tool process exceeded the output limit")
+        } else {
+            None
+        };
+        if let Some(reason) = stop_reason {
             #[cfg(windows)]
             {
                 let mut kill = Command::new("taskkill.exe");
@@ -450,7 +458,7 @@ fn run_with_tick(
             }
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Operation cancelled or timed out; active installation unchanged");
+            bail!("{reason}; active installation unchanged");
         }
 
         std::thread::sleep(Duration::from_millis(25));

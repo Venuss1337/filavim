@@ -8,6 +8,7 @@ use crate::{
     editor::{Editor, Request},
     files,
 };
+use anyhow::Context;
 use ropey::Rope;
 use std::path::PathBuf;
 
@@ -120,8 +121,11 @@ impl Job {
                 document,
                 revision,
             } => {
-                let path = files::resolve_path(&path)?;
-                let (text, disk_state) = files::open_tracked(&path)?;
+                let path = files::resolve_path(&path)
+                    .with_context(|| format!("Cannot resolve open path for document {document}"))?;
+                let (text, disk_state) = files::open_tracked(&path).with_context(|| {
+                    format!("Cannot open tracked snapshot for document {document}")
+                })?;
                 Done::Open {
                     indentation: crate::editing::detect(&text),
                     disk_state,
@@ -140,7 +144,9 @@ impl Job {
                 document,
                 quit,
             } => {
-                let path = files::resolve_path(&path)?;
+                let path = files::resolve_path(&path).with_context(|| {
+                    format!("Cannot resolve save destination for document {document}")
+                })?;
 
                 for open_document_path in protected {
                     if files::resolve_path(&open_document_path)
@@ -161,7 +167,9 @@ impl Job {
                             });
                         }
 
-                        return Err(error);
+                        return Err(error).with_context(|| {
+                            format!("Cannot save document {document} at buffer state {state}")
+                        });
                     }
                 };
                 Done::Save {

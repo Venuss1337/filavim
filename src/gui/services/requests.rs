@@ -116,9 +116,34 @@ impl Pending {
     }
 }
 
+/// The diagnostic build retains one decision, independent of request and buffer lifetimes.
+#[cfg(feature = "diagnostics")]
+struct CompletionDecision {
+    request: u64,
+    document: u64,
+    revision: u64,
+    session: u64,
+    outcome: &'static str,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Pending {
+    fn decision(&self, outcome: &'static str) -> CompletionDecision {
+        CompletionDecision {
+            request: self.id,
+            document: self.document,
+            revision: self.revision,
+            session: self.session,
+            outcome,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PendingRequests {
     by_id: BTreeMap<u64, Pending>,
+    #[cfg(feature = "diagnostics")]
+    last_completion: Option<CompletionDecision>,
 }
 
 impl PendingRequests {
@@ -128,6 +153,10 @@ impl PendingRequests {
         mut obsolete: impl FnMut(&Pending) -> bool,
     ) {
         for (id, request) in self.by_id.extract_if(.., |_, request| obsolete(request)) {
+            #[cfg(feature = "diagnostics")]
+            if request.kind == Kind::Completion {
+                self.last_completion = Some(request.decision("cancelled"));
+            }
             if let Some(server) = runtimes.active.get(&request.server) {
                 server.client.cancel(id);
             }
@@ -157,6 +186,53 @@ impl PendingRequests {
 }
 
 impl Services {
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn completion_diagnostics(&self, docs: &Documents) -> [Row; 2] {
+        let config = &docs.editor.config.completion;
+        let pending = self
+            .pending
+            .by_id
+            .values()
+            .filter(|request| request.kind == Kind::Completion)
+            .count();
+        let providers = self
+            .runtimes
+            .active
+            .values()
+            .filter(|server| {
+                server.ready
+                    && !server.stopped
+                    && server.tracks_document(docs.id())
+                    && supports(&server.capabilities, Kind::Completion)
+            })
+            .count();
+        let session = self.completion.as_ref().map(|session| session.id);
+        let detail = self.pending.last_completion.as_ref().map_or_else(
+            || "No completion decision recorded".to_owned(),
+            |last| {
+                format!(
+                    "Last request {} · document {} revision {} · session {} · {}",
+                    last.request, last.document, last.revision, last.session, last.outcome
+                )
+            },
+        );
+        let status = format!(
+            "Completion · enabled {} · auto {} · document {} revision {} · session {:?} · {} providers · {} pending",
+            config.enabled,
+            config.auto_trigger,
+            docs.id(),
+            docs.editor.buffer.revision,
+            session,
+            providers,
+            pending
+        );
+        [status, detail].map(|label| Row {
+            label,
+            detail: String::new(),
+            choice: Choice::Text,
+        })
+    }
+
     pub(super) fn reconcile_language_ui(&mut self, docs: &Documents) {
         let editor = &docs.editor;
         let compatible = self.completion.as_ref().is_some_and(|session| {
@@ -687,6 +763,10 @@ impl Services {
                 crate::perf::record("completion.lsp", p.started.elapsed());
             }
             if let Some(error) = error {
+                #[cfg(feature = "diagnostics")]
+                if p.kind == Kind::Completion {
+                    self.pending.last_completion = Some(p.decision("provider error"));
+                }
                 self.pending.by_id.remove(&id);
                 // Typing while a request is pending is coalesced. If that
                 // older request fails, dispatch the newer state once rather
@@ -805,45 +885,61 @@ impl Services {
         p: Pending,
         rows: Vec<Row>,
     ) -> bool {
-        if self.pending.by_id.remove(&p.id).is_some()
-            && self.completion.as_ref().is_some_and(|c| {
-                c.id == p.session
-                    && c.mode == docs.editor.mode
-                    && c.compatible(docs.id(), &docs.editor.buffer)
-            })
-        {
-            let incomplete = p.incomplete;
-            let old_revision = p.revision;
-
-            if let Some(session) = &mut self.completion {
-                session.advance(&docs.editor.buffer);
-                let query = p.snapshot.slice(session.anchor..p.cursor).to_string();
-                let old = session.sources.insert(
-                    p.server,
-                    completion::Source {
-                        rows,
-                        text: p.snapshot,
-                        revision: p.revision,
-                        encoding: p.encoding,
-                        incomplete,
-                        query,
-                    },
-                );
-                if let Some(old) = old {
-                    self.preparation.retire(old);
-                }
-            }
-
-            self.publish_completion(docs);
-            self.resolve_selected(docs);
-            if old_revision != docs.editor.buffer.revision {
-                self.request_completion(docs, false);
-            }
-            true
+        let rejection = if self.pending.by_id.remove(&p.id).is_none() {
+            Some("request retired during preparation")
         } else {
-            self.preparation.retire(rows);
-            false
+            match &self.completion {
+                None => Some("session ended"),
+                Some(current) if current.id != p.session => Some("session replaced"),
+                Some(current) if current.mode != docs.editor.mode => Some("editor mode changed"),
+                Some(current) if !current.compatible(docs.id(), &docs.editor.buffer) => {
+                    Some("document or prefix changed")
+                }
+                Some(_) => None,
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            let accepted = if rows.is_empty() {
+                "accepted empty list"
+            } else {
+                "accepted candidates"
+            };
+            self.pending.last_completion = Some(p.decision(rejection.unwrap_or(accepted)));
         }
+        if rejection.is_some() {
+            self.preparation.retire(rows);
+            return false;
+        }
+
+        let incomplete = p.incomplete;
+        let old_revision = p.revision;
+
+        if let Some(session) = &mut self.completion {
+            session.advance(&docs.editor.buffer);
+            let query = p.snapshot.slice(session.anchor..p.cursor).to_string();
+            let old = session.sources.insert(
+                p.server,
+                completion::Source {
+                    rows,
+                    text: p.snapshot,
+                    revision: p.revision,
+                    encoding: p.encoding,
+                    incomplete,
+                    query,
+                },
+            );
+            if let Some(old) = old {
+                self.preparation.retire(old);
+            }
+        }
+
+        self.publish_completion(docs);
+        self.resolve_selected(docs);
+        if old_revision != docs.editor.buffer.revision {
+            self.request_completion(docs, false);
+        }
+        true
     }
 
     fn publish_feature_panel(&mut self, docs: &Documents, p: Pending, rows: Vec<Row>) -> bool {

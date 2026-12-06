@@ -217,6 +217,14 @@ impl Outcome {
             ));
         }
 
+        if self.applied.iter().any(|change| {
+            matches!(change.step.operation, Operation::Ignore) && !change.displaced.is_empty()
+        }) {
+            message.push_str(
+                " An original was displaced before its requested operation could complete.",
+            );
+        }
+
         if self
             .applied
             .iter()

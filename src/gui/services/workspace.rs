@@ -1,10 +1,7 @@
 //! Editor-side workspace edit lifecycle, from a client or server request through
 //! approval, commit, document reconciliation and the reply to its originating instance.
 //! Disk planning and execution remain in crate::lsp::workspace.
-use super::{
-    BTreeSet, Documents, Encoding, Kind, Ordering, PathBuf, Services, SyncedDocument, Value, json,
-    lsp,
-};
+use super::{BTreeSet, Documents, Encoding, Kind, Ordering, PathBuf, Services, Value, json, lsp};
 use crate::buffer::Buffer;
 use std::sync::{
     Arc,
@@ -214,8 +211,8 @@ impl Services {
         id: Value,
         params: Value,
     ) {
-        let encoding = self.servers[key].encoding;
-        let started = self.servers[key].started;
+        let encoding = self.runtimes.active[key].encoding;
+        let started = self.runtimes.active[key].started;
         let request_key = format!("{key}:{started:?}:{id}");
         // A repeated active request ID cannot redirect an approved
         // plan. IDs may be reused legitimately after its reply.
@@ -365,11 +362,14 @@ impl Services {
                 .count()
                 == approval.context.documents.len();
         let owner_alive = approval.context.reply.as_ref().is_none_or(|target| {
-            self.servers.get(&target.server_key).is_some_and(|server| {
-                server.started == target.server_started
-                    && !server.stopped
-                    && !server.client.stopped.load(Ordering::Acquire)
-            })
+            self.runtimes
+                .active
+                .get(&target.server_key)
+                .is_some_and(|server| {
+                    server.started == target.server_started
+                        && !server.stopped
+                        && !server.client.stopped.load(Ordering::Acquire)
+                })
         });
 
         if !approved || !valid || !owner_alive || self.file_busy || self.shutting_down {
@@ -388,7 +388,8 @@ impl Services {
         }
 
         approval.context.subscriptions = self
-            .servers
+            .runtimes
+            .active
             .iter()
             .map(|(key, server)| {
                 (
@@ -416,7 +417,7 @@ impl Services {
 
         for id in cancelled {
             if let Some(p) = self.pending.remove(&id)
-                && let Some(server) = self.servers.get(&p.server)
+                && let Some(server) = self.runtimes.active.get(&p.server)
             {
                 server.client.cancel(id);
             }
@@ -480,7 +481,7 @@ impl Services {
             messages,
         } in notifications
         {
-            if let Some(server) = self.servers.get(&key)
+            if let Some(server) = self.runtimes.active.get(&key)
                 && server.started == started
             {
                 for (method, params) in messages {
@@ -538,13 +539,9 @@ impl Services {
         }
         self.diagnostics.invalidate(&affected);
 
-        for server in self.servers.values_mut() {
+        for server in self.runtimes.active.values_mut() {
             for id in &affected {
-                if let Some(SyncedDocument { uri, .. }) = server.documents.remove(id) {
-                    server
-                        .client
-                        .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
-                }
+                server.close_document(*id);
             }
         }
     }
@@ -566,7 +563,7 @@ impl Services {
                 .requests
                 .remove(&format!("{key}:{started:?}:{id}"));
 
-            if let Some(server) = self.servers.get(key)
+            if let Some(server) = self.runtimes.active.get(key)
                 && server.started == *started
             {
                 server.client.respond(id.clone(), result);

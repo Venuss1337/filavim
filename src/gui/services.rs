@@ -7,6 +7,14 @@
 //! session in [`super::completion`]. GPUI drawing stays in the native view.
 mod analysis;
 mod responses;
+mod servers;
+pub use servers::RuntimeInfo;
+use servers::ServerRuntimes;
+#[derive(Default)]
+struct ServerPoll {
+    changed: bool,
+    retry_completion: bool,
+}
 mod workspace;
 use workspace::WorkspaceEdits;
 pub use workspace::{WorkspaceApproval, apply_plan, reconcile_workspace};
@@ -26,7 +34,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::atomic::Ordering,
-    time::Duration,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,95 +121,6 @@ pub struct Panel {
     pub mode: crate::editor::Mode,
 }
 
-struct SyncedDocument {
-    uri: String,
-    revision: u64,
-}
-
-struct ServerPoll {
-    changed: bool,
-    retry_completion: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SaveNotification {
-    Disabled,
-    UriOnly,
-    IncludeText,
-}
-
-struct Server {
-    client: lsp::Client,
-    ready: bool,
-    encoding: Encoding,
-    documents: BTreeMap<u64, SyncedDocument>,
-    stopped: bool,
-    resolve: bool,
-    save_notification: SaveNotification,
-    id: String,
-    root: PathBuf,
-    config: lsp::ServerConfig,
-    started: std::time::Instant,
-    startup: Option<Duration>,
-    capabilities: Value,
-    failure: Option<String>,
-    retries: usize,
-    retry_at: Option<std::time::Instant>,
-}
-
-impl Server {
-    fn sync_document(&mut self, id: u64, path: &std::path::Path, language: &str, buffer: &Buffer) {
-        if self.stopped {
-            return;
-        }
-
-        let Ok(uri) = lsp::uri(path) else { return };
-
-        let previous = self.documents.get(&id);
-
-        if previous.is_some_and(|synced| synced.uri == uri && synced.revision == buffer.revision) {
-            return;
-        }
-
-        // A path change closes the old URI before opening the same buffer under its new name.
-        let previous_revision = match previous {
-            Some(synced) if synced.uri == uri => Some(synced.revision),
-            Some(SyncedDocument { uri: old_uri, .. }) => {
-                self.client.notify(
-                    "textDocument/didClose",
-                    json!({"textDocument": {"uri": old_uri}}),
-                );
-                None
-            }
-            None => None,
-        };
-        let changes = previous_revision.and_then(|revision| {
-            buffer
-                .changes_since(revision)
-                .map(|edits| (revision, edits))
-        });
-        self.client.document_changes(
-            uri.clone(),
-            language.into(),
-            buffer.revision,
-            buffer.text.clone(),
-            previous_revision.is_none(),
-            changes,
-        );
-        self.documents.insert(
-            id,
-            SyncedDocument {
-                uri,
-                revision: buffer.revision,
-            },
-        );
-    }
-}
-
-const MAX_EVENTS_PER_POLL: usize = 32;
-const EVENT_COLLECTION_BUDGET: Duration = Duration::from_millis(2);
-const LSP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
-
 #[derive(Clone)]
 struct Pending {
     id: u64,
@@ -248,13 +166,10 @@ pub struct Services {
 
     pub root: PathBuf,
     pub manager: crate::lsp_manager::Manager,
-    paused: BTreeSet<String>,
-    retiring: BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 
     syntax: DocumentSyntax,
 
-    servers: BTreeMap<String, Server>,
-    retired_servers: Vec<lsp::Client>,
+    runtimes: ServerRuntimes,
     pending: BTreeMap<u64, Pending>,
     preparation: Option<KeyedWorker<String, Job, Prepared>>,
 
@@ -264,12 +179,10 @@ pub struct Services {
     pub signature: Option<Panel>,
 
     serial: u64,
-    first_server_index: usize,
     pub epoch: u64,
     pub message: Option<String>,
 
     shutting_down: bool,
-    manual_start: bool,
 
     completion: Option<super::completion::Session>,
     #[cfg(feature = "perf")]
@@ -286,22 +199,17 @@ impl Services {
             notifications: Default::default(),
             manager_notified: false,
             manager: crate::lsp_manager::Manager::new(root.clone()),
-            paused: BTreeSet::new(),
-            retiring: BTreeMap::new(),
             root,
             syntax: Default::default(),
-            servers: BTreeMap::new(),
-            retired_servers: Vec::new(),
+            runtimes: Default::default(),
             pending: BTreeMap::new(),
             preparation: None,
             diagnostics: Default::default(),
             panel: None,
             serial: 0,
-            first_server_index: 0,
             epoch: 0,
             message: None,
             shutting_down: false,
-            manual_start: false,
             completion: None,
             signature: None,
             #[cfg(feature = "perf")]
@@ -394,7 +302,7 @@ impl Services {
 
         for id in stale {
             if let Some(p) = self.pending.remove(&id)
-                && let Some(s) = self.servers.get(&p.server)
+                && let Some(s) = self.runtimes.active.get(&p.server)
             {
                 s.client.cancel(id);
             }
@@ -432,207 +340,10 @@ impl Services {
                 .retire(report);
         }
         self.syntax.retain_worker_documents(&live);
-        let e = &docs.editor;
-        self.syntax.schedule(e);
+        self.syntax.schedule(&docs.editor);
         self.reconcile_language_ui(docs);
 
-        for server in self.servers.values_mut() {
-            let closed: Vec<_> = server
-                .documents
-                .keys()
-                .filter(|id| !live.contains(id))
-                .copied()
-                .collect();
-
-            for id in closed {
-                if let Some(SyncedDocument { uri, .. }) = server.documents.remove(&id) {
-                    server
-                        .client
-                        .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
-                }
-            }
-        }
-
-        if !e.config.lsp.enabled {
-            if !self.servers.is_empty() {
-                self.restart();
-            }
-            return;
-        }
-
-        if !e.config.lsp.auto_start && !self.manual_start {
-            return;
-        }
-
-        let paths: BTreeSet<PathBuf> = docs
-            .order
-            .iter()
-            .filter_map(|id| docs.get(*id).and_then(|e| e.buffer.path.clone()))
-            .collect();
-        // An empty initial editor does no tool discovery until the manager is opened.
-        if paths.is_empty() && !self.manager.loaded {
-            return;
-        }
-
-        // Resolution and root-marker scans happen on the manager worker, never here.
-        self.manager.set_workspace(&self.root);
-        self.manager.observe(paths);
-
-        if !self.manager.snapshot.trusted {
-            let obsolete: Vec<_> = self.servers.keys().cloned().collect();
-            for key in obsolete {
-                self.stop_instance(&key);
-            }
-            return;
-        }
-
-        if !self.manager.has_snapshot {
-            return;
-        }
-
-        self.retiring
-            .retain(|_, stopped| !stopped.load(Ordering::Acquire));
-        let mut desired = BTreeSet::new();
-        let defaults = lsp::Config::default();
-        let preferences = self.manager.preferences();
-
-        for id in &docs.order {
-            let e = docs.get(*id).unwrap();
-            let Some(path) = &e.buffer.path else {
-                continue;
-            };
-
-            if !self
-                .manager
-                .snapshot
-                .trusted_paths
-                .contains(&crate::paths::path_key(path))
-            {
-                continue;
-            }
-
-            let Some(language) = lsp::language(path) else {
-                continue;
-            };
-
-            let explicit = e
-                .config
-                .lsp
-                .servers
-                .iter()
-                .find(|s| s.enabled && s.languages.iter().any(|l| l == language));
-            let custom = explicit.is_some_and(|s| !defaults.servers.iter().any(|d| d == s));
-            let catalog_language = crate::lsp_catalog::primary(language).is_some();
-            // Preserve legacy custom configurations until the user explicitly
-            // chooses a catalog primary for this language and scope.
-            let manager_primary_override = preferences.primary.contains_key(language);
-            let configurations: Vec<crate::lsp_manager::Resolved> =
-                if custom && !manager_primary_override || !catalog_language {
-                    e.config
-                        .lsp
-                        .servers
-                        .iter()
-                        .filter(|s| s.enabled && s.languages.iter().any(|l| l == language))
-                        .map(|s| crate::lsp_manager::Resolved {
-                            id: s.name.clone(),
-                            root: self.root.clone(),
-                            config: s.clone(),
-                        })
-                        .collect()
-                } else {
-                    self.manager
-                        .snapshot
-                        .resolved
-                        .get(&crate::paths::path_key(path))
-                        .map(|items| {
-                            items
-                                .iter()
-                                .filter(|item| {
-                                    explicit.is_some() || preferences.enabled.contains(&item.id)
-                                })
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-
-            for resolved in configurations {
-                if preferences.all_disabled == Some(true) {
-                    continue;
-                }
-
-                let config = resolved.config;
-                let key = format!("{}@{}", config.name, crate::paths::path_key(&resolved.root));
-                desired.insert(key.clone());
-                if self.paused.contains(&resolved.id) || self.retiring.contains_key(&key) {
-                    continue;
-                }
-                if self.servers.get(&key).is_some_and(|s| s.config != config) {
-                    self.stop_instance(&key);
-                    continue;
-                }
-
-                let mut retries = 0;
-
-                if let Some(server) = self.servers.get(&key)
-                    && server.client.stopped.load(Ordering::Acquire)
-                    && server
-                        .retry_at
-                        .is_some_and(|at| at <= std::time::Instant::now())
-                {
-                    retries = server.retries + 1;
-                    self.stop_instance(&key);
-                    self.retiring.remove(&key);
-                }
-
-                let server = self.servers.entry(key).or_insert_with(|| Server {
-                    client: lsp::Client::start(
-                        config.clone(),
-                        resolved.root.clone(),
-                        Duration::from_millis(e.config.lsp.timeout_ms),
-                    ),
-                    ready: false,
-                    encoding: Encoding::Utf16,
-                    documents: BTreeMap::new(),
-                    stopped: false,
-                    resolve: false,
-                    save_notification: SaveNotification::Disabled,
-                    id: resolved.id,
-                    root: resolved.root,
-                    config,
-                    started: std::time::Instant::now(),
-                    startup: None,
-                    capabilities: Value::Null,
-                    failure: None,
-                    retries,
-                    retry_at: None,
-                });
-                server.sync_document(*id, path, language, &e.buffer);
-            }
-        }
-
-        // A path-resolution refresh must not retire a compatible process between
-        // closing its old URI and opening the new one. Likewise, acknowledge a
-        // server edit and queue its command before releasing its process lease.
-        if self.manager.busy {
-            desired.extend(self.servers.keys().cloned());
-        }
-        desired.extend(self.workspace.leased_servers().iter().cloned());
-        desired.extend(
-            self.pending
-                .values()
-                .filter(|p| p.kind == Kind::Execute)
-                .map(|p| p.server.clone()),
-        );
-        let obsolete: Vec<_> = self
-            .servers
-            .keys()
-            .filter(|key| !desired.contains(*key))
-            .cloned()
-            .collect();
-        for key in obsolete {
-            self.stop_instance(&key);
-        }
+        self.synchronize_servers(docs, &live);
     }
 
     fn install_information(&mut self, kind: Kind, panel: Option<Panel>) {
@@ -764,7 +475,7 @@ impl Services {
             self.completion_input.take()
         };
 
-        self.manual_start = true;
+        self.runtimes.manual_start = true;
         self.update(docs);
         let editor = &docs.editor;
         if editor.mode != crate::editor::Mode::Insert && !manual {
@@ -838,7 +549,7 @@ impl Services {
 
             for id in ids {
                 if let Some(p) = self.pending.remove(&id)
-                    && let Some(server) = self.servers.get(&p.server)
+                    && let Some(server) = self.runtimes.active.get(&p.server)
                 {
                     server.client.cancel(id);
                 }
@@ -853,7 +564,7 @@ impl Services {
             .map(|at| editor.buffer.text.char(at).to_string());
         let mut requests = Vec::new();
 
-        for (key, server) in &self.servers {
+        for (key, server) in &self.runtimes.active {
             if !server.ready
                 || server.stopped
                 || !server.documents.contains_key(&docs.id())
@@ -914,7 +625,7 @@ impl Services {
                 "position": lsp::position(&editor.buffer.text, editor.buffer.cursor, encoding),
                 "context": context
             });
-            self.servers[&key]
+            self.runtimes.active[&key]
                 .client
                 .request(id, Kind::Completion.method(), params);
             self.pending.insert(
@@ -970,7 +681,7 @@ impl Services {
             .checked_sub(1)
             .map(|at| editor.buffer.text.char(at).to_string());
         let trigger = preceding_char.as_ref().is_some_and(|c| {
-            self.servers.values().any(|s| {
+            self.runtimes.active.values().any(|s| {
                 s.capabilities["completionProvider"]["triggerCharacters"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(c)))
@@ -998,7 +709,7 @@ impl Services {
             return;
         }
 
-        self.manual_start = true;
+        self.runtimes.manual_start = true;
         self.update(docs);
         let e = &docs.editor;
         let path = e.buffer.path.as_ref();
@@ -1014,7 +725,8 @@ impl Services {
         );
         let executing_on_preferred_server = kind == Kind::Execute && preferred.is_some();
         let Some((key, server)) = self
-            .servers
+            .runtimes
+            .active
             .iter()
             .filter(|(key, server)| {
                 preferred.as_ref().is_none_or(|preferred| preferred == *key)
@@ -1098,7 +810,7 @@ impl Services {
 
         for id in cancelled {
             if let Some(p) = self.pending.remove(&id)
-                && let Some(s) = self.servers.get(&p.server)
+                && let Some(s) = self.runtimes.active.get(&p.server)
             {
                 s.client.cancel(id);
             }
@@ -1107,7 +819,9 @@ impl Services {
         let (key, encoding) = (key.clone(), server.encoding);
         self.serial += 1;
         let id = self.serial;
-        self.servers[&key].client.request(id, kind.method(), params);
+        self.runtimes.active[&key]
+            .client
+            .request(id, kind.method(), params);
         self.pending.insert(
             id,
             Pending {
@@ -1138,13 +852,11 @@ impl Services {
     /// Server collection rotates its starting point and yields after its budget;
     /// additional work wakes the view again instead of waiting for an idle timer.
     pub fn poll(&mut self, docs: &mut Documents) -> bool {
-        for client in std::mem::take(&mut self.retired_servers) {
-            if client.stopped.load(Ordering::Acquire) {
-                self.retire(client);
-            } else {
-                self.retired_servers.push(client);
-            }
-        }
+        self.runtimes.reap_stopped(|client| {
+            self.preparation
+                .get_or_insert_with(|| KeyedWorker::new(prepare))
+                .retire(client)
+        });
 
         let mut changed = self.poll_manager(docs);
         changed |= self.syntax.poll(docs, &mut self.epoch);
@@ -1154,11 +866,7 @@ impl Services {
         if transport.retry_completion {
             self.request_completion(docs, false);
         }
-        if self.servers.values().any(|server| {
-            server
-                .retry_at
-                .is_some_and(|at| at <= std::time::Instant::now())
-        }) {
+        if self.runtimes.retry_due() {
             self.update(docs);
             changed = true;
         }
@@ -1166,337 +874,46 @@ impl Services {
         changed
     }
 
-    fn poll_manager(&mut self, docs: &Documents) -> bool {
-        let manager_was_busy = self.manager.busy;
-        let operation = self.manager.operation.clone();
-
-        if manager_was_busy && !self.manager_notified {
-            self.manager_notified = true;
-
-            if let Some(crate::lsp_manager::Operation::Install(id)) = &operation {
-                self.notification(
-                    super::toast::Category::Information,
-                    "Language tools",
-                    &format!("Installing / updating {id}"),
+    fn receive_reply(
+        &mut self,
+        docs: &Documents,
+        id: u64,
+        result: Value,
+        error: Option<String>,
+        effects: &mut ServerPoll,
+    ) {
+        if let Some(p) = self.pending.get(&id).cloned() {
+            #[cfg(feature = "perf")]
+            if p.kind == Kind::Completion {
+                crate::perf::record("completion.lsp", p.started.elapsed());
+            }
+            if let Some(error) = error {
+                self.pending.remove(&id);
+                // Typing while a request is pending is coalesced. If that
+                // older request fails, dispatch the newer state once rather
+                // than silently losing the input that was coalesced into it.
+                effects.retry_completion |= p.kind == Kind::Completion
+                    && p.revision != docs.editor.buffer.revision
+                    && docs.editor.config.completion.enabled
+                    && docs.editor.config.completion.auto_trigger
+                    && self.completion.as_ref().is_some_and(|c| {
+                        c.id == p.session
+                            && c.mode == docs.editor.mode
+                            && c.compatible(docs.id(), &docs.editor.buffer)
+                    });
+                self.message = Some(error);
+                effects.changed = true;
+            } else {
+                self.submit(
+                    format!("r:{}:{}:{:?}", p.server, p.document, p.kind),
+                    Job::Reply {
+                        pending: p,
+                        value: result,
+                    },
                 );
             }
-        }
-
-        let changed = self.manager.poll();
-
-        if manager_was_busy && !self.manager.busy {
-            self.manager_notified = false;
-
-            if matches!(
-                &operation,
-                Some(
-                    crate::lsp_manager::Operation::Install(_)
-                        | crate::lsp_manager::Operation::Remove(_)
-                        | crate::lsp_manager::Operation::Rollback(_)
-                )
-            ) {
-                if let Some(error) = self.manager.error.clone() {
-                    self.notification(super::toast::Category::Error, "Language tools", &error);
-                } else {
-                    let message = match &operation {
-                        Some(crate::lsp_manager::Operation::Install(id)) => {
-                            format!("{id} installation completed")
-                        }
-                        Some(crate::lsp_manager::Operation::Remove(id)) => {
-                            format!("{id} managed installation removed")
-                        }
-                        Some(crate::lsp_manager::Operation::Rollback(id)) => {
-                            format!("Previous managed {id} version activated")
-                        }
-                        _ => unreachable!(),
-                    };
-                    self.notification(super::toast::Category::Success, "Language tools", &message);
-                }
-            }
-        }
-
-        if manager_was_busy && !self.manager.busy && self.manager.error.is_none() {
-            use crate::lsp_manager::{Change, Operation};
-
-            match self.manager.operation.take() {
-                Some(Operation::Install(id))
-                | Some(Operation::Configure {
-                    change: Change::Select(id),
-                    ..
-                })
-                | Some(Operation::Configure {
-                    change: Change::Enable(id, true),
-                    ..
-                }) => {
-                    self.paused.remove(&id);
-                }
-                _ => {}
-            }
-        }
-
-        if changed {
-            self.update(docs);
-            if manager_was_busy && !self.manager.busy && self.manager.snapshot.trusted {
-                self.automatic_completion(docs);
-            }
-        }
-
-        changed
-    }
-
-    /// Defer completion retries until the caller has published prepared replies.
-    fn poll_language_servers(&mut self, docs: &mut Documents) -> ServerPoll {
-        let mut changed = false;
-        let mut refresh_completion = false;
-        let keys: Vec<_> = self.servers.keys().cloned().collect();
-        let mut events = Vec::new();
-
-        if !keys.is_empty() {
-            let start = std::time::Instant::now();
-            'drain: loop {
-                let mut found = false;
-
-                for i in 0..keys.len() {
-                    let key = &keys[(i + self.first_server_index) % keys.len()];
-                    if let Ok(event) = self.servers[key].client.events.try_recv() {
-                        events.push((key.clone(), event));
-                        found = true;
-                    }
-
-                    if events.len() >= MAX_EVENTS_PER_POLL
-                        || start.elapsed() >= EVENT_COLLECTION_BUDGET
-                    {
-                        background::wake();
-                        break 'drain;
-                    }
-                }
-
-                if !found {
-                    break;
-                }
-            }
-            self.first_server_index = (self.first_server_index + 1) % keys.len();
-        }
-
-        for (key, event) in events {
-            match event {
-                lsp::Event::Ready {
-                    encoding,
-                    capabilities,
-                } => {
-                    let server = self.servers.get_mut(&key).unwrap();
-                    server.ready = true;
-                    server.client.notify(
-                        "workspace/didChangeConfiguration",
-                        json!({"settings":server.config.settings}),
-                    );
-                    server.startup = Some(server.started.elapsed());
-                    server.capabilities = capabilities.clone();
-                    let save = &capabilities["textDocumentSync"]["save"];
-                    server.save_notification = if save.is_object() && save["includeText"] == true {
-                        SaveNotification::IncludeText
-                    } else if save == true || save.is_object() {
-                        SaveNotification::UriOnly
-                    } else {
-                        SaveNotification::Disabled
-                    };
-                    server.encoding = encoding;
-                    server.resolve = capabilities["completionProvider"]["resolveProvider"]
-                        .as_bool()
-                        == Some(true);
-                    self.automatic_completion(docs);
-                    self.notification(
-                        super::toast::Category::Information,
-                        "Language server",
-                        &format!("{key} ready"),
-                    );
-                    changed = true;
-                }
-                lsp::Event::Stopped(message) => {
-                    if self
-                        .signature
-                        .as_ref()
-                        .is_some_and(|p| p.server.as_deref() == Some(&key))
-                    {
-                        self.signature = None;
-                    }
-
-                    let server = self.servers.get_mut(&key).unwrap();
-                    server.stopped = true;
-                    server.failure = Some(message.clone());
-
-                    if server.ready
-                        && server.startup.is_some_and(|startup| {
-                            server.started.elapsed().saturating_sub(startup)
-                                >= Duration::from_secs(60)
-                        })
-                    {
-                        server.retries = 0;
-                    }
-
-                    if !self.shutting_down
-                        && let Some(delay) = LSP_RETRY_DELAYS.get(server.retries).copied()
-                    {
-                        server.retry_at = Some(std::time::Instant::now() + delay);
-                        std::thread::spawn(move || {
-                            std::thread::sleep(delay);
-                            background::wake();
-                        });
-                    }
-
-                    self.diagnostics.remove_server(&key);
-                    self.pending.retain(|_, p| p.server != key);
-                    if let Some(session) = &mut self.completion {
-                        session.sources.remove(&key);
-                    }
-                    self.publish_completion(docs);
-
-                    if !self.shutting_down {
-                        self.notification(
-                            super::toast::Category::Error,
-                            "Language server",
-                            &message,
-                        );
-                    }
-
-                    changed = true;
-                }
-                lsp::Event::ServerRequest { id, method, params } => {
-                    if method == "workspace/applyEdit" {
-                        self.receive_workspace_edit(docs, &key, id, params);
-                        continue;
-                    }
-
-                    if matches!(
-                        method.as_str(),
-                        "client/registerCapability" | "client/unregisterCapability"
-                    ) {
-                        let registrations = params
-                            .get("registrations")
-                            .or_else(|| params.get("unregisterations"))
-                            .or_else(|| params.get("unregistrations"));
-
-                        if registrations.and_then(Value::as_array).is_none_or(|items| {
-                            items
-                                .iter()
-                                .any(|r| r["method"] != "textDocument/completion")
-                        }) {
-                            self.servers[&key].client.respond_error(
-                                id,
-                                -32602,
-                                "Only dynamic completion registration is supported",
-                            );
-                            continue;
-                        }
-                    }
-
-                    let result = match method.as_str() {
-                        "client/registerCapability" => {
-                            for registration in
-                                params["registrations"].as_array().into_iter().flatten()
-                            {
-                                if registration["method"] == "textDocument/completion" {
-                                    let server = self.servers.get_mut(&key).expect("live server");
-                                    let options =
-                                        registration["registerOptions"].as_object().map_or_else(
-                                            || json!({}),
-                                            |options| Value::Object(options.clone()),
-                                        );
-                                    server.resolve = options["resolveProvider"] == true;
-                                    server.capabilities["completionProvider"] = options;
-                                }
-                            }
-
-                            Value::Null
-                        }
-                        "client/unregisterCapability" => {
-                            for registration in
-                                params["unregisterations"].as_array().into_iter().flatten()
-                            {
-                                if registration["method"] == "textDocument/completion" {
-                                    let server = self.servers.get_mut(&key).expect("live server");
-                                    server.capabilities["completionProvider"] = Value::Null;
-                                    server.resolve = false;
-                                }
-                            }
-
-                            Value::Null
-                        }
-                        "workspace/configuration" => {
-                            lsp::configuration_values(&self.servers[&key].config.settings, &params)
-                        }
-                        "workspace/workspaceFolders" => {
-                            let root = &self.servers[&key].root;
-                            json!([{
-                                "uri": lsp::uri(root).unwrap_or_default(),
-                                "name": root.file_name().unwrap_or_default().to_string_lossy()
-                            }])
-                        }
-                        "window/showMessageRequest" => Value::Null,
-                        _ => {
-                            self.servers[&key].client.respond_error(
-                                id,
-                                -32601,
-                                "Client method is unsupported",
-                            );
-                            continue;
-                        }
-                    };
-                    self.servers[&key].client.respond(id, result);
-
-                    if method == "client/registerCapability" {
-                        // Some servers advertise completion only after initialization.
-                        // Re-evaluate the current input when it becomes available.
-                        self.automatic_completion(docs);
-                    }
-                }
-                lsp::Event::Notification { method, params }
-                    if method == "textDocument/publishDiagnostics" =>
-                {
-                    self.receive_diagnostics(&key, params);
-                }
-                lsp::Event::Reply { id, result, error } => {
-                    if let Some(p) = self.pending.get(&id).cloned() {
-                        #[cfg(feature = "perf")]
-                        if p.kind == Kind::Completion {
-                            crate::perf::record("completion.lsp", p.started.elapsed());
-                        }
-                        if let Some(error) = error {
-                            self.pending.remove(&id);
-                            // Typing while a request is pending is coalesced. If that
-                            // older request fails, dispatch the newer state once rather
-                            // than silently losing the input that was coalesced into it.
-                            refresh_completion |= p.kind == Kind::Completion
-                                && p.revision != docs.editor.buffer.revision
-                                && docs.editor.config.completion.enabled
-                                && docs.editor.config.completion.auto_trigger
-                                && self.completion.as_ref().is_some_and(|c| {
-                                    c.id == p.session
-                                        && c.mode == docs.editor.mode
-                                        && c.compatible(docs.id(), &docs.editor.buffer)
-                                });
-                            self.message = Some(error);
-                            changed = true;
-                        } else {
-                            self.submit(
-                                format!("r:{}:{}:{:?}", p.server, p.document, p.kind),
-                                Job::Reply {
-                                    pending: p,
-                                    value: result,
-                                },
-                            );
-                        }
-                    } else {
-                        self.retire(result);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        ServerPoll {
-            changed,
-            retry_completion: refresh_completion,
+        } else {
+            self.retire(result);
         }
     }
 
@@ -1744,7 +1161,7 @@ impl Services {
     pub fn typed_trigger(&mut self, docs: &Documents, c: char) {
         let trigger = c.to_string();
 
-        if self.servers.values().any(|s| {
+        if self.runtimes.active.values().any(|s| {
             s.ready
                 && s.documents.contains_key(&docs.id())
                 && s.capabilities["signatureHelpProvider"]["triggerCharacters"]
@@ -1781,7 +1198,7 @@ impl Services {
         let encoding = if let Choice::Completion(v) = &row.choice {
             v["filavimProvider"]
                 .as_str()
-                .and_then(|k| self.servers.get(k))
+                .and_then(|k| self.runtimes.active.get(k))
                 .map_or(panel.encoding, |s| s.encoding)
         } else {
             panel.encoding
@@ -1812,7 +1229,7 @@ impl Services {
                     && value["command"].is_null()
                     && value["filavimResolved"] != true
                 {
-                    if self.servers.get(&server).is_some_and(|s| {
+                    if self.runtimes.active.get(&server).is_some_and(|s| {
                         s.capabilities["codeActionProvider"]["resolveProvider"] == true
                     }) {
                         value["filavimServer"] = Value::String(server);
@@ -1874,34 +1291,6 @@ impl Services {
         }
     }
 
-    pub fn info(&mut self, docs: &Documents) {
-        let rows = self
-            .servers
-            .iter()
-            .map(|(name, s)| Row {
-                label: format!(
-                    "{}: {} · {} documents · outgoing {} / {} bytes · incoming {}",
-                    name,
-                    if s.stopped {
-                        "stopped"
-                    } else if s.ready {
-                        "ready"
-                    } else {
-                        "initializing"
-                    },
-                    s.documents.len(),
-                    s.client.input_metrics.snapshot().depth,
-                    s.client.input_metrics.snapshot().approximate_bytes,
-                    s.client.event_metrics.snapshot().depth
-                ),
-                detail: String::new(),
-                choice: Choice::Text,
-            })
-            .collect();
-
-        self.show(docs, "Language servers", rows);
-    }
-
     fn needs_resolve(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| {
             p.kind == Kind::Completion
@@ -1915,7 +1304,7 @@ impl Services {
                         }
                     })
                     .or(p.server.as_deref())
-                    .and_then(|s| self.servers.get(s))
+                    .and_then(|s| self.runtimes.active.get(s))
                     .is_some_and(|s| s.resolve)
                 && p.rows.get(p.selected).is_some_and(
                     |row| matches!(&row.choice,Choice::Completion(v) if v["filavimResolved"]!=true),
@@ -1974,7 +1363,7 @@ impl Services {
         let (parent, selected, encoding) = (
             panel.request,
             panel.selected,
-            self.servers[&server].encoding,
+            self.runtimes.active[&server].encoding,
         );
         let candidate = super::completion::identity(&panel.rows[panel.selected]).map(str::to_owned);
         let source = self
@@ -2008,7 +1397,7 @@ impl Services {
 
         for id in cancelled {
             if let Some(p) = self.pending.remove(&id)
-                && let Some(s) = self.servers.get(&p.server)
+                && let Some(s) = self.runtimes.active.get(&p.server)
             {
                 s.client.cancel(id);
             }
@@ -2016,7 +1405,7 @@ impl Services {
 
         self.serial += 1;
         let id = self.serial;
-        self.servers[&server]
+        self.runtimes.active[&server]
             .client
             .request(id, Kind::Resolve.method(), value);
         self.pending.insert(
@@ -2056,39 +1445,16 @@ impl Services {
 
         for id in ids {
             if let Some(p) = self.pending.remove(&id)
-                && let Some(server) = self.servers.get(&p.server)
+                && let Some(server) = self.runtimes.active.get(&p.server)
             {
                 server.client.cancel(id);
             }
         }
     }
 
-    pub fn saved(&mut self, docs: &Documents, document: u64) {
-        self.update(docs);
-        let Some(editor) = docs.get(document) else {
-            return;
-        };
-
-        for server in self.servers.values() {
-            if server.save_notification != SaveNotification::Disabled
-                && let Some(SyncedDocument { uri, .. }) = server.documents.get(&document)
-            {
-                let include_text = server.save_notification == SaveNotification::IncludeText;
-                // A newer dirty buffer would describe different text than the snapshot just saved.
-                if include_text && editor.buffer.dirty() {
-                    continue;
-                }
-
-                server.client.saved(
-                    uri.clone(),
-                    include_text.then(|| editor.buffer.text.clone()),
-                );
-            }
-        }
-    }
-
     pub fn completion_ready(&self, docs: &Documents) -> bool {
-        self.servers
+        self.runtimes
+            .active
             .values()
             .any(|s| s.ready && !s.stopped && s.documents.contains_key(&docs.id()))
     }
@@ -2114,152 +1480,6 @@ impl Services {
             kind: Kind::Hover,
             mode: docs.editor.mode,
         });
-    }
-
-    fn stop_instance(&mut self, key: &str) {
-        if self
-            .signature
-            .as_ref()
-            .is_some_and(|p| p.server.as_deref() == Some(key))
-        {
-            self.signature = None;
-        }
-
-        if let Some(session) = &mut self.completion {
-            session.sources.remove(key);
-        }
-        if let Some(server) = self.servers.remove(key) {
-            server.client.shutdown();
-            self.retiring
-                .insert(key.into(), server.client.stopped.clone());
-            self.retired_servers.push(server.client);
-            self.pending.retain(|_, p| p.server != key);
-            self.diagnostics.remove_server(key);
-
-            if self
-                .panel
-                .as_ref()
-                .is_some_and(|p| p.server.as_deref() == Some(key))
-            {
-                self.panel = None;
-            }
-        }
-    }
-
-    pub fn control(&mut self, id: &str, start: bool, restart: bool) {
-        if start {
-            self.manual_start = true;
-            self.paused.remove(id);
-        } else {
-            self.paused.insert(id.into());
-        }
-
-        let failed = self
-            .servers
-            .values()
-            .any(|s| s.id == id && (s.stopped || s.client.stopped.load(Ordering::Acquire)));
-
-        if !start || restart || failed {
-            let keys: Vec<_> = self
-                .servers
-                .iter()
-                .filter(|(_, s)| s.id == id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for key in keys {
-                self.stop_instance(&key);
-            }
-            if !self.shutting_down {
-                self.notification(
-                    super::toast::Category::Information,
-                    "Language server",
-                    &format!(
-                        "{id}: {}",
-                        if start {
-                            "restart requested"
-                        } else {
-                            "stop requested"
-                        }
-                    ),
-                );
-            }
-        }
-    }
-
-    pub fn runtime(&self, id: &str) -> Vec<RuntimeInfo> {
-        self.servers
-            .values()
-            .filter(|s| s.id == id)
-            .map(|s| RuntimeInfo {
-                root: s.root.clone(),
-                command: s.config.command.clone(),
-                args: s.config.args.clone(),
-                state: if s.retry_at.is_some() {
-                    "Retry scheduled"
-                } else if s.failure.is_some() {
-                    "Failed"
-                } else if s.stopped || s.client.stopped.load(Ordering::Acquire) {
-                    "Stopped"
-                } else if s.ready {
-                    "Running"
-                } else {
-                    "Starting"
-                },
-                startup: s.startup,
-                failure: s.failure.clone(),
-                capabilities: s.capabilities.clone(),
-                stderr: s.client.stderr(),
-            })
-            .collect()
-    }
-
-    pub fn paused(&self, id: &str) -> bool {
-        self.paused.contains(id)
-    }
-
-    pub fn restart(&mut self) {
-        self.signature = None;
-        if let Some(old) = self.completion.take() {
-            self.retire(old);
-        }
-        for (key, server) in std::mem::take(&mut self.servers) {
-            self.retiring.insert(key, server.client.stopped.clone());
-            server.client.shutdown();
-            self.retired_servers.push(server.client);
-        }
-
-        self.pending.clear();
-        self.accept_when_ready = None;
-        self.diagnostics.retire_reports(&mut self.preparation);
-        self.panel = None;
-        if let Some(w) = &mut self.preparation {
-            w.cancel_all();
-        }
-        self.epoch += 1;
-    }
-
-    pub fn shutdown(&mut self) {
-        self.reject_approval_on_shutdown();
-
-        self.shutting_down = true;
-        self.manager.shutdown();
-        for s in self.servers.values() {
-            s.client.shutdown();
-        }
-    }
-
-    pub fn stopped(&self) -> bool {
-        !self.workspace_executing()
-            && !self.workspace_preparing()
-            && !self.manager.busy
-            && self
-                .servers
-                .values()
-                .all(|s| s.client.stopped.load(Ordering::Acquire))
-            && self
-                .retired_servers
-                .iter()
-                .all(|s| s.stopped.load(Ordering::Acquire))
     }
 }
 
@@ -2317,6 +1537,7 @@ pub fn git_rows(event: crate::git::Event) -> (String, Vec<Row>) {
 mod tests {
     use super::responses::signature_information;
     use super::*;
+    use std::time::Duration;
 
     fn typescript(source: &str) -> Documents {
         let mut config = crate::config::Config::default();
@@ -2746,18 +1967,6 @@ mod replay_benchmark {
             );
         }
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct RuntimeInfo {
-    pub root: PathBuf,
-    pub command: String,
-    pub args: Vec<String>,
-    pub state: &'static str,
-    pub startup: Option<Duration>,
-    pub failure: Option<String>,
-    pub capabilities: Value,
-    pub stderr: String,
 }
 
 fn supports(capabilities: &Value, kind: Kind) -> bool {

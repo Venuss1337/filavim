@@ -377,7 +377,7 @@ pub(super) struct DiagnosticPublication {
 impl Services {
     pub(super) fn receive_diagnostics(&mut self, key: &str, mut params: Value) {
         let uri = params["uri"].as_str().unwrap_or("");
-        let s = &self.servers[key];
+        let s = &self.runtimes.active[key];
 
         if let Some((&document, synced)) = s
             .documents
@@ -415,9 +415,13 @@ impl Services {
     ) -> bool {
         let source = publication.source;
         if self.diagnostics.epoch(source.document) != publication.epoch
-            || !self.servers.get(&source.server).is_some_and(|server| {
-                server.started == publication.server_started && !server.stopped
-            })
+            || !self
+                .runtimes
+                .active
+                .get(&source.server)
+                .is_some_and(|server| {
+                    server.started == publication.server_started && !server.stopped
+                })
             || !docs
                 .get(source.document)
                 .is_some_and(|editor| editor.buffer.revision == publication.revision)

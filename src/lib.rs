@@ -16,6 +16,7 @@ pub mod git;
 pub mod gui;
 pub mod input;
 pub mod key;
+pub mod language;
 pub mod lsp;
 pub mod lsp_catalog;
 pub mod lsp_manager;

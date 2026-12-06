@@ -91,11 +91,14 @@ Search/replace uses the existing command bar rather than a separate form panel.
 
 ## Comments and indentation
 
-Ctrl-/ or `:Comment` toggles current/selected lines. Rust, JS/JSX, TS/TSX, C/C++ and
-Python have line comment support. Standard JSON is rejected; `.jsonc` explicitly
-allows `//`. Blank lines are preserved. A mixed selection is commented throughout;
-an entirely commented selection is uncommented, removing at most one separator
-space per marker. A selection change is one undo operation.
+Ctrl-/ or `:Comment` toggles the current line or selected lines. YAML, TOML and
+Python use `#`. Lua uses `--`. Go, SCSS and Less use `//`, alongside Rust,
+JavaScript, TypeScript, C, C++ and JSONC. HTML and CSS wrap the selected
+nonblank text in their respective block comments. Apply or remove a block from
+complete constructs, since selections inside an existing attribute, string,
+or comment can change the surrounding syntax. A selection containing
+incompatible comment delimiters is rejected. Standard JSON rejects comments.
+A toggle is one undo operation.
 
 Tab indents selected lines; Shift-Tab unindents current/selected lines. `:Indent`
 and `:Unindent` expose the same operations. Existing file indentation is detected
@@ -103,7 +106,7 @@ on the background open job. Spaces use a conservative common-width estimate;
 tabs retain the configured tab stop. Global `tab_width` and `expand_tabs` are the
 fallbacks. Set `detect_indentation = false` to force those global settings.
 Enter preserves leading indentation and adds one level after common open block
-delimiters or Python colons. Existing owned-pair newline behavior is preserved.
+delimiters, Python and YAML colons, or basic Lua block openers. Existing owned-pair newline behavior is preserved.
 This is conservative indentation, not a language formatter.
 
 ## Availability

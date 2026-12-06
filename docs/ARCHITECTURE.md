@@ -207,6 +207,12 @@ coexist. Hover/diagnostics/actions use existing native floating presentations.
 Request routing belongs in Services, placement in `popup.rs`, styling in
 `floating.rs`; do not make the status line another interactive selection model.
 
+The shared [file association table](../src/language.rs) supplies LSP language IDs,
+the syntax grammar selector, and language-aware editing. The syntax worker
+retains the outer document tree for incremental edits. HTML can add bounded
+inline script and style spans from Tree-sitter included ranges without retaining
+a second document buffer.
+
 Syntax jobs/results carry document, revision and generation. Services validates all
 three, retains live-document state, and requests viewport projection of old spans
 while new parses run. Highlights use bytes; do not transform them as scalar ranges.

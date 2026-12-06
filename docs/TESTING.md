@@ -25,6 +25,7 @@ smoke opens a GPUI window, installs the shared package in temporary storage,
 renders a real completion popup and accepts `button` through the Enter handler.
 
 ```powershell
+cargo test --locked --no-default-features --lib tailwind_v4_css_entrypoint_acceptance -- --ignored --nocapture --test-threads=1
 cargo test --locked --no-default-features --lib language_ecosystems_acceptance -- --ignored --nocapture --test-threads=1
 cargo test --locked --no-default-features --lib missing_go_toolchain_acceptance -- --ignored --nocapture --test-threads=1
 # Use an isolated directory and an HTML fixture containing exactly <but

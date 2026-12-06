@@ -121,19 +121,28 @@ impl Editor {
     }
 
     pub fn toggle_comment(&mut self) {
-        let extension = self
+        let language = self
             .buffer
             .path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let marker = match extension {
-            "rs" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "c" | "h" | "cpp" | "cc"
-            | "cxx" | "hpp" | "jsonc" => "//",
-            "py" | "pyw" => "#",
+            .as_deref()
+            .and_then(crate::language::language_id);
+        let marker = match language {
+            Some(
+                "rust" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "c"
+                | "cpp" | "go" | "scss" | "less" | "jsonc",
+            ) => "//",
+            Some("python" | "yaml" | "toml") => "#",
+            Some("lua") => "--",
+            Some("html") => {
+                self.toggle_block_comment("<!--", "-->");
+                return;
+            }
+            Some("css") => {
+                self.toggle_block_comment("/*", "*/");
+                return;
+            }
             _ => {
-                self.notify("Line comments are unavailable for this language", true);
+                self.notify("Comments are unavailable for this language", true);
                 return;
             }
         };
@@ -166,8 +175,64 @@ impl Editor {
             })
             .collect();
 
-        self.anchor = self.anchor.map(|a| position_after_edits(a, &edits));
-        apply_line_edits(&mut self.buffer, &edits);
+        self.apply_comment_edits(&edits);
+    }
+
+    fn toggle_block_comment(&mut self, opener: &str, closer: &str) {
+        let rows = self.selected_rows();
+        let start = self.buffer.text.line_to_char(rows.start);
+        let end = if rows.end == self.buffer.text.len_lines() {
+            self.buffer.text.len_chars()
+        } else {
+            self.buffer.text.line_to_char(rows.end)
+        };
+        let selection = self.buffer.text.slice(start..end).to_string();
+        let body = selection.trim_matches([' ', '\t', '\r', '\n']);
+        if body.is_empty() {
+            return;
+        }
+
+        let first = start + selection[..selection.find(body).unwrap()].chars().count();
+        let last = first + body.chars().count();
+        let edits = if let Some(inner) = body
+            .strip_prefix(opener)
+            .and_then(|tail| tail.strip_suffix(closer))
+            && !inner.contains(closer)
+            && !inner.contains(opener)
+        {
+            let prefix = opener.len() + usize::from(inner.starts_with(' '));
+            let suffix = closer.len()
+                + usize::from(inner.ends_with(' ') && inner.len() > prefix - opener.len());
+            [
+                (first..first + prefix, String::new()),
+                (last - suffix..last, String::new()),
+            ]
+        } else {
+            if body.contains(opener)
+                || body.contains(closer)
+                || (opener == "<!--" && (body.contains("--!>") || body.starts_with(['>', '-'])))
+            {
+                self.notify(
+                    "The selected lines contain an incompatible block comment delimiter",
+                    true,
+                );
+                return;
+            }
+
+            [
+                (first..first, format!("{opener} ")),
+                (last..last, format!(" {closer}")),
+            ]
+        };
+
+        self.apply_comment_edits(&edits);
+    }
+
+    fn apply_comment_edits(&mut self, edits: &[(Range<usize>, String)]) {
+        self.anchor = self
+            .anchor
+            .map(|anchor| position_after_edits(anchor, edits));
+        apply_line_edits(&mut self.buffer, edits);
         if self.mode == crate::editor::Mode::Insert {
             self.buffer.begin_group();
         }
@@ -247,6 +312,34 @@ mod tests {
         e.toggle_comment();
         assert!(e.error);
         assert_eq!(e.buffer.text.to_string(), "{}");
+    }
+
+    #[test]
+    fn ecosystem_comment_delimiters_preserve_unicode_crlf_and_undo() {
+        for (extension, original, expected) in [
+            ("html", "  <p>é</p>\r\n", "  <!-- <p>é</p> -->\r\n"),
+            ("css", "  color: red;\r\n", "  /* color: red; */\r\n"),
+            ("scss", "  $x: red;\r\n", "  // $x: red;\r\n"),
+            ("less", "  @x: red;\r\n", "  // @x: red;\r\n"),
+            ("yaml", "  name: é\r\n", "  # name: é\r\n"),
+            ("toml", "  count = 42\r\n", "  # count = 42\r\n"),
+            ("lua", "  local x = 1\r\n", "  -- local x = 1\r\n"),
+            ("go", "  var x = 1\r\n", "  // var x = 1\r\n"),
+        ] {
+            let mut editor = editor(original, extension);
+            editor.toggle_comment();
+            assert_eq!(editor.buffer.text, expected, "{extension}");
+            editor.toggle_comment();
+            assert_eq!(editor.buffer.text, original, "{extension}");
+            assert!(editor.buffer.undo());
+            assert_eq!(editor.buffer.text, expected, "{extension}");
+        }
+
+        let source = "color: red; /* note */";
+        let mut css = editor(source, "css");
+        css.toggle_comment();
+        assert_eq!(css.buffer.text, source);
+        assert!(css.error);
     }
 
     #[test]

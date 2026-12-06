@@ -102,7 +102,7 @@ pub(super) struct Pending {
     snapshot: ropey::Rope,
     session: u64,
     pub(super) incomplete: bool,
-    parent: u64,
+    pub(super) parent: u64,
     selected: usize,
     mode: crate::editor::Mode,
 }
@@ -679,15 +679,21 @@ impl Services {
         self.pending.cancel_matching(&self.runtimes, |p| {
             p.document == docs.id() && (p.kind == kind || p.kind == Kind::Actions)
         });
-        let mut group = 0;
         providers.sort_unstable();
-        if kind == Kind::Actions {
+        let grouped = kind == Kind::Actions
+            || kind == Kind::Hover
+                && providers.len() > 1
+                && providers
+                    .iter()
+                    .any(|(_, key)| self.runtimes.active[key].id == "tailwindcss");
+        let group = if grouped {
             self.panel = None;
             self.serial += 1;
-            group = self.serial;
+            self.serial
         } else {
             providers.truncate(1);
-        }
+            0
+        };
         for (_, key) in providers {
             self.send_feature_request(docs, kind, extra.as_ref(), key, group);
         }
@@ -1009,9 +1015,9 @@ impl Services {
 
     fn publish_feature_panel(&mut self, docs: &Documents, p: Pending, rows: Vec<Row>) -> bool {
         if self.pending.by_id.remove(&p.id).is_some() && p.matches_editor(docs) {
-            if p.kind == Kind::Actions {
+            if p.parent != 0 && matches!(p.kind, Kind::Hover | Kind::Actions) {
                 if let Some(panel) = &mut self.panel
-                    && panel.kind == Kind::Actions
+                    && panel.kind == p.kind
                     && panel.request == p.parent
                 {
                     if rows.is_empty() {
@@ -1028,7 +1034,7 @@ impl Services {
                         .pending
                         .by_id
                         .values()
-                        .any(|request| request.kind == Kind::Actions && request.parent == p.parent)
+                        .any(|request| request.kind == p.kind && request.parent == p.parent)
                 {
                     return false;
                 }
@@ -1037,7 +1043,7 @@ impl Services {
                 self.message = Some(format!("No results for {}", p.kind.method()));
             }
             let panel = (!rows.is_empty()).then_some(Panel {
-                request: if p.kind == Kind::Actions {
+                request: if p.parent != 0 && matches!(p.kind, Kind::Hover | Kind::Actions) {
                     p.parent
                 } else {
                     p.id

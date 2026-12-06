@@ -14,7 +14,9 @@ use std::{
 };
 #[cfg(test)]
 use tree_sitter::{InputEdit, Point};
-use tree_sitter::{Language, Parser, Tree};
+use tree_sitter::{Language, Node, Parser, Tree};
+
+mod embedded;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Token {
@@ -77,19 +79,23 @@ pub struct SyntaxService {
 }
 
 pub fn language_name(path: Option<&Path>) -> &'static str {
-    match path
-        .and_then(Path::extension)
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-    {
-        "rs" => "Rust",
-        "py" | "pyw" => "Python",
-        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
-        "ts" | "mts" | "cts" => "TypeScript",
-        "tsx" => "TSX",
-        "c" | "h" => "C",
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" => "C++",
-        "json" | "jsonc" => "JSON",
+    match path.and_then(crate::language::language_id) {
+        Some("rust") => "Rust",
+        Some("python") => "Python",
+        Some("javascript" | "javascriptreact") => "JavaScript",
+        Some("typescript") => "TypeScript",
+        Some("typescriptreact") => "TSX",
+        Some("c") => "C",
+        Some("cpp") => "C++",
+        Some("json" | "jsonc") => "JSON",
+        Some("html") => "HTML",
+        Some("css") => "CSS",
+        Some("scss") => "SCSS",
+        Some("less") => "Less",
+        Some("yaml") => "YAML",
+        Some("toml") => "TOML",
+        Some("lua") => "Lua",
+        Some("go") => "Go",
         _ => "Plain text",
     }
 }
@@ -104,6 +110,14 @@ fn language(name: &str) -> Option<Language> {
         "TSX" => tree_sitter_typescript::LANGUAGE_TSX.into(),
         "C" => tree_sitter_c::LANGUAGE.into(),
         "C++" => tree_sitter_cpp::LANGUAGE.into(),
+        "HTML" => tree_sitter_html::LANGUAGE.into(),
+        "CSS" => tree_sitter_css::LANGUAGE.into(),
+        "SCSS" => tree_sitter_scss::language(),
+        "Less" => tree_sitter_less::language(),
+        "YAML" => tree_sitter_yaml::LANGUAGE.into(),
+        "TOML" => tree_sitter_toml_ng::LANGUAGE.into(),
+        "Lua" => tree_sitter_lua::LANGUAGE.into(),
+        "Go" => tree_sitter_go::LANGUAGE.into(),
         _ => return None,
     })
 }
@@ -129,6 +143,7 @@ impl SyntaxService {
         let (tx, results) = mpsc::channel();
         thread::spawn(move || {
             let mut parser = Parser::new();
+            let mut embedded_parser = None;
             let mut parsed_documents: BTreeMap<u64, ParsedDocument> = BTreeMap::new();
 
             loop {
@@ -185,29 +200,19 @@ impl SyntaxService {
 
                             Some(&cached.tree)
                         });
-                    let mut progress = |_: &tree_sitter::ParseState| {
-                        if obsolete() {
-                            std::ops::ControlFlow::Break(())
-                        } else {
-                            std::ops::ControlFlow::Continue(())
-                        }
-                    };
-
-                    let tree = parser.parse_with_options(
-                        &mut |byte, _| {
-                            if byte >= job.text.len_bytes() {
-                                return &[][..];
-                            }
-
-                            let (chunk, start, _, _) = job.text.chunk_at_byte(byte);
-                            &chunk.as_bytes()[byte - start..]
-                        },
-                        incremental_tree,
-                        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
-                    );
+                    let tree = parse(&mut parser, &job.text, incremental_tree, &obsolete);
 
                     if let Some(tree) = tree {
                         highlights = collect_cancellable(&tree, &obsolete);
+                        if job.language == "HTML" {
+                            embedded::add_highlights(
+                                embedded_parser.get_or_insert_with(Parser::new),
+                                &tree,
+                                &job.text,
+                                &mut highlights,
+                                &obsolete,
+                            );
+                        }
                         if parsed_documents.len() >= 16
                             && !parsed_documents.contains_key(&job.document)
                         {
@@ -298,6 +303,33 @@ impl Drop for SyntaxService {
     }
 }
 
+fn parse(
+    parser: &mut Parser,
+    text: &Rope,
+    old_tree: Option<&Tree>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Tree> {
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if cancelled() {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    parser.parse_with_options(
+        &mut |byte, _| {
+            if byte >= text.len_bytes() {
+                return &[][..];
+            }
+
+            let (chunk, start, _, _) = text.chunk_at_byte(byte);
+            &chunk.as_bytes()[byte - start..]
+        },
+        old_tree,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
+    )
+}
+
 #[cfg(test)]
 fn point(text: &Rope, byte: usize) -> Point {
     let row = text.byte_to_line(byte);
@@ -347,58 +379,7 @@ fn collect_cancellable(tree: &Tree, cancelled: &impl Fn() -> bool) -> Vec<Highli
         }
 
         let node = cursor.node();
-        let kind = node.kind();
-        let token = if kind.contains("comment") {
-            Some(Token::Comment)
-        } else if kind.contains("string") || kind == "char_literal" || kind == "template_string" {
-            Some(Token::String)
-        } else if kind.contains("integer") || kind.contains("float") || kind == "number" {
-            Some(Token::Number)
-        } else if kind == "type_identifier" || kind == "primitive_type" {
-            Some(Token::Type)
-        } else if ["true", "false", "True", "False"].contains(&kind) {
-            Some(Token::Boolean)
-        } else if kind == "attribute_item" || kind.starts_with("preproc_") {
-            Some(Token::Preprocessor)
-        } else if [
-            "if", "else", "for", "while", "match", "loop", "switch", "case", "break", "continue",
-            "try", "catch", "throw",
-        ]
-        .contains(&kind)
-        {
-            Some(Token::Statement)
-        } else if !node.is_named()
-            && [
-                "=", "+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<=", "=>", "->", "&&",
-                "||", "!", "&", "|", "^", "~", "+=", "-=", "*=", "/=",
-            ]
-            .contains(&kind)
-        {
-            Some(Token::Operator)
-        } else if ["null", "none", "None", "self", "Self"].contains(&kind) {
-            Some(Token::Constant)
-        } else if !node.is_named() && kind.chars().next().is_some_and(char::is_alphabetic) {
-            Some(Token::Keyword)
-        } else if kind == "identifier"
-            && node.parent().is_some_and(|p| {
-                (p.kind().contains("function") || p.kind() == "call_expression")
-                    && p.child_by_field_name("name")
-                        .or_else(|| p.child_by_field_name("function"))
-                        .is_some_and(|n| n.id() == node.id())
-            })
-        {
-            Some(Token::Function)
-        } else if matches!(kind, "field_identifier" | "property_identifier") {
-            Some(Token::Property)
-        } else if kind == "identifier"
-            && node
-                .parent()
-                .is_some_and(|p| p.kind().contains("parameter"))
-        {
-            Some(Token::Parameter)
-        } else {
-            None
-        };
+        let token = structured_token(node).or_else(|| lexical_token(node));
 
         if let Some(token) = token {
             spans.push(Highlight {
@@ -417,6 +398,98 @@ fn collect_cancellable(tree: &Tree, cancelled: &impl Fn() -> bool) -> Vec<Highli
                 return spans;
             }
         }
+    }
+}
+
+fn structured_token(node: Node<'_>) -> Option<Token> {
+    match node.kind() {
+        "tag_name" | "doctype" | "tag" => Some(Token::Type),
+        "class_name" | "id_name" | "at_keyword" => Some(Token::Preprocessor),
+        "property_name" | "attribute_name" | "bare_key" | "quoted_key" => Some(Token::Property),
+        "attribute_value"
+        | "quoted_attribute_value"
+        | "double_quote_scalar"
+        | "single_quote_scalar"
+        | "string_scalar"
+        | "block_scalar"
+        | "rune_literal" => Some(Token::String),
+        "flow_node"
+            if node.parent().is_some_and(|parent| {
+                matches!(parent.kind(), "block_mapping_pair" | "flow_pair")
+                    && parent.child_by_field_name("key") == Some(node)
+                    && node.named_child(0).is_some_and(|child| {
+                        matches!(
+                            child.kind(),
+                            "plain_scalar" | "single_quote_scalar" | "double_quote_scalar"
+                        )
+                    })
+            }) =>
+        {
+            Some(Token::Property)
+        }
+        "int_literal" | "imaginary_literal" => Some(Token::Number),
+        "boolean" | "boolean_scalar" => Some(Token::Boolean),
+        "nil" | "null_scalar" | "iota" | "color_value" | "alias_name" | "anchor_name" => {
+            Some(Token::Constant)
+        }
+        "function_name" => Some(Token::Function),
+        "variable" if node.child_count() == 0 => Some(Token::Parameter),
+        _ => None,
+    }
+}
+
+fn lexical_token(node: Node<'_>) -> Option<Token> {
+    let kind = node.kind();
+    if kind.contains("comment") {
+        Some(Token::Comment)
+    } else if kind.contains("string") || kind == "char_literal" || kind == "template_string" {
+        Some(Token::String)
+    } else if kind.contains("integer") || kind.contains("float") || kind == "number" {
+        Some(Token::Number)
+    } else if kind == "type_identifier" || kind == "primitive_type" {
+        Some(Token::Type)
+    } else if ["true", "false", "True", "False"].contains(&kind) {
+        Some(Token::Boolean)
+    } else if kind == "attribute_item" || kind.starts_with("preproc_") {
+        Some(Token::Preprocessor)
+    } else if [
+        "if", "else", "for", "while", "match", "loop", "switch", "case", "break", "continue",
+        "try", "catch", "throw",
+    ]
+    .contains(&kind)
+    {
+        Some(Token::Statement)
+    } else if !node.is_named()
+        && [
+            "=", ":=", "+", "-", "*", "/", "%", "==", "!=", ">", "<", ">=", "<=", "=>", "->", "&&",
+            "||", "!", "&", "|", "^", "~", "+=", "-=", "*=", "/=",
+        ]
+        .contains(&kind)
+    {
+        Some(Token::Operator)
+    } else if ["null", "none", "None", "self", "Self"].contains(&kind) {
+        Some(Token::Constant)
+    } else if !node.is_named() && kind.chars().next().is_some_and(char::is_alphabetic) {
+        Some(Token::Keyword)
+    } else if kind == "identifier"
+        && node.parent().is_some_and(|p| {
+            (p.kind().contains("function") || p.kind() == "call_expression")
+                && p.child_by_field_name("name")
+                    .or_else(|| p.child_by_field_name("function"))
+                    .is_some_and(|n| n.id() == node.id())
+        })
+    {
+        Some(Token::Function)
+    } else if matches!(kind, "field_identifier" | "property_identifier") {
+        Some(Token::Property)
+    } else if kind == "identifier"
+        && node
+            .parent()
+            .is_some_and(|p| p.kind().contains("parameter"))
+    {
+        Some(Token::Parameter)
+    } else {
+        None
     }
 }
 
@@ -525,6 +598,154 @@ pub fn adjust_highlights(spans: &mut Vec<Highlight>, changes: &[crate::buffer::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ecosystem_grammars_highlight_dialects_and_rebase_unicode_edits() {
+        use crate::buffer::Buffer;
+        use std::{path::PathBuf, time::Duration};
+
+        let service = SyntaxService::new();
+        struct Fixture(&'static str, &'static str, &'static [(&'static str, Token)]);
+        let fixtures = [
+            Fixture(
+                "html",
+                "<section id=\"café\"><script>const count = 42;</script><style>.box { color: red; }</style></section>",
+                &[
+                    ("section", Token::Type),
+                    ("id", Token::Property),
+                    (r#""café""#, Token::String),
+                    ("const", Token::Keyword),
+                    ("42", Token::Number),
+                    ("color", Token::Property),
+                ],
+            ),
+            Fixture(
+                "css",
+                ".panel { width: 10px; }",
+                &[
+                    ("panel", Token::Preprocessor),
+                    ("width", Token::Property),
+                    ("10px", Token::Number),
+                ],
+            ),
+            Fixture(
+                "scss",
+                "$tone: red; @mixin paint { color: $tone; }",
+                &[("$tone", Token::Parameter), ("color", Token::Property)],
+            ),
+            Fixture(
+                "less",
+                "@tone: red; .paint() { color: @tone; }",
+                &[("@tone", Token::Parameter), ("color", Token::Property)],
+            ),
+            Fixture(
+                "yaml",
+                "name: café\nenabled: true\ncount: 42\n",
+                &[
+                    ("name", Token::Property),
+                    ("café", Token::String),
+                    ("true", Token::Boolean),
+                    ("42", Token::Number),
+                ],
+            ),
+            Fixture(
+                "toml",
+                "[server]\nname = \"café\"\nport = 42\n",
+                &[
+                    ("server", Token::Property),
+                    ("name", Token::Property),
+                    (r#""café""#, Token::String),
+                    ("42", Token::Number),
+                ],
+            ),
+            Fixture(
+                "lua",
+                "local function greet() return \"café\", 42 end",
+                &[
+                    ("local", Token::Keyword),
+                    ("greet", Token::Function),
+                    (r#""café""#, Token::String),
+                    ("42", Token::Number),
+                ],
+            ),
+            Fixture(
+                "go",
+                "package demo\nfunc greet() string { return \"café\" }\n",
+                &[
+                    ("package", Token::Keyword),
+                    ("greet", Token::Function),
+                    (r#""café""#, Token::String),
+                ],
+            ),
+        ];
+
+        for (index, Fixture(extension, source, expected)) in fixtures.iter().enumerate() {
+            let path = PathBuf::from(format!("fixture.{extension}"));
+            let id = index as u64;
+            let mut buffer = Buffer::new(Rope::from_str(source), Some(path.clone()));
+            let grammar = language(language_name(Some(&path))).unwrap();
+            let mut parser = Parser::new();
+            parser.set_language(&grammar).unwrap();
+            let tree = parser.parse(source.as_bytes(), None).unwrap();
+            assert!(
+                !tree.root_node().has_error(),
+                "{extension}: {}",
+                tree.root_node().to_sexp()
+            );
+            service.request(id, 0, buffer.text.clone(), Some(&path));
+            let original = service
+                .results
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            for &(value, token) in *expected {
+                assert!(
+                    original
+                        .highlights
+                        .iter()
+                        .any(|span| span.token == token
+                            && source.get(span.range.clone()) == Some(value)),
+                    "{extension}: missing {value:?} as {token:?}: {:?}",
+                    original.highlights
+                );
+            }
+
+            // Insert a UTF-8 comment on a new line in front of every existing span.
+            let prefix = match *extension {
+                "html" => "<!-- 🍃 -->\r\n",
+                "css" | "scss" | "less" => "/* 🍃 */\r\n",
+                "lua" => "-- 🍃\r\n",
+                "go" => "// 🍃\r\n",
+                _ => "# 🍃\r\n",
+            };
+            buffer.replace(0..0, prefix);
+            service.request_changes(
+                id,
+                buffer.revision,
+                buffer.text.clone(),
+                Some(&path),
+                buffer.recent_changes().to_vec(),
+            );
+            let incremental = service
+                .results
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            service.request(u64::MAX, buffer.revision, buffer.text.clone(), Some(&path));
+            let fresh = service
+                .results
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let positions = |result: SyntaxResult| {
+                result
+                    .highlights
+                    .into_iter()
+                    .map(|span| (span.range, span.token))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(incremental.document, id);
+            assert_eq!(incremental.revision, buffer.revision);
+            assert_eq!(positions(incremental), positions(fresh), "{extension}");
+        }
+    }
 
     #[test]
     #[ignore = "release reference-versus-viewport highlight benchmark"]

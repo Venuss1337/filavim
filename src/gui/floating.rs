@@ -18,7 +18,14 @@ pub fn frame(theme: Theme, id: &'static str, font_size: f32) -> Stateful<Div> {
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
+
 pub fn indicator(theme: Theme, icon: &'static str) -> Div {
+    let (color, glyph) = match icon {
+        "⚡" => (theme.warning, "⚡\u{fe0e}"),
+        "!" => (theme.error, icon),
+        _ => (theme.matched, icon),
+    };
+
     div()
         .absolute()
         .left(px(5.))
@@ -26,18 +33,13 @@ pub fn indicator(theme: Theme, icon: &'static str) -> Div {
         .h(px(14.))
         .line_height(px(14.))
         .text_size(px(12.))
-        .text_color(if icon == "⚡" {
-            theme.warning
-        } else if icon == "!" {
-            theme.error
-        } else {
-            theme.matched
-        })
-        .child(if icon == "⚡" { "⚡\u{fe0e}" } else { icon })
+        .text_color(color)
+        .child(glyph)
 }
 
 pub fn documentation(text: String, theme: Theme) -> StyledText {
     let first = text.lines().next().unwrap_or("");
+
     if first.contains('(') && first.contains(')') {
         signature(&text, &[], theme)
     } else {
@@ -50,10 +52,12 @@ pub fn signature(text: &str, active: &[Range<usize>], theme: Theme) -> StyledTex
     let label = text.lines().next().unwrap_or("");
     let mut chars = label.char_indices().peekable();
     let mut syntax = Vec::new();
+
     while let Some((start, c)) = chars.next() {
         if c.is_whitespace() {
             continue;
         }
+
         let mut end = start + c.len_utf8();
         let color = if c.is_alphanumeric() || c == '_' {
             while chars
@@ -64,6 +68,7 @@ pub fn signature(text: &str, active: &[Range<usize>], theme: Theme) -> StyledTex
                     end = at + c.len_utf8();
                 }
             }
+
             let word = &label[start..end];
             theme.token(
                 if matches!(word, "fn" | "function" | "async" | "const" | "mut") {
@@ -97,8 +102,10 @@ pub fn signature(text: &str, active: &[Range<usize>], theme: Theme) -> StyledTex
         } else {
             theme.token(Token::Operator)
         };
+
         syntax.push((start..end, color));
     }
+
     let mut active: Vec<_> = active
         .iter()
         .filter(|r| {
@@ -110,6 +117,7 @@ pub fn signature(text: &str, active: &[Range<usize>], theme: Theme) -> StyledTex
         .cloned()
         .collect();
     active.sort_by_key(|r| r.start);
+    // Split at both sets of UTF-8 boundaries so an active parameter can span several tokens.
     let mut edges: Vec<_> = syntax
         .iter()
         .flat_map(|(r, _)| [r.start, r.end])
@@ -149,5 +157,6 @@ pub fn signature(text: &str, active: &[Range<usize>], theme: Theme) -> StyledTex
             )
         })
         .collect::<Vec<_>>();
+
     StyledText::new(text.to_string()).with_highlights(highlights)
 }

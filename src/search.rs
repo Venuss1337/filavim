@@ -3,19 +3,24 @@ use anyhow::Result;
 use regex::RegexBuilder;
 use ropey::Rope;
 use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub regex: bool,
     pub ignore_case: bool,
     pub whole_word: bool,
 }
+
 pub struct Results {
     pub ranges: Vec<Range<usize>>,
+    /// Index into `ranges` for the match chosen by direction and wraparound.
     pub current: Option<usize>,
+    /// Full document text after replacement, ready for one undoable edit.
     pub replacement: Option<String>,
     pub cursor: usize,
     pub replaced: usize,
 }
+
 pub fn run(
     text: &Rope,
     query: &str,
@@ -26,6 +31,7 @@ pub fn run(
 ) -> Result<Results> {
     run_cancellable(text, query, options, start, backwards, replace, || false)
 }
+
 /// Cancellation is checked between matches, not inside a single regex engine scan.
 pub fn run_cancellable(
     text: &Rope,
@@ -43,6 +49,7 @@ pub fn run_cancellable(
         Ok(())
     };
     check()?;
+
     if query.is_empty() {
         return Ok(Results {
             ranges: vec![],
@@ -52,16 +59,19 @@ pub fn run_cancellable(
             replaced: 0,
         });
     }
+
     let pattern = if options.regex {
         query.to_owned()
     } else {
         regex::escape(query)
     };
+
     let pattern = if options.whole_word {
         format!(r"\b(?:{pattern})\b")
     } else {
         pattern
     };
+
     let regex = RegexBuilder::new(&pattern)
         .case_insensitive(options.ignore_case)
         .multi_line(true)
@@ -74,6 +84,7 @@ pub fn run_cancellable(
         check()?;
         ranges.push(text.byte_to_char(matched.start())..text.byte_to_char(matched.end()));
     }
+
     check()?;
     let current = if backwards {
         ranges
@@ -86,6 +97,7 @@ pub fn run_cancellable(
             .position(|r| r.start >= start)
             .or_else(|| (!ranges.is_empty()).then_some(0))
     };
+
     let mut result = Results {
         cursor: current.map_or(start, |i| ranges[i].start),
         ranges,
@@ -93,38 +105,46 @@ pub fn run_cancellable(
         replacement: None,
         replaced: 0,
     };
-    if let Some((replacement, all)) = replace
+
+    if let Some((replacement, replace_all)) = replace
         && let Some(current) = current
     {
         let mut output = String::with_capacity(source.len());
-        let mut copied = 0;
+        let mut copied_through_byte = 0;
+
         for (i, captures) in regex.captures_iter(&source).enumerate() {
             check()?;
-            if !all && i != current {
+            if !replace_all && i != current {
                 continue;
             }
+
             let matched = captures.get(0).unwrap();
-            output.push_str(&source[copied..matched.start()]);
+            output.push_str(&source[copied_through_byte..matched.start()]);
+
             if options.regex {
                 captures.expand(replacement, &mut output);
             } else {
                 output.push_str(replacement);
             }
-            copied = matched.end();
+
+            copied_through_byte = matched.end();
             result.replaced += 1;
-            if !all {
+            if !replace_all {
                 break;
             }
         }
+
         result.cursor = output.chars().count();
-        output.push_str(&source[copied..]);
+        output.push_str(&source[copied_through_byte..]);
         result.replacement = Some(output);
         // Replacement changes offsets; highlights are recomputed on the next search.
         result.ranges.clear();
         result.current = None;
     }
+
     Ok(result)
 }
+
 /// Preserve small, unaffected highlight sets during debounce. These are visual
 /// hints only: navigation/replacement always use a fresh validated snapshot.
 /// Large result sets are left hidden until their background rescan completes.
@@ -133,13 +153,13 @@ pub fn project(ranges: &mut Vec<Range<usize>>, changes: &[crate::buffer::TextCha
         ranges.clear();
         return;
     }
+
     for change in changes {
         let inserted = change.text.chars().count();
         let removed = change.range.end - change.range.start;
         ranges.retain_mut(|range| {
-            if range.end <= change.range.start
-                && !(range.start == range.end && range.start == change.range.start)
-            {
+            let empty_at_edit = range.start == range.end && range.start == change.range.start;
+            if range.end <= change.range.start && !empty_at_edit {
                 return true;
             }
             if range.start >= change.range.end {
@@ -148,13 +168,16 @@ pub fn project(ranges: &mut Vec<Range<usize>>, changes: &[crate::buffer::TextCha
                 range.end = range.end.saturating_add_signed(shift);
                 return true;
             }
+
             false
         });
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn literal_unicode_case_word_and_wrap() {
         let text = Rope::from_str("α cat Cat scatter α");
@@ -180,6 +203,7 @@ mod tests {
             Some(1)
         );
     }
+
     #[test]
     fn regex_captures_zero_width_and_line_endings() {
         let options = Options {
@@ -218,6 +242,7 @@ mod tests {
         assert_eq!(result.replacement.as_deref(), Some("xαxβx"));
         assert!(run(&Rope::new(), "[", options, 0, false, None).is_err());
     }
+
     #[test]
     fn cancellation_interrupts_enumeration_and_projection_keeps_only_unaffected_ranges() {
         let calls = std::cell::Cell::new(0);

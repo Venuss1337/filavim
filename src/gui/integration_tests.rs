@@ -93,14 +93,14 @@ fn gpui_async_save_preserves_newer_edits(cx: &mut TestAppContext) {
         v.request(request, cx);
         // Edit before the deterministic executor is allowed to finish the save.
         v.model.editor.buffer.insert("new");
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(path).unwrap(), "seed");
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.editor.buffer.text.to_string(), "newseed");
         assert!(v.model.editor.buffer.dirty());
-        assert!(!v.busy);
+        assert!(!v.files.has_pending_job());
     });
 }
 #[gpui::test]
@@ -114,15 +114,15 @@ fn gpui_resize_selection_geometry_and_idle_layout_reuse(cx: &mut TestAppContext)
     cx.simulate_resize(size(px(640.), px(420.)));
     cx.run_until_parked();
     let before = view.read_with(cx, |v, _| {
-        let cache = v.cache.as_ref().unwrap();
+        let cache = v.viewport.cache.as_ref().unwrap();
         assert!(cache.lines.len() < 50);
-        v.shaped_rows
+        v.viewport.shaped_rows
     });
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!(
-            v.shaped_rows, before,
+            v.viewport.shaped_rows, before,
             "unchanged frame must reuse viewport shapes"
         )
     });
@@ -162,7 +162,7 @@ fn gpui_async_toast_preserves_focus_commands_and_editor_cache(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     let editor = host.read_with(cx, |h, _| h.editor.clone());
-    let shaped = editor.read_with(cx, |v, _| v.shaped_rows);
+    let shaped = editor.read_with(cx, |v, _| v.viewport.shaped_rows);
     assert!(
         shaped > 0,
         "exercise the editor viewport rather than the dashboard"
@@ -192,7 +192,7 @@ fn gpui_async_toast_preserves_focus_commands_and_editor_cache(cx: &mut TestAppCo
     editor.read_with(cx, |v, app| {
         assert_eq!(v.toasts.read(app).manager.entries.len(), 1);
         assert_eq!(
-            v.shaped_rows, shaped,
+            v.viewport.shaped_rows, shaped,
             "toast frames must not reshape editor text"
         );
         assert_eq!(v.model.editor.message, "Previous command result");
@@ -307,7 +307,7 @@ fn gpui_regex_replace_all_is_one_undo_and_stale_results_are_rejected(cx: &mut Te
     view.update(cx, |v, cx| {
         v.document_search(false, Some(("stale".into(), true)), cx);
         v.model.editor.buffer.insert("newer");
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
@@ -391,15 +391,15 @@ fn gpui_recovery_opens_dirty_copy_and_changed_disk_enters_conflict_flow(cx: &mut
 fn gpui_forced_close_does_not_retire_a_pending_save_owner(cx: &mut TestAppContext) {
     let (view, cx) = fixture(cx, "pending", None);
     let id = view.read_with(cx, |v, _| v.model.id());
-    view.update(cx, |v, _| v.busy = true);
+    view.update(cx, |v, _| v.files.job_document = Some(v.model.id()));
     cx.update(|window, app| view.update(app, |v, cx| v.command("q!".into(), window, cx)));
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.id(), id);
-        assert!(!v.quitting);
+        assert!(!v.files.quitting);
         assert_eq!(v.model.editor.buffer.text.to_string(), "pending");
         assert!(v.model.editor.error);
     });
-    view.update(cx, |v, _| v.busy = false);
+    view.update(cx, |v, _| v.files.job_document = None);
 }
 
 #[gpui::test(seeds(0, 23))]
@@ -461,7 +461,7 @@ fn gpui_new_query_at_same_revision_supersedes_old_results_and_clear_cancels(
     view.update(cx, |v, cx| {
         v.document_search(false, None, cx);
         v.model.editor.last_search.clear();
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(v.model.editor.search_ranges.is_empty()));
@@ -476,12 +476,12 @@ fn gpui_search_does_not_block_save_and_tab_switch_preserves_both_owners(cx: &mut
         v.model.editor.last_search = "match".into();
         let save = v.model.editor.save(Some(path.clone()), false).unwrap();
         v.request(save, cx);
-        assert!(v.busy);
+        assert!(v.files.has_pending_job());
         v.document_search(false, None, cx);
         v.model
             .add(Buffer::new(Rope::from_str("other"), None), true)
             .unwrap();
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
@@ -493,7 +493,7 @@ fn gpui_search_does_not_block_save_and_tab_switch_preserves_both_owners(cx: &mut
     assert_eq!(std::fs::read_to_string(path).unwrap(), "match");
     view.update(cx, |v, cx| {
         v.model.switch(original);
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     cx.executor()
@@ -521,7 +521,7 @@ fn gpui_cancel_application_close_preserves_multiple_dirty_documents(cx: &mut Tes
     cx.simulate_keystrokes("escape");
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.dirty_ids(), ids);
-        assert!(!v.quit_when_clean);
+        assert!(!v.files.quit_when_clean);
         assert!(v.confirmation.is_none());
         assert!(
             v.model
@@ -557,7 +557,7 @@ fn gpui_invalid_search_does_not_rescan_on_idle_or_damage_command_input(cx: &mut 
         v.search_generation
             .load(std::sync::atomic::Ordering::Relaxed)
     });
-    view.update(cx, |v, cx| v.changed(cx));
+    view.update(cx, |v, cx| v.reconcile_editor_state(cx));
     cx.run_until_parked();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
@@ -582,11 +582,14 @@ fn gpui_language_manager_filters_and_restores_editor_focus(cx: &mut TestAppConte
             crate::lsp_manager::Manager::at(isolated.path().join("tools"), isolated.path().into());
         v.model.editor.buffer.cursor = 4;
         v.open_manager(cx);
-        assert_eq!(v.manager_ids().len(), crate::lsp_catalog::CATALOG.len());
+        assert_eq!(
+            v.filtered_catalog_entries().len(),
+            crate::lsp_catalog::CATALOG.len()
+        );
     });
     cx.simulate_keystrokes("p y r i g h t");
     view.read_with(cx, |v, _| {
-        let ids: Vec<_> = v.manager_ids().iter().map(|e| e.id).collect();
+        let ids: Vec<_> = v.filtered_catalog_entries().iter().map(|e| e.id).collect();
         assert!(ids.contains(&"pyright"));
         assert!(!ids.contains(&"clangd"));
         assert_eq!(v.model.editor.buffer.cursor, 4);
@@ -611,7 +614,7 @@ fn gpui_snippet_tab_precedes_completion_and_preserves_final_stop(cx: &mut TestAp
             0,
             &v.model.editor.buffer,
         ));
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.simulate_keystrokes("tab");
     view.read_with(cx, |v, _| {
@@ -641,7 +644,7 @@ fn workspace_stage(
             .workspace_edit(&v.model, value, crate::lsp::Encoding::Utf16, None);
         v.services.wait_workspace_task();
         v.services.poll(&mut v.model);
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
 }
@@ -649,7 +652,7 @@ fn workspace_finish(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
     view.update(cx, |v, cx| {
         v.services.wait_workspace_task();
         v.services.poll(&mut v.model);
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
 }
@@ -686,10 +689,7 @@ fn gpui_workspace_annotation_rejection_and_expansion_preserve_selection_and_focu
                 ..
             }
         ));
-        assert!(
-            v.services.workspace_approval.as_ref().unwrap().reasons[0]
-                .contains("Public API change")
-        );
+        assert!(v.services.workspace_approval().unwrap().reasons[0].contains("Public API change"));
         assert_eq!(v.model.editor.buffer.text, "abc");
     });
     cx.simulate_keystrokes("d");
@@ -728,12 +728,12 @@ fn gpui_workspace_approve_rename_blocks_input_and_save_until_reconciled(cx: &mut
     );
     // Reject is the default choice; approval must be explicit.
     cx.simulate_keystrokes("left enter");
-    view.read_with(cx, |v, _| assert!(v.services.workspace_executing));
+    view.read_with(cx, |v, _| assert!(v.services.workspace_executing()));
     cx.simulate_input("unwanted");
     view.update(cx, |v, cx| {
         let request = v.model.editor.save(None, false).unwrap();
         v.request(request, cx);
-        assert!(!v.busy);
+        assert!(!v.files.has_pending_job());
     });
     workspace_finish(&view, cx);
     view.read_with(cx, |v, _| {

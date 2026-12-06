@@ -1,7 +1,6 @@
 # Native editing and file safety
 
-The GPUI application preserves the modal editor. The terminal-edition KEYMAP.md
-and COMMANDS.md are historical references, not native feature promises.
+The GPUI application preserves the modal editor. This guide describes its native commands.
 
 ## File safety
 

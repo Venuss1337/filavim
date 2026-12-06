@@ -8,6 +8,7 @@ pub enum Method {
     Npm(&'static str),
     Python(&'static str),
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Entry {
     pub id: &'static str,
@@ -28,6 +29,7 @@ pub struct Entry {
     pub runtime: &'static str,
     pub notes: &'static str,
 }
+
 const TS: &[&str] = &[
     "typescript",
     "javascript",
@@ -219,9 +221,11 @@ pub const CATALOG: &[Entry] = &[
         notes: "Published vscode-json-languageserver distribution. Remote schema retrieval is controlled by server settings.",
     },
 ];
+
 pub fn entry(id: &str) -> Option<&'static Entry> {
     CATALOG.iter().find(|e| e.id == id)
 }
+
 pub fn root(path: &Path, entry: &Entry) -> PathBuf {
     let start = path.parent().unwrap_or(path);
     start
@@ -230,6 +234,7 @@ pub fn root(path: &Path, entry: &Entry) -> PathBuf {
         .unwrap_or(start)
         .to_path_buf()
 }
+
 pub fn primary(language: &str) -> Option<&'static Entry> {
     CATALOG
         .iter()
@@ -248,9 +253,11 @@ impl Entry {
     pub fn supports_host(&self) -> bool {
         self.supports(std::env::consts::OS, std::env::consts::ARCH)
     }
+
     pub fn supports(&self, os: &str, architecture: &str) -> bool {
         self.platforms.contains(&os) && self.architectures.contains(&architecture)
     }
+
     pub fn initialization_options(&self) -> serde_json::Value {
         if self.id == "ruff" {
             serde_json::json!({"settings":{}})
@@ -263,10 +270,12 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn catalog_ids_defaults_and_language_associations_are_consistent() {
         let mut ids = std::collections::BTreeSet::new();
         let mut defaults = std::collections::BTreeSet::new();
+
         for entry in CATALOG {
             assert!(ids.insert(entry.id));
             assert!(!entry.executable.is_empty());
@@ -276,11 +285,13 @@ mod tests {
             assert!(source.username().is_empty());
             assert!(!entry.supports("unknown", "x86_64"));
             assert!(!entry.supports("windows", "unknown"));
+
             if entry.recommended && !entry.complementary {
                 for language in entry.languages {
                     assert!(defaults.insert(language), "duplicate primary: {language}");
                 }
             }
+
             for extension in entry.extensions {
                 assert!(
                     crate::lsp::language(Path::new(&format!("file.{extension}"))).is_some(),
@@ -288,6 +299,7 @@ mod tests {
                 );
             }
         }
+
         assert_eq!(
             primary("typescript").unwrap().id,
             "typescript-language-server"
@@ -295,11 +307,13 @@ mod tests {
         assert_eq!(primary("python").unwrap().id, "pyright");
         assert!(!entry("clangd").unwrap().supports("windows", "aarch64"));
     }
+
     #[test]
     #[ignore = "opt-in release catalog filtering and snippet parsing timings"]
     fn language_intelligence_operation_timings() {
         use std::{hint::black_box, time::Instant};
         let start = Instant::now();
+
         for _ in 0..10000 {
             let matches: Vec<_> = CATALOG
                 .iter()
@@ -311,6 +325,7 @@ mod tests {
                 .collect();
             black_box(matches);
         }
+
         println!(
             "Catalog: {} entries, 10000 filters, {} us total",
             CATALOG.len(),

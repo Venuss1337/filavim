@@ -1,6 +1,7 @@
 //! Debounced scheduling for the existing document-search jobs. No file busy flag.
 use super::*;
 use std::sync::atomic::Ordering;
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Key {
     document: u64,
@@ -8,6 +9,7 @@ pub(super) struct Key {
     query: String,
     options: crate::search::Options,
 }
+
 impl Key {
     fn current(documents: &super::super::documents::Documents) -> Self {
         let editor = &documents.editor;
@@ -19,6 +21,7 @@ impl Key {
         }
     }
 }
+
 pub(super) enum Intent {
     RefreshHighlights,
     Command {
@@ -26,12 +29,14 @@ pub(super) enum Intent {
         replacement: Option<(String, bool)>,
     },
 }
+
 impl EditorView {
     pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
         let key = Key::current(&self.model);
         if self.search_key.as_ref() == Some(&key) {
             return;
         }
+
         let editor = &mut self.model.editor;
         if editor.search_projected_revision != editor.buffer.revision {
             if let Some(changes) = editor
@@ -42,9 +47,12 @@ impl EditorView {
             } else {
                 editor.search_ranges.clear();
             }
+
             editor.search_projected_revision = editor.buffer.revision;
         }
+
         editor.search_error = false;
+
         if key.query.is_empty() {
             self.search_generation.fetch_add(1, Ordering::Relaxed);
             self.search_task = None;
@@ -52,6 +60,7 @@ impl EditorView {
             editor.search_ranges.clear();
             return;
         }
+
         let request = Request::Search {
             text: editor.buffer.text.clone(),
             query: key.query.clone(),
@@ -60,6 +69,7 @@ impl EditorView {
         };
         self.start_search(request, Intent::RefreshHighlights, cx);
     }
+
     pub(super) fn start_search(
         &mut self,
         request: Request,
@@ -70,7 +80,9 @@ impl EditorView {
         let Some(mut job) = io::Job::from_request(request, key.document) else {
             return;
         };
+
         let automatic = matches!(intent, Intent::RefreshHighlights);
+
         if let io::Job::Search {
             options,
             backwards,
@@ -79,6 +91,7 @@ impl EditorView {
         } = &mut job
         {
             *options = key.options;
+
             if let Intent::Command {
                 backwards: reverse,
                 replacement: edit,
@@ -88,26 +101,31 @@ impl EditorView {
                 *replacement = edit;
             }
         }
+
         let generation = self.search_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let token = self.search_generation.clone();
+        let current_generation = self.search_generation.clone();
         self.search_key = Some(key.clone());
-        let cursor = self.model.editor.buffer.cursor;
+
+        let cursor_at_request = self.model.editor.buffer.cursor;
         let executor = cx.background_executor().clone();
         self.search_task = Some(cx.spawn(async move |view, cx| {
             if automatic {
                 executor.timer(std::time::Duration::from_millis(150)).await;
             }
+
             let result = executor
                 .spawn(async move {
-                    job.run_cancellable(|| token.load(Ordering::Relaxed) != generation)
+                    job.run_cancellable(|| current_generation.load(Ordering::Relaxed) != generation)
                 })
                 .await;
+
             let _ = view.update(cx, |view, cx| {
                 if view.search_generation.load(Ordering::Relaxed) != generation
                     || Key::current(&view.model) != key
                 {
                     return;
                 }
+
                 match result {
                     Ok(io::Done::Search {
                         results,
@@ -115,10 +133,10 @@ impl EditorView {
                         revision,
                     }) => {
                         view.model.editor.search_error = false;
-                        if automatic
-                            || view.model.editor.buffer.cursor != cursor
-                                && results.replacement.is_none()
-                        {
+                        // A late navigation result must not move the cursor back.
+                        let cursor_moved = view.model.editor.buffer.cursor != cursor_at_request;
+
+                        if automatic || (cursor_moved && results.replacement.is_none()) {
                             let editor = &mut view.model.editor;
                             editor.search_ranges = results.ranges;
                             editor.search_revision = revision;
@@ -133,13 +151,14 @@ impl EditorView {
                                 },
                             );
                         }
-                        view.cache = None;
-                        view.changed(cx);
+
+                        view.viewport.cache = None;
+                        view.reconcile_editor_state(cx);
                     }
                     Err(error) => {
                         view.model.editor.search_error = true;
                         view.model.editor.search_ranges.clear();
-                        view.cache = None;
+                        view.viewport.cache = None;
                         view.model
                             .editor
                             .notify(format!("Search failed: {error:#}"), true);

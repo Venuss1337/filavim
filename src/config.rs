@@ -7,6 +7,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
@@ -15,6 +16,7 @@ pub enum Preset {
     Balanced,
     Minimal,
 }
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NavigationConfig {
@@ -27,6 +29,7 @@ pub struct NavigationConfig {
     pub debounce_ms: u64,
     pub explorer_width: u16,
 }
+
 impl Default for NavigationConfig {
     fn default() -> Self {
         Self {
@@ -52,6 +55,7 @@ pub struct CompletionConfig {
     pub accept_enter: bool,
     pub accept_tab: bool,
 }
+
 impl Default for CompletionConfig {
     fn default() -> Self {
         Self {
@@ -79,6 +83,7 @@ pub struct CursorConfig {
     pub animate_in_insert_mode: bool,
     pub fps: u32,
 }
+
 impl Default for CursorConfig {
     fn default() -> Self {
         Self {
@@ -94,6 +99,7 @@ impl Default for CursorConfig {
         }
     }
 }
+
 impl CursorConfig {
     pub fn active(&self) -> bool {
         self.enabled && !self.reduced_motion && self.smooth
@@ -125,6 +131,7 @@ pub struct Config {
     pub preset: Preset,
     pub font_size: f32,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -151,24 +158,29 @@ impl Default for Config {
         }
     }
 }
+
 impl Config {
     pub fn path() -> PathBuf {
         if let Some(p) = std::env::var_os("FILAVIM_GPUI_CONFIG") {
             return p.into();
         }
+
         let base = if cfg!(windows) {
             std::env::var_os("APPDATA")
         } else {
             std::env::var_os("XDG_CONFIG_HOME")
         };
+
         base.map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
             })
             .join("filavim-gpui/config.toml")
     }
+
     pub fn load() -> Result<Self> {
         let path = Self::path();
+
         match std::fs::read_to_string(&path) {
             Ok(s) => Self::parse(&s)
                 .with_context(|| format!("Invalid configuration: {}", path.display())),
@@ -176,8 +188,10 @@ impl Config {
             Err(e) => Err(e).with_context(|| format!("Cannot read {}", path.display())),
         }
     }
+
     pub fn parse(s: &str) -> Result<Self> {
         let mut document: toml::Value = toml::from_str(s)?;
+
         // Read compatibility only: obsolete particle options never enter runtime settings.
         if let Some(cursor) = document
             .get_mut("cursor")
@@ -186,7 +200,10 @@ impl Config {
             cursor.remove("pixiedust");
             cursor.remove("intensity");
         }
-        let mut options = toml::map::Map::new();
+
+        // Named appearance options share the theme table with per-role color overrides.
+        let mut appearance_options = toml::map::Map::new();
+
         if let Some(theme) = document
             .get_mut("theme")
             .and_then(toml::Value::as_table_mut)
@@ -200,16 +217,24 @@ impl Config {
                 "surfaces",
             ] {
                 if let Some(value) = theme.remove(key) {
-                    options.insert(key.into(), value);
+                    appearance_options.insert(key.into(), value);
                 }
             }
         }
-        let appearance: crate::appearance::ThemeConfig = toml::Value::Table(options).try_into()?;
-        let mut c: Self = document.try_into()?;
-        c.appearance = appearance;
-        if c.completion.minimum_prefix > 256
+
+        let appearance: crate::appearance::ThemeConfig =
+            toml::Value::Table(appearance_options).try_into()?;
+        let mut config: Self = document.try_into()?;
+        config.appearance = appearance;
+        config.validate()?;
+
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.completion.minimum_prefix > 256
             || !matches!(
-                c.completion.matching.as_str(),
+                self.completion.matching.as_str(),
                 "prefix" | "substring" | "fuzzy"
             )
         {
@@ -217,7 +242,8 @@ impl Config {
                 "completion.minimum_prefix must be 0..256 and matching prefix, substring or fuzzy"
             );
         }
-        if c.pairs.languages.values().any(|pairs| {
+
+        if self.pairs.languages.values().any(|pairs| {
             pairs.len() > 32
                 || pairs
                     .iter()
@@ -225,40 +251,45 @@ impl Config {
         }) {
             bail!("pairs.languages entries must contain at most 32 two-character pairs");
         }
-        if !(1..=16).contains(&c.tab_width)
-            || !c.font_size.is_finite()
-            || !(8.0..=48.0).contains(&c.font_size)
+
+        if !(1..=16).contains(&self.tab_width)
+            || !self.font_size.is_finite()
+            || !(8.0..=48.0).contains(&self.font_size)
         {
             bail!("tab_width must be 1..16 and font_size 8..48");
         }
-        if !(16..=250).contains(&c.cursor.duration_ms)
-            || !(16..=250).contains(&c.cursor.short_duration_ms)
-            || !c.cursor.trail_size.is_finite()
-            || !(0.0..=1.0).contains(&c.cursor.trail_size)
-            || !(24..=120).contains(&c.cursor.fps)
+
+        if !(16..=250).contains(&self.cursor.duration_ms)
+            || !(16..=250).contains(&self.cursor.short_duration_ms)
+            || !self.cursor.trail_size.is_finite()
+            || !(0.0..=1.0).contains(&self.cursor.trail_size)
+            || !(24..=120).contains(&self.cursor.fps)
         {
             bail!(
                 "cursor duration_ms/short_duration_ms must be 16..250, trail_size 0..1 and fps 24..120"
             );
         }
-        if !matches!(c.theme_name.as_str(), "rose-pine-moon" | "cyberdream") {
+
+        if !matches!(self.theme_name.as_str(), "rose-pine-moon" | "cyberdream") {
             bail!("Theme must be cyberdream or rose-pine-moon");
         }
-        let surface = &c.appearance.surfaces;
+        let surface = &self.appearance.surfaces;
+
         if ![
-            c.appearance.saturation,
+            self.appearance.saturation,
             surface.editor_opacity,
             surface.popup_opacity,
             surface.sidebar_opacity,
-            c.background.opacity,
-            c.background.overlay_opacity,
+            self.background.opacity,
+            self.background.overlay_opacity,
         ]
         .into_iter()
         .all(crate::appearance::unit)
         {
             bail!("Saturation and theme/background opacity values must be finite and within 0..1");
         }
-        for (key, value) in &c.theme {
+
+        for (key, value) in &self.theme {
             if !crate::palette::MOON
                 .iter()
                 .any(|(name, _)| *name == key.as_str())
@@ -269,31 +300,34 @@ impl Config {
                 bail!("Invalid theme color {key}");
             }
         }
-        if c.lsp.timeout_ms < 100
-            || c.lsp.timeout_ms > 120000
-            || c.lsp.debounce_ms > 2000
-            || c.navigation.max_files == 0
-            || c.navigation.max_files > 2_000_000
-            || c.navigation.max_results == 0
-            || c.navigation.max_results > 2000
-            || c.navigation.grep_max_bytes == 0
-            || c.navigation.preview_max_bytes == 0
-            || c.lsp.servers.iter().any(|s| {
+
+        if self.lsp.timeout_ms < 100
+            || self.lsp.timeout_ms > 120000
+            || self.lsp.debounce_ms > 2000
+            || self.navigation.max_files == 0
+            || self.navigation.max_files > 2_000_000
+            || self.navigation.max_results == 0
+            || self.navigation.max_results > 2000
+            || self.navigation.grep_max_bytes == 0
+            || self.navigation.preview_max_bytes == 0
+            || self.lsp.servers.iter().any(|s| {
                 s.name.trim().is_empty() || s.command.trim().is_empty() || s.languages.is_empty()
             })
         {
             bail!("Invalid language server/navigation limits");
         }
-        let names = c
+
+        let names = self
             .lsp
             .servers
             .iter()
             .map(|s| &s.name)
             .collect::<std::collections::BTreeSet<_>>();
-        if names.len() != c.lsp.servers.len() {
+        if names.len() != self.lsp.servers.len() {
             bail!("Duplicate server names");
         }
-        crate::input::Keymap::new(&c)?;
-        Ok(c)
+        crate::input::Keymap::new(self)?;
+
+        Ok(())
     }
 }

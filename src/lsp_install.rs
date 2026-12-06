@@ -2,6 +2,147 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+pub(super) fn json_url(url: &str, cancel: &AtomicBool) -> Result<Value> {
+    ensure!(url.starts_with("https://"), "HTTPS source required");
+    let temp = tempfile::NamedTempFile::new()?;
+    download(url, temp.path(), cancel, 4 * 1024 * 1024)?;
+    serde_json::from_reader(temp.reopen()?).context("Package source returned invalid JSON")
+}
+
+fn download(url: &str, dest: &Path, cancel: &AtomicBool, max: u64) -> Result<()> {
+    download_progress(url, dest, cancel, max, &|_| {})
+}
+
+pub(super) enum DownloadSource {
+    Trusted,
+    #[cfg(test)]
+    Loopback(String),
+}
+
+impl DownloadSource {
+    fn validate(&self, address: &str) -> Result<()> {
+        match self {
+            Self::Trusted => trusted(address),
+            #[cfg(test)]
+            Self::Loopback(origin) => {
+                let url = url::Url::parse(address)?;
+                ensure!(
+                    url.origin().ascii_serialization() == *origin
+                        && url.host_str() == Some("127.0.0.1"),
+                    "Fixture redirect escaped loopback origin"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn protocol(&self) -> &'static str {
+        match self {
+            Self::Trusted => "=https",
+            #[cfg(test)]
+            Self::Loopback(_) => "=http",
+        }
+    }
+}
+
+pub(super) fn download_progress(
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    max: u64,
+    report: &impl Fn(&str),
+) -> Result<()> {
+    download_from(url, dest, cancel, max, report, DownloadSource::Trusted)
+}
+
+pub(super) fn download_from(
+    url: &str,
+    dest: &Path,
+    cancel: &AtomicBool,
+    max: u64,
+    report: &impl Fn(&str),
+    source: DownloadSource,
+) -> Result<()> {
+    let mut url = url.to_owned();
+
+    for _ in 0..6 {
+        source.validate(&url)?;
+        let headers = tempfile::NamedTempFile::new()?;
+        let mut c = Command::new(tool("curl")?);
+        c.args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--proto",
+            source.protocol(),
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "--retry",
+            "2",
+            "--max-filesize",
+            &max.to_string(),
+            "--user-agent",
+            "Filavim-LSP-Manager",
+            "--dump-header",
+        ])
+        .arg(headers.path())
+        .args(["--write-out", "%{http_code}", "--output"])
+        .arg(dest)
+        .arg(&url);
+        let status = run_with_tick(c, cancel, 190, || {
+            if let Ok(meta) = std::fs::metadata(dest) {
+                let total = std::fs::read_to_string(headers.path())
+                    .ok()
+                    .filter(|s| s.len() <= 65536)
+                    .and_then(|text| {
+                        text.lines()
+                            .filter_map(|line| line.split_once(':'))
+                            .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                            .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
+                            .next_back()
+                    });
+
+                if let Some(total) = total {
+                    report(&format!("Downloading: {} / {total} bytes", meta.len()));
+                } else {
+                    report(&format!("Downloading: {} bytes received", meta.len()));
+                }
+            }
+        })?;
+
+        ensure!(
+            headers.as_file().metadata()?.len() <= 65536,
+            "Response headers exceed limit"
+        );
+
+        if status.trim().starts_with('3') {
+            let text = std::fs::read_to_string(headers.path())?;
+            let location = text
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(key, _)| key.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.trim())
+                .context("Redirect has no location")?;
+            url = url::Url::parse(&url)?.join(location)?.to_string();
+            continue;
+        }
+
+        ensure!(
+            status.trim() == "200",
+            "Unexpected download response {status}"
+        );
+        ensure!(
+            std::fs::metadata(dest)?.len() <= max,
+            "Download exceeds size limit"
+        );
+        return Ok(());
+    }
+
+    bail!("Too many download redirects")
+}
+
 pub(super) fn trusted(url: &str) -> Result<()> {
     let url = url::Url::parse(url)?;
     ensure!(
@@ -29,21 +170,27 @@ pub(super) fn trusted(url: &str) -> Result<()> {
         },
         "Unexpected download host or path"
     );
+
     Ok(())
 }
+
 fn hash(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut bytes = [0; 65536];
+
     loop {
         let n = file.read(&mut bytes)?;
         if n == 0 {
             break;
         }
+
         hash.update(&bytes[..n]);
     }
+
     Ok(format!("{:x}", hash.finalize()))
 }
+
 fn verify(path: &Path, digest: &str) -> Result<()> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -53,9 +200,11 @@ fn verify(path: &Path, digest: &str) -> Result<()> {
         hash(path)?.eq_ignore_ascii_case(digest),
         "Artifact checksum mismatch"
     );
+
     Ok(())
 }
-fn relative(path: &Path) -> Result<()> {
+
+fn validate_archive_path(path: &Path) -> Result<()> {
     ensure!(
         path.components().all(|c| matches!(
             c,
@@ -67,20 +216,28 @@ fn relative(path: &Path) -> Result<()> {
         !path.to_string_lossy().contains(['\\', ':']),
         "Archive path contains platform escape syntax"
     );
+
     Ok(())
 }
+
 fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> Result<()> {
+    const MAX_ENTRIES: usize = 30_000;
+    const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+    const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
     let mut total = 0u64;
     let mut count = 0;
+
     if zip {
         let mut archive = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+
         for index in 0..archive.len() {
             check(cancel)?;
             count += 1;
-            ensure!(count <= 30000, "Too many archive entries");
+            ensure!(count <= MAX_ENTRIES, "Too many archive entries");
             let mut member = archive.by_index(index)?;
             let path = member.enclosed_name().context("Archive path traversal")?;
-            relative(&path)?;
+            validate_archive_path(&path)?;
             ensure!(
                 member.unix_mode().is_none_or(|m| m & 0o170000 != 0o120000),
                 "Archive symlink rejected"
@@ -90,11 +247,12 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
                 std::fs::create_dir_all(destination)?;
                 continue;
             }
+
             total = total
                 .checked_add(member.size())
                 .context("Archive size overflow")?;
             ensure!(
-                total <= 1024 * 1024 * 1024 && member.size() <= 256 * 1024 * 1024,
+                total <= MAX_EXTRACTED_BYTES && member.size() <= MAX_FILE_BYTES,
                 "Archive extraction limit exceeded"
             );
             std::fs::create_dir_all(destination.parent().unwrap())?;
@@ -109,30 +267,33 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
     } else {
         let decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
         let mut archive = tar::Archive::new(decoder);
+
         for entry in archive.entries()? {
             check(cancel)?;
             let mut entry = entry?;
             count += 1;
-            ensure!(count <= 30000, "Too many archive entries");
+            ensure!(count <= MAX_ENTRIES, "Too many archive entries");
             let path = entry.path()?.into_owned();
-            relative(&path)?;
+            validate_archive_path(&path)?;
             let kind = entry.header().entry_type();
             // Official Node archives contain npm convenience symlinks. Explicit
             // node/npm-cli launches need none of them; never materialize links.
             if kind.is_symlink() || kind.is_hard_link() {
                 continue;
             }
+
             let destination = directory.join(path);
             if kind.is_dir() {
                 std::fs::create_dir_all(destination)?;
                 continue;
             }
+
             ensure!(kind.is_file(), "Special archive entry rejected");
             total = total
                 .checked_add(entry.size())
                 .context("Archive size overflow")?;
             ensure!(
-                total <= 1024 * 1024 * 1024 && entry.size() <= 256 * 1024 * 1024,
+                total <= MAX_EXTRACTED_BYTES && entry.size() <= MAX_FILE_BYTES,
                 "Archive extraction limit exceeded"
             );
             std::fs::create_dir_all(destination.parent().unwrap())?;
@@ -150,11 +311,14 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
             }
         }
     }
+
     Ok(())
 }
+
 pub(super) fn find_executable(root: &Path, name: &str) -> Result<PathBuf> {
     let mut pending = vec![root.to_path_buf()];
     let mut files = 0;
+
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
@@ -162,6 +326,7 @@ pub(super) fn find_executable(root: &Path, name: &str) -> Result<PathBuf> {
             ensure!(files <= 30000, "Installation layout exceeds limit");
             let kind = entry.file_type()?;
             ensure!(!kind.is_symlink(), "Installation contains a symlink");
+
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if entry.file_name() == name {
@@ -169,8 +334,10 @@ pub(super) fn find_executable(root: &Path, name: &str) -> Result<PathBuf> {
             }
         }
     }
+
     bail!("Expected executable {name} absent from installation")
 }
+
 pub(super) fn install_clang(
     release: &Value,
     directory: &Path,
@@ -213,20 +380,24 @@ pub(super) fn install_clang(
             "clangd"
         },
     )?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     }
     let _ = executable;
+
     Ok(())
 }
+
 fn existing_node(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
     if let Ok((node, _)) = npm()
         && compatible(&node, cancel)
     {
         return Ok(node);
     }
+
     let parent = data.join("runtimes/node").canonicalize()?;
     let node: PathBuf = serde_json::from_slice(&std::fs::read(parent.join("current.json"))?)?;
     let node = node.canonicalize()?;
@@ -244,21 +415,24 @@ fn existing_node(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
         compatible(&node, cancel),
         "Managed Node runtime is missing or incompatible"
     );
+
     Ok(node)
 }
+
 fn compatible(node: &Path, cancel: &AtomicBool) -> bool {
     let mut probe = command(node, &["--version".into()]);
     probe.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
     run(probe, cancel, 5).is_ok_and(|s| {
-        let v: Vec<_> = s
+        let components: Vec<_> = s
             .trim()
             .trim_start_matches('v')
             .split('.')
             .filter_map(|p| p.parse::<u32>().ok())
             .collect();
-        v.len() == 3 && (v[0] > 22 || v[0] == 22 && (v[1], v[2]) >= (22, 2))
+        matches!(components.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (22, 22, 2))
     })
 }
+
 fn npm_cli(node: &Path) -> Result<PathBuf> {
     let parent = node.parent().context("Node has no parent")?;
     [
@@ -270,6 +444,7 @@ fn npm_cli(node: &Path) -> Result<PathBuf> {
     .find(|p| p.is_file())
     .context("Node distribution has no npm CLI")
 }
+
 pub(super) fn node(
     data: &Path,
     cancel: &AtomicBool,
@@ -280,6 +455,7 @@ pub(super) fn node(
     {
         return Ok((node, cli));
     }
+
     check(cancel)?;
     download_node(data, cancel, report)
 }
@@ -325,6 +501,7 @@ pub(super) fn download_node(
         "node-{version}-{platform}-{arch}.{}",
         if zip { "zip" } else { "tar.gz" }
     );
+
     let base = format!("https://nodejs.org/dist/{version}");
     let checksums = tempfile::NamedTempFile::new()?;
     download(
@@ -360,12 +537,14 @@ pub(super) fn download_node(
     extract(&archive, staging.path(), zip, cancel)?;
     std::fs::remove_file(archive)?;
     let node = find_executable(staging.path(), if zip { "node.exe" } else { "node" })?;
+
     ensure!(
         compatible(&node, cancel),
         "Downloaded Node failed runtime verification"
     );
     let cli = npm_cli(&node)?;
     let directory = staging.keep();
+
     if let Err(error) = crate::files::save(
         &parent.join("current.json"),
         &ropey::Rope::from_str(&serde_json::to_string(&node)?),
@@ -373,8 +552,10 @@ pub(super) fn download_node(
         std::fs::remove_dir_all(directory)?;
         return Err(error);
     }
+
     Ok((node, cli))
 }
+
 pub(super) fn isolate_npm(command: &mut Command, directory: &Path) -> Result<()> {
     let config = directory.join("isolated.npmrc");
     std::fs::write(
@@ -383,6 +564,7 @@ pub(super) fn isolate_npm(command: &mut Command, directory: &Path) -> Result<()>
     )?;
     let global = directory.join("global.npmrc");
     std::fs::write(&global, "")?;
+
     for (name, _) in std::env::vars_os() {
         if name
             .to_string_lossy()
@@ -392,23 +574,28 @@ pub(super) fn isolate_npm(command: &mut Command, directory: &Path) -> Result<()>
             command.env_remove(name);
         }
     }
+
     command
         .env_remove("NODE_OPTIONS")
         .env("NPM_CONFIG_USERCONFIG", &config)
         .env("NPM_CONFIG_GLOBALCONFIG", &global)
         .env("NPM_CONFIG_IGNORE_SCRIPTS", "true");
+
     Ok(())
 }
+
 pub(super) fn validate_lock(directory: &Path) -> Result<()> {
     let lock: Value = serde_json::from_slice(&std::fs::read(directory.join("package-lock.json"))?)?;
     let packages = lock["packages"]
         .as_object()
         .context("npm returned no package lock")?;
     ensure!(packages.len() <= 3000, "Too many package dependencies");
+
     for (name, package) in packages {
         if name.is_empty() {
             continue;
         }
+
         let url = url::Url::parse(
             package["resolved"]
                 .as_str()
@@ -431,6 +618,7 @@ pub(super) fn validate_lock(directory: &Path) -> Result<()> {
             "Linked npm dependencies are not managed artifacts"
         );
     }
+
     Ok(())
 }
 
@@ -438,6 +626,7 @@ pub(super) fn validate_lock(directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     fn source_policy_rejects_unapproved_origins_and_paths() {
         for url in [
@@ -450,10 +639,12 @@ mod tests {
         ] {
             assert!(trusted(url).is_err(), "{url}");
         }
+
         for entry in crate::lsp_catalog::CATALOG {
             assert!(trusted(entry.update_source).is_ok(), "{}", entry.id);
         }
     }
+
     #[test]
     fn checksums_are_verified_against_actual_bytes() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -473,6 +664,7 @@ mod tests {
         );
         assert!(verify(file.path(), "unknown").is_err());
     }
+
     fn archive(name: &str, content: &[u8]) -> tempfile::NamedTempFile {
         use std::io::Write;
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -484,10 +676,12 @@ mod tests {
         writer.finish().unwrap();
         file
     }
+
     #[test]
     fn archive_extraction_rejects_escape_duplicate_and_cancelled_writes() {
         let directory = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
+
         for path in ["../escape", "C:/escape", "folder\\escape"] {
             let archive = archive(path, b"untrusted");
             assert!(
@@ -495,6 +689,7 @@ mod tests {
                 "{path}"
             );
         }
+
         let archive = archive("bin/server", b"verified");
         extract(archive.path(), directory.path(), true, &cancel).unwrap();
         assert_eq!(
@@ -514,6 +709,7 @@ mod tests {
         let malformed = tempfile::NamedTempFile::new().unwrap();
         assert!(extract(malformed.path(), directory.path(), true, &cancel).is_err());
     }
+
     #[test]
     fn npm_lock_rejects_untrusted_dependencies_before_installation() {
         let directory = tempfile::tempdir().unwrap();
@@ -537,6 +733,7 @@ mod tests {
         write(&lock);
         assert!(validate_lock(directory.path()).is_err());
     }
+
     #[test]
     fn isolated_npm_configuration_uses_distinct_user_and_global_files() {
         let directory = tempfile::tempdir().unwrap();

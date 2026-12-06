@@ -22,6 +22,19 @@ struct Snapshot {
     state: u64,
 }
 
+const DISPLAY_CHECKPOINT_INTERVAL_CHARS: usize = 1024;
+const MAX_UNDO_SNAPSHOTS: usize = 512;
+const MAX_JOURNAL_EDITS: usize = 256;
+const MAX_JOURNAL_TEXT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct CachedColumn {
+    revision: u64,
+    cursor: usize,
+    tab_width: usize,
+    column: usize,
+}
+
 #[derive(Default)]
 struct DisplayLine {
     row: usize,
@@ -47,23 +60,30 @@ pub struct Buffer {
     pub text: Rope,
     /// Cursor is a Unicode scalar index, always on a grapheme boundary.
     pub cursor: usize,
+
     pub path: Option<PathBuf>,
     pub disk_state: Option<crate::files::DiskState>,
     pub indentation: Option<crate::editing::Indentation>,
     pub newline: &'static str,
+
     pub revision: u64,
     pub last_change: Option<(usize, usize, usize)>,
+
     state: u64,
     saved_state: u64,
     next_state: u64,
+
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     grouped: bool,
     checkpointed: bool,
+
     pub(crate) preferred_column: Option<usize>,
+
     changes: VecDeque<TextChange>,
     change_bytes: usize,
-    column_cache: Cell<Option<(u64, usize, usize, usize)>>,
+
+    column_cache: Cell<Option<CachedColumn>>,
     display_lines: RefCell<VecDeque<DisplayLine>>,
 }
 
@@ -80,6 +100,7 @@ impl Buffer {
             .take(1000)
             .find_map(|l| {
                 let mut chars = l.chars_at(l.len_chars());
+
                 if chars.prev() == Some('\n') {
                     if chars.prev() == Some('\r') {
                         Some("\r\n")
@@ -91,6 +112,7 @@ impl Buffer {
                 }
             })
             .unwrap_or("\n");
+
         Self {
             text,
             indentation: None,
@@ -119,23 +141,29 @@ impl Buffer {
     pub fn mark_recovered(&mut self) {
         self.saved_state = u64::MAX;
     }
+
     pub fn dirty(&self) -> bool {
         self.state != self.saved_state
     }
+
     pub fn state(&self) -> u64 {
         self.state
     }
+
     /// Record the state actually written to disk, not necessarily the current state.
     /// A save finishing after another edit must leave those newer edits dirty.
     pub fn mark_saved(&mut self, state: u64) {
         self.saved_state = state;
     }
+
     pub fn row(&self) -> usize {
         self.text.char_to_line(self.cursor)
     }
+
     pub fn line(&self, row: usize) -> String {
         self.line_slice(row).to_string()
     }
+
     pub fn line_slice(&self, row: usize) -> RopeSlice<'_> {
         let line = self.text.line(row);
         let mut end = line.len_chars();
@@ -144,21 +172,27 @@ impl Buffer {
         }
         line.slice(..end)
     }
+
     pub fn line_end(&self, row: usize) -> usize {
         self.text.line_to_char(row) + self.line_slice(row).len_chars()
     }
+
     pub fn column(&self, tab_width: usize) -> usize {
-        if let Some((revision, cursor, tabs, column)) = self.column_cache.get()
-            && (revision, cursor, tabs) == (self.revision, self.cursor, tab_width)
+        if let Some(cached) = self.column_cache.get()
+            && cached.revision == self.revision
+            && cached.cursor == self.cursor
+            && cached.tab_width == tab_width
         {
-            return column;
+            return cached.column;
         }
-        let start = self.text.line_to_char(self.row());
-        let column = self
-            .display_position(self.row(), self.cursor - start, usize::MAX, tab_width)
-            .1;
-        self.column_cache
-            .set(Some((self.revision, self.cursor, tab_width, column)));
+
+        let column = self.column_at(self.cursor, tab_width);
+        self.column_cache.set(Some(CachedColumn {
+            revision: self.revision,
+            cursor: self.cursor,
+            tab_width,
+            column,
+        }));
         column
     }
 
@@ -168,34 +202,41 @@ impl Buffer {
         self.display_position(row, cursor - self.text.line_to_char(row), usize::MAX, tabs)
             .1
     }
+
     pub fn display_start(&self, row: usize, column: usize, tabs: usize) -> (usize, usize) {
         if column == 0 {
             return (0, 0);
         }
+
         self.display_position(row, usize::MAX, column, tabs)
     }
 
     fn display_position(
         &self,
         row: usize,
-        character: usize,
-        column: usize,
+        char_limit: usize,
+        column_limit: usize,
         tabs: usize,
     ) -> (usize, usize) {
         let text = self.line_slice(row);
-        if text.len_chars() <= 1024 {
-            let (mut ch, mut col) = (0, 0);
-            for g in rope_graphemes(text) {
-                let next = ch + g.chars().count();
-                let width = grapheme_width(&g, col, tabs);
-                if next > character || col + width > column {
+
+        if text.len_chars() <= DISPLAY_CHECKPOINT_INTERVAL_CHARS {
+            let (mut char_offset, mut display_column) = (0, 0);
+
+            for grapheme in rope_graphemes(text) {
+                let next = char_offset + grapheme.chars().count();
+                let width = grapheme_width(&grapheme, display_column, tabs);
+                if next > char_limit || display_column + width > column_limit {
                     break;
                 }
-                ch = next;
-                col += width;
+
+                char_offset = next;
+                display_column += width;
             }
-            return (ch, col);
+
+            return (char_offset, display_column);
         }
+
         let mut lines = self.display_lines.borrow_mut();
         let index = lines.iter().position(|l| l.row == row && l.tabs == tabs);
         let mut line = index
@@ -207,31 +248,38 @@ impl Buffer {
             });
         let index = line
             .points
-            .partition_point(|&(ch, col)| ch <= character && col <= column)
+            .partition_point(|&(char_offset, display_column)| {
+                char_offset <= char_limit && display_column <= column_limit
+            })
             .saturating_sub(1);
-        let (mut ch, mut col) = line.points[index];
+        let (mut char_offset, mut display_column) = line.points[index];
         let text = self.line_slice(row);
-        for g in rope_graphemes(text.slice(ch..)) {
-            let width = grapheme_width(&g, col, tabs);
-            let next = ch + g.chars().count();
-            if next > character || col + width > column {
+
+        for grapheme in rope_graphemes(text.slice(char_offset..)) {
+            let width = grapheme_width(&grapheme, display_column, tabs);
+            let next = char_offset + grapheme.chars().count();
+            if next > char_limit || display_column + width > column_limit {
                 break;
             }
-            ch = next;
-            col += width;
-            if ch >= line.points.last().unwrap().0 + 1024 {
-                line.points.push((ch, col));
+
+            char_offset = next;
+            display_column += width;
+            if char_offset >= line.points.last().unwrap().0 + DISPLAY_CHECKPOINT_INTERVAL_CHARS {
+                line.points.push((char_offset, display_column));
             }
         }
+
         // At most eight recently used lines, about 16 KiB of checkpoints per
         // million scalar values. No document-wide eager index or invalidation.
         lines.push_front(line);
         lines.truncate(8);
-        (ch, col)
+        (char_offset, display_column)
     }
+
     pub fn recent_changes(&self) -> Vec<TextChange> {
         self.changes.iter().cloned().collect()
     }
+
     /// Return ordered changes after `revision`, or `None` if history is unavailable.
     /// `Some([])` means up to date; `None` must not be treated as no changes.
     pub fn changes_since(&self, revision: u64) -> Option<Vec<TextChange>> {
@@ -241,6 +289,7 @@ impl Buffer {
         if revision > self.revision || self.changes.front()?.revision > revision + 1 {
             return None;
         }
+
         Some(
             self.changes
                 .iter()
@@ -249,14 +298,17 @@ impl Buffer {
                 .collect(),
         )
     }
+
     pub fn begin_group(&mut self) {
         self.grouped = true;
         self.checkpointed = false;
     }
+
     pub fn end_group(&mut self) {
         self.grouped = false;
         self.checkpointed = false;
     }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             text: self.text.clone(),
@@ -264,20 +316,23 @@ impl Buffer {
             state: self.state,
         }
     }
+
     fn checkpoint(&mut self) {
         if !self.grouped || !self.checkpointed {
-            if self.undo.len() >= 512 {
+            if self.undo.len() >= MAX_UNDO_SNAPSHOTS {
                 self.undo.remove(0);
             }
             self.undo.push(self.snapshot());
             self.checkpointed = true;
         }
+
         self.redo.clear();
         self.state = self.next_state;
         self.next_state += 1;
         self.revision += 1;
         self.preferred_column = None;
     }
+
     /// Replace a valid half-open scalar range, recording undo, revision and journal.
     /// The cursor moves after inserted text and snaps past any joined grapheme.
     /// Callers supply in-bounds ranges; this is not a protocol-range validator.
@@ -285,10 +340,12 @@ impl Buffer {
         if range.is_empty() && text.is_empty() {
             return;
         }
+
         self.checkpoint();
         let start = range.start;
         let row = self.text.char_to_line(start);
-        let safe = self
+        // Editing can join adjacent graphemes, invalidating even the previous boundary.
+        let first_uncertain_offset = self
             .previous(start)
             .saturating_sub(self.text.line_to_char(row));
         self.display_lines.borrow_mut().retain_mut(|line| {
@@ -296,10 +353,13 @@ impl Buffer {
                 return false;
             }
             if line.row == row {
-                line.points.retain(|&(ch, _)| ch == 0 || ch < safe);
+                line.points
+                    .retain(|&(ch, _)| ch == 0 || ch < first_uncertain_offset);
             }
+
             true
         });
+
         let start_byte = self.text.char_to_byte(start);
         let old_end_byte = self.text.char_to_byte(range.end);
         let start_position = tree_sitter::Point::new(row, start_byte - self.text.line_to_byte(row));
@@ -309,6 +369,7 @@ impl Buffer {
         let ranges = crate::coordinates::journal_ranges(&self.text, &range);
         let inserted_end = start + text.chars().count();
         self.last_change = Some((start, range.end, inserted_end));
+
         self.text.remove(range.clone());
         self.text.insert(start, text);
         self.cursor = inserted_end;
@@ -333,24 +394,30 @@ impl Buffer {
             ranges,
             syntax: edit,
         });
-        while self.changes.len() > 256 || self.change_bytes > 1024 * 1024 {
+
+        while self.changes.len() > MAX_JOURNAL_EDITS || self.change_bytes > MAX_JOURNAL_TEXT_BYTES {
             if let Some(old) = self.changes.pop_front() {
                 self.change_bytes -= old.text.len();
             }
         }
+
         // Joining text can form a new combining cluster across the insertion boundary.
         self.snap_cursor();
     }
+
     pub fn insert(&mut self, text: &str) {
         self.replace(self.cursor..self.cursor, text);
     }
+
     pub fn insert_paste(&mut self, text: &str) {
         self.insert(&self.normalize_paste(text));
     }
+
     pub fn normalize_paste(&self, text: &str) -> String {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         normalized.replace('\n', self.newline)
     }
+
     pub fn newline(&mut self, auto_indent: bool) {
         let indent: String = if auto_indent {
             self.line_slice(self.row())
@@ -360,14 +427,18 @@ impl Buffer {
         } else {
             String::new()
         };
+
         self.insert(&format!("{}{indent}", self.newline));
     }
+
     pub fn previous(&self, pos: usize) -> usize {
         self.boundary(pos, false)
     }
+
     pub fn next(&self, pos: usize) -> usize {
         self.boundary(pos, true)
     }
+
     fn boundary(&self, pos: usize, forward: bool) -> usize {
         if !forward && pos == 0 {
             return 0;
@@ -375,17 +446,20 @@ impl Buffer {
         if forward && pos >= self.text.len_chars() {
             return self.text.len_chars();
         }
+
         let byte = self.text.char_to_byte(pos);
         let mut cursor = GraphemeCursor::new(byte, self.text.len_bytes(), true);
         let (mut chunk, mut start, _, _) =
             self.text
                 .chunk_at_byte(if forward { byte } else { byte - 1 });
+
         loop {
             let result = if forward {
                 cursor.next_boundary(chunk, start)
             } else {
                 cursor.prev_boundary(chunk, start)
             };
+
             match result {
                 Ok(Some(byte)) => return self.text.byte_to_char(byte),
                 Ok(None) => return if forward { self.text.len_chars() } else { 0 },
@@ -405,12 +479,14 @@ impl Buffer {
             }
         }
     }
+
     pub fn snap_cursor(&mut self) {
         self.cursor = self.cursor.min(self.text.len_chars());
         if self.cursor > 0 {
             self.cursor = self.next(self.previous(self.cursor));
         }
     }
+
     pub fn horizontal(&mut self, right: bool) {
         self.cursor = if right {
             self.next(self.cursor)
@@ -419,6 +495,7 @@ impl Buffer {
         };
         self.preferred_column = None;
     }
+
     pub fn vertical(&mut self, delta: isize, tab_width: usize) {
         let target = self
             .preferred_column
@@ -430,23 +507,28 @@ impl Buffer {
             .min(self.text.len_lines() - 1);
         self.cursor = self.text.line_to_char(row) + self.display_start(row, target, tab_width).0;
     }
+
     pub fn home(&mut self) {
         self.cursor = self.text.line_to_char(self.row());
         self.preferred_column = None;
     }
+
     pub fn end(&mut self) {
         self.cursor = self.line_end(self.row());
         self.preferred_column = None;
     }
+
     pub fn word(&mut self, forward: bool) {
         // Work on rope characters, never allocate or scan the whole document.
         if forward {
             let initial = self.text.get_char(self.cursor).map(word_class);
+
             while self.cursor < self.text.len_chars()
                 && self.text.get_char(self.cursor).map(word_class) == initial
             {
                 self.cursor = self.next(self.cursor);
             }
+
             while self.cursor < self.text.len_chars() && self.text.char(self.cursor).is_whitespace()
             {
                 self.cursor = self.next(self.cursor);
@@ -457,28 +539,35 @@ impl Buffer {
                 self.cursor = self.previous(self.cursor);
             }
             let class = self.text.get_char(self.cursor).map(word_class);
+
             while self.cursor > 0 {
                 let prev = self.previous(self.cursor);
                 if self.text.get_char(prev).map(word_class) != class {
                     break;
                 }
+
                 self.cursor = prev;
             }
         }
+
         self.preferred_column = None;
     }
+
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             self.replace(self.previous(self.cursor)..self.cursor, "");
         }
     }
+
     pub fn delete(&mut self) {
         if self.cursor < self.text.len_chars() {
             self.replace(self.cursor..self.next(self.cursor), "");
         }
     }
+
     pub fn undo(&mut self) -> bool {
         self.end_group();
+
         if let Some(s) = self.undo.pop() {
             self.redo.push(self.snapshot());
             self.restore(s);
@@ -487,8 +576,10 @@ impl Buffer {
             false
         }
     }
+
     pub fn redo(&mut self) -> bool {
         self.end_group();
+
         if let Some(s) = self.redo.pop() {
             self.undo.push(self.snapshot());
             self.restore(s);
@@ -497,6 +588,7 @@ impl Buffer {
             false
         }
     }
+
     fn restore(&mut self, s: Snapshot) {
         self.display_lines.get_mut().clear();
         self.changes.clear();
@@ -521,6 +613,7 @@ pub fn rope_graphemes(text: RopeSlice<'_>) -> impl Iterator<Item = Cow<'_, str>>
         let (chunk, start, _, _) = text.chunk_at_byte(0);
         (chunk, start)
     };
+
     std::iter::from_fn(move || {
         if let Some(iter) = &mut contiguous {
             return iter.next().map(Cow::Borrowed);
@@ -533,6 +626,7 @@ pub fn rope_graphemes(text: RopeSlice<'_>) -> impl Iterator<Item = Cow<'_, str>>
             local = chunk;
             local_start = start;
         }
+
         let g = local[at - local_start..].graphemes(true).next().unwrap();
         let end = at + g.len();
         // Interior clusters cannot cross a rope chunk. Only its last cluster
@@ -541,8 +635,10 @@ pub fn rope_graphemes(text: RopeSlice<'_>) -> impl Iterator<Item = Cow<'_, str>>
             at = end;
             return Some(Cow::Borrowed(g));
         }
+
         let mut cursor = GraphemeCursor::new(at, text.len_bytes(), true);
         let (mut chunk, mut start, _, _) = text.chunk_at_byte(at);
+
         loop {
             match cursor.next_boundary(chunk, start) {
                 Ok(Some(end)) => {
@@ -564,15 +660,23 @@ pub fn rope_graphemes(text: RopeSlice<'_>) -> impl Iterator<Item = Cow<'_, str>>
     })
 }
 
-fn word_class(c: char) -> u8 {
+#[derive(PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Identifier,
+    Other,
+}
+
+fn word_class(c: char) -> WordClass {
     if c.is_whitespace() {
-        0
+        WordClass::Whitespace
     } else if c.is_alphanumeric() || c == '_' {
-        1
+        WordClass::Identifier
     } else {
-        2
+        WordClass::Other
     }
 }
+
 pub fn grapheme_width(g: &str, column: usize, tab_width: usize) -> usize {
     if g == "\t" {
         tab_width - column % tab_width
@@ -580,6 +684,7 @@ pub fn grapheme_width(g: &str, column: usize, tab_width: usize) -> usize {
         UnicodeWidthStr::width(g).max(1)
     }
 }
+
 pub fn display_width(text: &str, tab_width: usize) -> usize {
     text.graphemes(true)
         .fold(0, |col, g| col + grapheme_width(g, col, tab_width))

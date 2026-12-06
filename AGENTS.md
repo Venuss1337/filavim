@@ -16,11 +16,15 @@ declarations to determine whether a source file is active in this frontend.
 - `src/buffer.rs`, `editor.rs`, `input.rs`, `pairs.rs`: authoritative text/history,
   modal actions, keymaps and user-typing pairing; do not duplicate these in GPUI.
 - `src/gui/model.rs`, `documents.rs`: per-document input/IME state and tab ownership.
-- `src/gui/view.rs`: input routing, commands, effect dispatch, viewport/layout glue.
-  `src/gui/view/smoke.rs` contains the explicit native smoke scenarios.
-- `src/gui/services.rs`, `completion.rs`: syntax/LSP orchestration and completion sessions.
+- `src/gui/view.rs` coordinates native editor updates. Under `src/gui/view/`,
+  `interaction.rs` routes keys, pointer and IME events, `commands.rs` dispatches
+  commands, and `files.rs` owns file and shutdown lifecycles. `rendering.rs`,
+  `overlays.rs` and `layout.rs` own shaping, popup presentation and window
+  composition. `smoke.rs` exercises the native window.
+- `src/gui/services.rs` orders editor updates and worker wakes. Its `services/` modules own server synchronization, request tracking, response decoding, document analysis and workspace approval. `src/gui/completion.rs` owns reusable typing sessions and edit rebasing.
 - `src/gui/toast.rs`, `toast_view.rs`: notification lifetimes and independent native
   overlay. Keep application notices separate from Editor's command-feedback channel.
+- `src/lsp_workspace.rs` defines ordered plans and outcomes. `src/lsp_workspace/` owns simulation, filesystem verification and resource commits on the worker.
 - `src/lsp.rs`, `lsp_catalog.rs`, `lsp_manager.rs`: transport, curated tools and installation.
 - `src/gui/viewport.rs`, `cursor*.rs`, `popup.rs`, `floating.rs`: coordinate mapping,
   cursor presentation, headless popup policy and native chrome.
@@ -29,8 +33,6 @@ declarations to determine whether a source file is active in this frontend.
   settings, semantic colors and cached imagery; font assets/licenses are in `assets/`.
 - `tests/`, `src/gui/integration_tests.rs`, `scripts/test.ps1`: regression workflows.
   [docs/TESTING.md](docs/TESTING.md) describes exact commands, coverage and reporting limits.
-- Historical terminal sources remain in `src/`; they are not the native entry path.
-  Do not infer a working GPUI feature just from an old terminal implementation.
 
 ## Implementation boundaries
 
@@ -49,6 +51,11 @@ declarations to determine whether a source file is active in this frontend.
 - Use idiomatic `Result` for recoverable failures. Check pinned GPUI APIs locally
   before adapting upstream examples. Document non-obvious contracts with `///`,
   subsystem boundaries with `//!`, and implementation reasons with concise `//`.
+
+Keep state and the decisions that explain it with one owner. Use named records for
+domain data, explicit units and logical whitespace. Prefer local readability to
+extra layers. Reuse existing feedback and diagnostics; collect only the identities
+needed to explain a decision. See [debugging workflows](docs/DEBUGGING.md).
 
 ## Validation and preservation
 

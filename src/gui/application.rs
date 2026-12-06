@@ -6,6 +6,7 @@
 use super::{FONT_BYTES, model, view};
 use gpui::{prelude::*, *};
 use std::{borrow::Cow, path::PathBuf};
+
 /// Cache the editor as a sibling of cursor effects so animation does not rebuild
 /// tabs, text, popup layout or input handlers when only cursor pixels change.
 pub(super) struct NativeWindow {
@@ -13,6 +14,7 @@ pub(super) struct NativeWindow {
     cursor: Entity<super::cursor_view::CursorView>,
     toasts: Entity<super::toast_view::ToastView>,
 }
+
 impl NativeWindow {
     pub(super) fn with_editor<R>(
         &mut self,
@@ -23,6 +25,7 @@ impl NativeWindow {
         self.editor.update(cx, |v, cx| f(v, window, cx))
     }
 }
+
 impl Render for NativeWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -42,9 +45,11 @@ impl Render for NativeWindow {
             .child(self.toasts.clone())
     }
 }
+
 pub fn run(path: Option<PathBuf>, config: crate::config::Config) -> anyhow::Result<()> {
     run_inner(path, config, None, None)
 }
+
 /// Bounded native startup/paint/idle smoke test; never edits or saves the fixture.
 pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
     std::fs::write(&report, "starting GPUI\n")?;
@@ -53,6 +58,7 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
         {
             let mut config = crate::config::Config::default();
             config.lsp.enabled = false;
+
             match std::env::var("FILAVIM_CURSOR_SMOKE").as_deref() {
                 Ok("off") => config.cursor.enabled = false,
                 Ok("smooth") => {
@@ -61,6 +67,7 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
                 Ok("all") => config.cursor.smear = true,
                 _ => {}
             }
+
             config
         },
         Some(report.clone()),
@@ -77,12 +84,18 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
             && text.contains("cursor_motion=Ok(())"),
         "native smoke checks failed: {text}"
     );
+
     Ok(())
 }
+
 pub fn smoke_lsp(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
     let mut config = crate::config::Config::default();
     config.lsp.servers.retain(|s| s.name == "rust");
-    config.lsp.servers[0].initialization_options = serde_json::json!({"checkOnSave":false,"cargo":{"buildScripts":{"enable":false}},"procMacro":{"enable":false}});
+    config.lsp.servers[0].initialization_options = serde_json::json!({
+        "checkOnSave": false,
+        "cargo": {"buildScripts": {"enable": false}},
+        "procMacro": {"enable": false}
+    });
     let tools = tempfile::tempdir()?;
     run_inner(
         Some(path),
@@ -92,8 +105,10 @@ pub fn smoke_lsp(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
     )?;
     let text = std::fs::read_to_string(report)?;
     anyhow::ensure!(text.contains("real_lsp_popup_smoke=PASS"), "{text}");
+
     Ok(())
 }
+
 fn run_inner(
     path: Option<PathBuf>,
     config: crate::config::Config,
@@ -102,7 +117,7 @@ fn run_inner(
 ) -> anyhow::Result<()> {
     let model = model::Model::new(config)?;
     let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let result = failure.clone();
+    let startup_error = failure.clone();
     Application::new().run(move |cx: &mut App| {
         if let Some(p) = &report {
             let _ = std::fs::write(p, "application callback\n");
@@ -112,6 +127,7 @@ fn run_inner(
             cx.quit();
             return;
         }
+
         if let Some(p) = &report {
             let _ = std::fs::write(p, "font loaded\n");
         }
@@ -158,6 +174,7 @@ fn run_inner(
                 })
             },
         );
+
         match result {
             Err(e) => {
                 *failure.borrow_mut() = Some(anyhow::anyhow!("Cannot open Filavim window: {e:#}"));
@@ -169,12 +186,14 @@ fn run_inner(
                 }
             }
         }
+
         cx.activate(true);
     });
-    let error = result.borrow_mut().take();
+    let error = startup_error.borrow_mut().take();
     if let Some(error) = error {
         return Err(error);
     }
+
     Ok(())
 }
 
@@ -186,12 +205,15 @@ fn schedule_smoke(
     cx: &mut App,
 ) {
     let executor = cx.background_executor().clone();
+
     if lsp_smoke {
         cx.spawn(async move |cx| {
             let mut stage = 0;
             let mut failure = None;
+
             for tick in 0..600 {
                 executor.timer(std::time::Duration::from_millis(100)).await;
+
                 match window.update(cx, |root, w, cx| {
                     root.with_editor(w, cx, |v, w, cx| v.lsp_smoke_step(stage, tick, w, cx))
                 }) {
@@ -201,10 +223,12 @@ fn schedule_smoke(
                         break;
                     }
                 }
+
                 if stage == 9 {
                     break;
                 }
             }
+
             let summary = window
                 .update(cx, |root, w, cx| {
                     root.with_editor(w, cx, |v, _, cx| v.smoke_summary(cx))
@@ -219,6 +243,7 @@ fn schedule_smoke(
                 },
                 stage
             );
+
             let _ = executor
                 .spawn(async move { std::fs::write(report, text) })
                 .await;
@@ -229,6 +254,7 @@ fn schedule_smoke(
         .detach();
         return;
     }
+
     cx.spawn(async move |cx| {
         executor.timer(std::time::Duration::from_secs(3)).await;
         let exercised = window.update(cx, |root, w, cx| {
@@ -266,6 +292,7 @@ fn schedule_smoke(
         });
         executor.timer(std::time::Duration::from_millis(250)).await;
         let mut motion = Ok(());
+
         if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
             for tick in 0..40 {
                 match window.update(cx, |root, w, cx| {
@@ -277,15 +304,19 @@ fn schedule_smoke(
                         break;
                     }
                 }
+
                 executor.timer(std::time::Duration::from_millis(25)).await;
             }
+
             executor.timer(std::time::Duration::from_millis(650)).await;
         }
+
         let first = window
             .update(cx, |root, w, cx| {
                 root.with_editor(w, cx, |view, _, cx| view.smoke_summary(cx))
             })
             .unwrap_or_else(|e| format!("window error: {e}"));
+
         if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
             let p = report.clone();
             let marker = format!("cursor_idle_begin\n{first}");
@@ -293,6 +324,7 @@ fn schedule_smoke(
                 .spawn(async move { std::fs::write(p, marker) })
                 .await;
         }
+
         executor.timer(std::time::Duration::from_secs(2)).await;
         let second = window
             .update(cx, |root, w, cx| {
@@ -317,21 +349,23 @@ pub(super) fn drag_window(window: &Window) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows_sys::Win32::UI::{
             Input::KeyboardAndMouse::ReleaseCapture,
-            WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND},
+            WindowsAndMessaging::{HTCAPTION, PostMessageW, SC_MOVE, WM_SYSCOMMAND},
         };
         let Ok(handle) = HasWindowHandle::window_handle(window) else {
             return;
         };
+
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return;
         };
+
         // Post rather than Send: do not reenter GPUI while its input state is borrowed.
         unsafe {
             ReleaseCapture();
             PostMessageW(
                 handle.hwnd.get() as _,
                 WM_SYSCOMMAND,
-                (SC_MOVE | 2) as usize,
+                (SC_MOVE | HTCAPTION) as usize,
                 0,
             );
         }

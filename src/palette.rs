@@ -19,6 +19,8 @@ pub enum Moon {
     HighlightMed,
     HighlightHigh,
 }
+
+/// Entries follow the discriminant order of `Moon` for direct role lookup.
 pub const MOON: [(&str, u32); 15] = [
     ("base", 0x232136),
     ("surface", 0x2a273f),
@@ -36,13 +38,16 @@ pub const MOON: [(&str, u32); 15] = [
     ("highlight_med", 0x44415a),
     ("highlight_high", 0x56526e),
 ];
+
 impl Moon {
     pub fn name(self) -> &'static str {
         MOON[self as usize].0
     }
+
     pub fn rgb(self) -> u32 {
         MOON[self as usize].1
     }
+
     pub fn resolve(self, overrides: &std::collections::BTreeMap<String, String>) -> u32 {
         overrides
             .get(self.name())
@@ -70,6 +75,7 @@ pub struct Cyber {
     pub orange: u32,
     pub purple: u32,
 }
+
 impl Cyber {
     pub const DARK: Self = Self {
         bg: 0x16181a,
@@ -115,6 +121,7 @@ impl Cyber {
         orange: 0xd17c00,
         purple: 0xa018ff,
     };
+
     pub fn variant(variant: crate::appearance::Variant) -> Self {
         match variant {
             crate::appearance::Variant::Dark => Self::DARK,
@@ -123,12 +130,17 @@ impl Cyber {
         }
     }
 }
+
 /// Cyberdream util.blend: weight belongs to the first color; channels floor.
 pub fn blend(first: u32, second: u32, weight: f32) -> u32 {
-    [16, 8, 0].into_iter().fold(0, |rgb, shift| {
-        rgb | (((((first >> shift) & 255) as f32 * weight
-            + ((second >> shift) & 255) as f32 * (1. - weight))
-            .floor() as u32)
-            << shift)
-    })
+    let mut rgb = 0;
+
+    for shift in [16, 8, 0] {
+        let first_channel = ((first >> shift) & 255) as f32;
+        let second_channel = ((second >> shift) & 255) as f32;
+        let channel = first_channel * weight + second_channel * (1. - weight);
+        rgb |= (channel.floor() as u32) << shift;
+    }
+
+    rgb
 }

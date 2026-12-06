@@ -14,16 +14,18 @@ pub(super) enum Filter {
     Available,
     Updates,
 }
+
 #[derive(Default)]
 pub(super) struct ManagerUi {
     pub open: bool,
     query: String,
     selected: usize,
     filter: Filter,
-    workspace: bool,
+    workspace_scope: bool,
     confirmation: Option<Operation>,
     scroll: ScrollHandle,
 }
+
 #[derive(Clone)]
 enum Action {
     Refresh,
@@ -47,11 +49,13 @@ enum Action {
     Confirm,
     Cancel,
 }
+
 impl EditorView {
     pub(super) fn open_manager(&mut self, cx: &mut Context<Self>) {
         self.dismiss_popup();
         self.manager_ui.open = true;
-        self.manager_ui.workspace = true;
+        self.manager_ui.workspace_scope = true;
+
         let paths = self
             .model
             .order
@@ -60,27 +64,35 @@ impl EditorView {
             .collect();
         self.services.manager.set_workspace(&self.services.root);
         self.services.manager.observe(paths);
+
         cx.notify();
     }
-    pub(super) fn manager_ids(&self) -> Vec<&'static lsp_catalog::Entry> {
+
+    pub(super) fn filtered_catalog_entries(&self) -> Vec<&'static lsp_catalog::Entry> {
         let query = self.manager_ui.query.to_lowercase();
         CATALOG
             .iter()
-            .filter(|e| {
-                let matches = format!("{} {} {}", e.name, e.id, e.languages.join(" "))
-                    .to_lowercase()
-                    .contains(&query);
-                let status = self.services.manager.snapshot.statuses.get(e.id);
-                matches
-                    && match self.manager_ui.filter {
-                        Filter::All => true,
-                        Filter::Installed => status.is_some_and(|s| s.launch.is_some()),
-                        Filter::Available => status.is_none_or(|s| s.launch.is_none()),
-                        Filter::Updates => status.is_some_and(|s| s.update_available()),
-                    }
+            .filter(|entry| {
+                let matches_query =
+                    format!("{} {} {}", entry.name, entry.id, entry.languages.join(" "))
+                        .to_lowercase()
+                        .contains(&query);
+                if !matches_query {
+                    return false;
+                }
+
+                let status = self.services.manager.snapshot.statuses.get(entry.id);
+
+                match self.manager_ui.filter {
+                    Filter::All => true,
+                    Filter::Installed => status.is_some_and(|s| s.launch.is_some()),
+                    Filter::Available => status.is_none_or(|s| s.launch.is_none()),
+                    Filter::Updates => status.is_some_and(|s| s.update_available()),
+                }
             })
             .collect()
     }
+
     pub(super) fn manager_key(
         &mut self,
         event: &KeyDownEvent,
@@ -88,14 +100,16 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let k = &event.keystroke;
+
         if self.manager_ui.confirmation.is_some() {
             match k.key.as_str() {
-                "escape" => self.manager_action(Action::Cancel, window, cx),
-                "enter" => self.manager_action(Action::Confirm, window, cx),
+                "escape" => self.manager_action(Action::Cancel, cx),
+                "enter" => self.manager_action(Action::Confirm, cx),
                 _ => {}
             }
         } else {
-            let count = self.manager_ids().len();
+            let count = self.filtered_catalog_entries().len();
+
             match k.key.as_str() {
                 "escape" => self.manager_ui.open = false,
                 "up" => self.manager_ui.selected = self.manager_ui.selected.saturating_sub(1),
@@ -116,22 +130,22 @@ impl EditorView {
                     };
                     self.manager_ui.selected = 0;
                 }
-                "f5" => self.manager_action(Action::Refresh, window, cx),
-                "f6" => self.manager_action(Action::Updates, window, cx),
-                "f7" => self.manager_action(Action::Custom, window, cx),
-                "enter" => self.manager_action(Action::Install, window, cx),
+                "f5" => self.manager_action(Action::Refresh, cx),
+                "f6" => self.manager_action(Action::Updates, cx),
+                "f7" => self.manager_action(Action::Custom, cx),
+                "enter" => self.manager_action(Action::Install, cx),
                 _ if k.modifiers.control => match k.key.as_str() {
-                    "s" => self.manager_action(Action::Scope, window, cx),
-                    "r" => self.manager_action(Action::Restart, window, cx),
-                    "i" => self.manager_action(Action::Install, window, cx),
-                    "u" => self.manager_action(Action::Remove, window, cx),
-                    "b" => self.manager_action(Action::Rollback, window, cx),
-                    "e" => self.manager_action(Action::Enable, window, cx),
-                    "p" => self.manager_action(Action::Select, window, cx),
-                    "g" => self.manager_action(Action::Start, window, cx),
-                    "x" => self.manager_action(Action::Stop, window, cx),
-                    "d" => self.manager_action(Action::Master, window, cx),
-                    "t" => self.manager_action(Action::Trust, window, cx),
+                    "s" => self.manager_action(Action::Scope, cx),
+                    "r" => self.manager_action(Action::Restart, cx),
+                    "i" => self.manager_action(Action::Install, cx),
+                    "u" => self.manager_action(Action::Remove, cx),
+                    "b" => self.manager_action(Action::Rollback, cx),
+                    "e" => self.manager_action(Action::Enable, cx),
+                    "p" => self.manager_action(Action::Select, cx),
+                    "g" => self.manager_action(Action::Start, cx),
+                    "x" => self.manager_action(Action::Stop, cx),
+                    "d" => self.manager_action(Action::Master, cx),
+                    "t" => self.manager_action(Action::Trust, cx),
                     _ => {}
                 },
                 _ if !k.modifiers.alt && !k.modifiers.platform => {
@@ -150,26 +164,35 @@ impl EditorView {
                 _ => {}
             }
         }
+
         cx.stop_propagation();
         window.prevent_default();
         cx.notify();
     }
-    fn manager_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        let entry = self.manager_ids().get(self.manager_ui.selected).copied();
+
+    fn manager_action(&mut self, action: Action, cx: &mut Context<Self>) {
+        let entry = self
+            .filtered_catalog_entries()
+            .get(self.manager_ui.selected)
+            .copied();
+
         if matches!(action, Action::Cancel) {
             self.manager_ui.confirmation = None;
             self.services.manager.cancel();
             cx.notify();
             return;
         }
+
         if matches!(action, Action::Scope) {
-            self.manager_ui.workspace = !self.manager_ui.workspace;
+            self.manager_ui.workspace_scope = !self.manager_ui.workspace_scope;
             cx.notify();
             return;
         }
+
         if self.services.manager.busy {
             return;
         }
+
         let operation = match action {
             Action::Refresh => Some(Operation::Refresh),
             Action::Updates => Some(Operation::CheckUpdates),
@@ -190,12 +213,12 @@ impl EditorView {
             Action::Master if !self.model.editor.config.lsp.enabled => {
                 self.setting("lsp.enabled".into(), "true".into(), cx);
                 Some(Operation::Configure {
-                    workspace: self.manager_ui.workspace,
+                    workspace: self.manager_ui.workspace_scope,
                     change: Change::All(false),
                 })
             }
             Action::Master => Some(Operation::Configure {
-                workspace: self.manager_ui.workspace,
+                workspace: self.manager_ui.workspace_scope,
                 change: Change::All(self.services.manager.preferences().all_disabled != Some(true)),
             }),
             Action::Confirm => self.manager_ui.confirmation.take(),
@@ -203,7 +226,9 @@ impl EditorView {
                 let Some(entry) = entry else {
                     return;
                 };
+
                 let id = entry.id.to_owned();
+
                 match action {
                     Action::Install => Some(Operation::Install(id)),
                     Action::Source => {
@@ -230,21 +255,22 @@ impl EditorView {
                         self.manager_ui.confirmation = Some(Operation::Rollback(id));
                         None
                     }
-                    Action::Enable => Some(Operation::Configure {
-                        workspace: self.manager_ui.workspace,
-                        change: if !entry.complementary
-                            && !lsp_manager::selected(entry, &self.services.manager.preferences())
-                        {
+                    Action::Enable => {
+                        let enabled =
+                            lsp_manager::selected(entry, &self.services.manager.preferences());
+                        let change = if !entry.complementary && !enabled {
                             Change::Select(id)
                         } else {
-                            Change::Enable(
-                                id,
-                                !lsp_manager::selected(entry, &self.services.manager.preferences()),
-                            )
-                        },
-                    }),
+                            Change::Enable(id, !enabled)
+                        };
+
+                        Some(Operation::Configure {
+                            workspace: self.manager_ui.workspace_scope,
+                            change,
+                        })
+                    }
                     Action::Select => Some(Operation::Configure {
-                        workspace: self.manager_ui.workspace,
+                        workspace: self.manager_ui.workspace_scope,
                         change: Change::Select(id),
                     }),
                     Action::Start | Action::Restart | Action::Stop => {
@@ -263,7 +289,7 @@ impl EditorView {
                             multiple: false,
                             prompt: Some("Choose language-server executable".into()),
                         });
-                        let local = self.manager_ui.workspace;
+                        let local = self.manager_ui.workspace_scope;
                         cx.spawn(async move |view, cx| {
                             if let Ok(Ok(Some(paths))) = paths.await
                                 && let Some(path) = paths.into_iter().next()
@@ -294,15 +320,17 @@ impl EditorView {
                 }
             }
         };
+
         if let Some(operation) = operation {
             if let Operation::Remove(id) = &operation {
                 self.services.control(id, false, false);
             }
             self.services.manager.submit(operation);
         }
-        let _ = window;
+
         cx.notify();
     }
+
     fn manager_button(
         &self,
         id: &'static str,
@@ -325,13 +353,12 @@ impl EditorView {
             .when(enabled, |d| {
                 d.cursor_pointer()
                     .hover(|d| d.bg(self.theme.selection))
-                    .on_click(
-                        cx.listener(move |v, _, w, cx| v.manager_action(action.clone(), w, cx)),
-                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.manager_action(action.clone(), cx)))
             })
             .child(label.into())
             .into_any_element()
     }
+
     fn manager_details(
         &self,
         entry: Option<&lsp_catalog::Entry>,
@@ -346,6 +373,7 @@ impl EditorView {
             .overflow_y_scroll()
             .track_scroll(&self.manager_ui.scroll)
             .p(px(12.));
+
         if let Some(entry) = entry {
             let status = self
                 .services
@@ -355,7 +383,7 @@ impl EditorView {
                 .get(entry.id)
                 .cloned()
                 .unwrap_or_default();
-            let installed = status.launch.is_some();
+            let can_launch = status.launch.is_some() && !busy;
             let previous = self.services.manager.snapshot.store.previous.get(entry.id);
             let mut actions = div()
                 .flex()
@@ -420,6 +448,7 @@ impl EditorView {
                     !busy,
                     cx,
                 ));
+
             if !entry.complementary {
                 actions = actions.child(self.manager_button(
                     "lsp-select",
@@ -429,16 +458,56 @@ impl EditorView {
                     cx,
                 ));
             }
-            details=details.child(div().text_color(self.theme.accent).child(entry.name))
+
+            let ownership = if status.managed {
+                "Filavim-managed"
+            } else {
+                "External / unavailable (never removed)"
+            };
+
+            let description = format!(
+                concat!(
+                    "Languages: {}\nFiles: {}\nRoot markers: {}\nDependencies: {}\n",
+                    "Source: {}\nInstallation: {:?}\nPlatforms: {} / {}\n",
+                    "Installed version: {}\nLast checked stable version (cached): {}\nOwnership: {}"
+                ),
+                entry.languages.join(", "),
+                entry.extensions.join(", "),
+                entry.roots.join(", "),
+                entry.runtime,
+                entry.source,
+                entry.method,
+                entry.platforms.join(", "),
+                entry.architectures.join(", "),
+                status
+                    .version
+                    .as_deref()
+                    .unwrap_or("Unknown / not installed"),
+                status
+                    .available
+                    .as_deref()
+                    .unwrap_or("Not checked · use Check updates"),
+                ownership
+            );
+
+            details = details
+                .child(div().text_color(self.theme.accent).child(entry.name))
                 .child(div().mt(px(8.)).child(entry.notes))
-                .child(div().mt(px(8.)).text_color(self.theme.secondary).child(format!("Languages: {}\nFiles: {}\nRoot markers: {}\nDependencies: {}\nSource: {}\nInstallation: {:?}\nPlatforms: {} / {}\nInstalled version: {}\nLast checked stable version (cached): {}\nOwnership: {}",entry.languages.join(", "),entry.extensions.join(", "),entry.roots.join(", "),entry.runtime,entry.source,entry.method,entry.platforms.join(", "),entry.architectures.join(", "),status.version.as_deref().unwrap_or("Unknown / not installed"),status.available.as_deref().unwrap_or("Not checked · use Check updates"),if status.managed{"Filavim-managed"}else{"External / unavailable (never removed)"})))
+                .child(
+                    div()
+                        .mt(px(8.))
+                        .text_color(self.theme.secondary)
+                        .child(description),
+                )
                 .child(div().mt(px(10.)).child(actions));
+
             if let Some(previous) = previous {
                 details = details.child(div().text_color(self.theme.secondary).child(format!(
                     "Previous managed version: {} · Ctrl-B to roll back",
                     previous.version
                 )));
             }
+
             if let Some(origin) = status.origin {
                 use lsp_manager::LaunchOrigin;
                 let source = match origin {
@@ -449,6 +518,7 @@ impl EditorView {
                 };
                 details = details.child(div().text_color(self.theme.secondary).child(source));
             }
+
             if let Some(warning) = &status.dependency_warning {
                 details = details.child(
                     div()
@@ -457,6 +527,7 @@ impl EditorView {
                         .child(warning.clone()),
                 );
             }
+
             if let Some(warning) = &status.warning {
                 details = details.child(
                     div()
@@ -465,6 +536,7 @@ impl EditorView {
                         .child(warning.clone()),
                 );
             }
+
             if let Some(launch) = status.launch {
                 details = details.child(div().mt(px(8.)).child(format!(
                     "Resolved executable: {}\nArguments: {:?}",
@@ -472,31 +544,34 @@ impl EditorView {
                     launch.args
                 )));
             }
+
             details = details.child(
                 div()
                     .mt(px(10.))
                     .flex()
                     .gap(px(6.))
-                    .child(self.manager_button(
-                        "lsp-start",
-                        "Start",
-                        Action::Start,
-                        installed && !busy,
-                        cx,
-                    ))
+                    .child(self.manager_button("lsp-start", "Start", Action::Start, can_launch, cx))
                     .child(self.manager_button(
                         "lsp-restart",
                         "Restart",
                         Action::Restart,
-                        installed && !busy,
+                        can_launch,
                         cx,
                     ))
                     .child(self.manager_button("lsp-stop", "Stop", Action::Stop, !busy, cx)),
             );
             let runtimes = self.services.runtime(entry.id);
+
             if runtimes.is_empty() {
-                details=details.child(div().mt(px(8.)).text_color(self.theme.secondary).child("No instance. Open a matching file; only selected, enabled servers start on demand."));
+                let message = "No instance. Open a matching file; only selected, enabled servers start on demand.";
+                details = details.child(
+                    div()
+                        .mt(px(8.))
+                        .text_color(self.theme.secondary)
+                        .child(message),
+                );
             }
+
             for runtime in runtimes {
                 details = details.child(div().mt(px(12.)).child(format!(
                     "{} · {}\n{} {:?}\nInitialize time: {}",
@@ -512,11 +587,22 @@ impl EditorView {
                 if let Some(failure) = runtime.failure {
                     details = details.child(div().text_color(self.theme.error).child(failure));
                 }
-                details=details.child(div().mt(px(6.)).text_size(px(13.)).text_color(self.theme.secondary).child(format!("Advertised capabilities (not a promise of client support):\n{}\nRecent stderr (bounded 32 KiB; refresh to inspect):\n{}",runtime.capabilities,runtime.stderr)));
+                let log = format!(
+                    "Advertised capabilities (not a promise of client support):\n{}\nRecent stderr (bounded 32 KiB; refresh to inspect):\n{}",
+                    runtime.capabilities, runtime.stderr
+                );
+                details = details.child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(13.))
+                        .text_color(self.theme.secondary)
+                        .child(log),
+                );
             }
         } else {
             details = details.child("No matching servers.");
         }
+
         details.into_any_element()
     }
 
@@ -532,7 +618,7 @@ impl EditorView {
             (viewport.width - px(width)) / 2.,
             (viewport.height - px(height)) / 2.,
         );
-        let entries = self.manager_ids();
+        let entries = self.filtered_catalog_entries();
         self.manager_ui.selected = self
             .manager_ui
             .selected
@@ -545,17 +631,34 @@ impl EditorView {
             .map(|(index, e)| {
                 let status = self.services.manager.snapshot.statuses.get(e.id);
                 let runtime = self.services.runtime(e.id);
-                let state =
-                    runtime
-                        .first()
-                        .map(|s| s.state)
-                        .unwrap_or(if self.services.paused(e.id) {
-                            "Stopped"
-                        } else if status.is_some_and(|s| s.launch.is_some()) {
-                            "Installed, inactive"
-                        } else if status.is_none() {
-                            if self.services.manager.loaded {"Status unavailable"} else {"Checking installation"}
-                        } else if e.supports_host() { "Not installed" } else { "Unsupported platform" });
+                let state = if let Some(instance) = runtime.first() {
+                    instance.state
+                } else if self.services.paused(e.id) {
+                    "Stopped"
+                } else if status.is_some_and(|status| status.launch.is_some()) {
+                    "Installed, inactive"
+                } else if status.is_none() && !self.services.manager.loaded {
+                    "Checking installation"
+                } else if status.is_none() {
+                    "Status unavailable"
+                } else if e.supports_host() {
+                    "Not installed"
+                } else {
+                    "Unsupported platform"
+                };
+
+                let role = if e.recommended { "recommended" } else { "alternative" };
+
+                let enabled = if lsp_manager::selected(e, &prefs) { "enabled" } else { "disabled" };
+
+                let mut summary = format!("{state} · {role} · {enabled}");
+                if status.is_some_and(|status| status.update_available()) {
+                    summary.push_str(" · update available");
+                }
+                if busy && matches!(&self.services.manager.operation, Some(Operation::Install(id)) if id == e.id) {
+                    summary.push_str(" · installing/updating");
+                }
+
                 let selected = index == self.manager_ui.selected;
                 div()
                     .id(("lsp-entry", index))
@@ -587,24 +690,11 @@ impl EditorView {
                         div()
                             .text_size(px(13.))
                             .text_color(self.theme.secondary)
-                            .child(format!(
-                                "{state}{}{}{}{}",
-                                if e.recommended {
-                                    " · recommended"
-                                } else {
-                                    " · alternative"
-                                },
-                                if lsp_manager::selected(e, &prefs) {
-                                    " · enabled"
-                                } else {
-                                    " · disabled"
-                                },
-                                if status.is_some_and(|s|s.update_available()) {" · update available"}else{""},
-                                if busy && matches!(&self.services.manager.operation,Some(Operation::Install(id)) if id==e.id) {" · installing/updating"}else{""}
-                            )),
+                            .child(summary),
                     )
             })
             .collect::<Vec<_>>();
+
         let details =
             self.manager_details(entries.get(self.manager_ui.selected).copied(), &prefs, cx);
         let filters = [
@@ -634,6 +724,7 @@ impl EditorView {
                 }))
         })
         .collect::<Vec<_>>();
+
         let mut panel = div()
             .id("lsp-manager")
             .flex()
@@ -714,7 +805,7 @@ impl EditorView {
                     ))
                     .child(self.manager_button(
                         "lsp-scope",
-                        if self.manager_ui.workspace {
+                        if self.manager_ui.workspace_scope {
                             "Scope: workspace"
                         } else {
                             "Scope: global"
@@ -767,7 +858,17 @@ impl EditorView {
                     )
                     .child(details),
             );
-        panel=panel.child(div().px(px(8.)).py(px(4.)).text_size(px(12.)).text_color(self.theme.secondary).child("Ctrl-T trust · Ctrl-I install · Ctrl-U uninstall · Ctrl-E enable · Ctrl-P primary · Ctrl-R restart · Ctrl-G start · Ctrl-X stop · Ctrl-S scope · F6 updates · F7 path"));
+
+        let shortcuts = "Ctrl-T trust · Ctrl-I install · Ctrl-U uninstall · Ctrl-E enable · Ctrl-P primary · Ctrl-R restart · Ctrl-G start · Ctrl-X stop · Ctrl-S scope · F6 updates · F7 path";
+        panel = panel.child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(12.))
+                .text_color(self.theme.secondary)
+                .child(shortcuts),
+        );
+
         if busy {
             panel = panel.child(
                 div()
@@ -785,6 +886,7 @@ impl EditorView {
                     )),
             );
         }
+
         if let Some(error) = &self.services.manager.error {
             panel = panel.child(
                 div()
@@ -795,6 +897,7 @@ impl EditorView {
                     .child(error.clone()),
             );
         }
+
         if let Some(operation) = &self.manager_ui.confirmation {
             let message = match operation {
                 Operation::RepairRuntime => "Download and validate a fresh managed Node runtime for installed npm servers? Existing server receipts are preserved if validation fails.".into(),
@@ -846,6 +949,7 @@ impl EditorView {
                     ),
             );
         }
+
         let backdrop = div()
             .id("lsp-manager-backdrop")
             .absolute()
@@ -857,6 +961,7 @@ impl EditorView {
             (panel.into_any_element(), origin),
         ]
     }
+
     pub(super) fn manager_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.manager_ui.open
             || self.services.manager.busy
@@ -864,6 +969,7 @@ impl EditorView {
         {
             return None;
         }
+
         let ids = self
             .services
             .manager
@@ -873,6 +979,7 @@ impl EditorView {
             .cloned()
             .collect::<Vec<_>>();
         let message = format!("Language tools unavailable: {}", ids.join(", "));
+
         Some(
             div()
                 .flex()

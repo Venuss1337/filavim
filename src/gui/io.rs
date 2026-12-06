@@ -8,8 +8,10 @@ use crate::{
     editor::{Editor, Request},
     files,
 };
+use anyhow::Context;
 use ropey::Rope;
 use std::path::PathBuf;
+
 pub enum Job {
     Open {
         path: PathBuf,
@@ -28,6 +30,7 @@ pub enum Job {
     Search {
         options: crate::search::Options,
         backwards: bool,
+        /// Replacement text and whether to replace all matches.
         replacement: Option<(String, bool)>,
         text: Rope,
         query: String,
@@ -36,6 +39,7 @@ pub enum Job {
         revision: u64,
     },
 }
+
 pub enum Done {
     Conflict {
         path: PathBuf,
@@ -63,9 +67,10 @@ pub enum Done {
         revision: u64,
     },
 }
+
 impl Job {
-    pub fn from_request(r: Request, document: u64) -> Option<Self> {
-        match r {
+    pub fn from_request(request: Request, document: u64) -> Option<Self> {
+        match request {
             Request::Open { path, revision } => Some(Self::Open {
                 path,
                 revision,
@@ -104,9 +109,11 @@ impl Job {
             _ => None,
         }
     }
+
     pub fn run(self) -> anyhow::Result<Done> {
         self.run_cancellable(|| false)
     }
+
     pub fn run_cancellable(self, cancelled: impl Fn() -> bool) -> anyhow::Result<Done> {
         Ok(match self {
             Self::Open {
@@ -114,8 +121,11 @@ impl Job {
                 document,
                 revision,
             } => {
-                let path = files::resolve_path(&path)?;
-                let (text, disk_state) = files::open_tracked(&path)?;
+                let path = files::resolve_path(&path)
+                    .with_context(|| format!("Cannot resolve open path for document {document}"))?;
+                let (text, disk_state) = files::open_tracked(&path).with_context(|| {
+                    format!("Cannot open tracked snapshot for document {document}")
+                })?;
                 Done::Open {
                     indentation: crate::editing::detect(&text),
                     disk_state,
@@ -134,12 +144,18 @@ impl Job {
                 document,
                 quit,
             } => {
-                let path = files::resolve_path(&path)?;
-                for other in protected {
-                    if files::resolve_path(&other).is_ok_and(|p| p == path) {
+                let path = files::resolve_path(&path).with_context(|| {
+                    format!("Cannot resolve save destination for document {document}")
+                })?;
+
+                for open_document_path in protected {
+                    if files::resolve_path(&open_document_path)
+                        .is_ok_and(|resolved| resolved == path)
+                    {
                         anyhow::bail!("Save As destination belongs to another open document");
                     }
                 }
+
                 let disk_state = match files::save_checked(&path, &text, &expected) {
                     Ok(state) => state,
                     Err(error) => {
@@ -150,7 +166,10 @@ impl Job {
                                 document,
                             });
                         }
-                        return Err(error);
+
+                        return Err(error).with_context(|| {
+                            format!("Cannot save document {document} at buffer state {state}")
+                        });
                     }
                 };
                 Done::Save {
@@ -188,6 +207,7 @@ impl Job {
         })
     }
 }
+
 /// Apply a result only to its owning editor, checking revision for open/search.
 /// Saves acknowledge the written state even if newer edits exist. Returns whether
 /// a requested save-and-quit may proceed with a clean buffer; it does not quit itself.
@@ -217,15 +237,15 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
             editor.buffer.path = Some(path);
             editor.buffer.disk_state = Some(disk_state);
             editor.buffer.mark_saved(state);
-            editor.notify(
-                if editor.buffer.dirty() {
-                    "Snapshot saved; newer edits remain unsaved"
-                } else {
-                    "Saved"
-                },
-                false,
-            );
-            return quit && !editor.buffer.dirty();
+            let still_dirty = editor.buffer.dirty();
+            let message = if still_dirty {
+                "Snapshot saved; newer edits remain unsaved"
+            } else {
+                "Saved"
+            };
+
+            editor.notify(message, false);
+            return quit && !still_dirty;
         }
         Done::Search {
             results,
@@ -250,6 +270,7 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
             } else {
                 editor.notify("No matches", true);
             }
+
             editor.search_error = false;
             editor.search_ranges = results.ranges;
             editor.search_revision = editor.buffer.revision;
@@ -257,5 +278,6 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
         }
         _ => editor.notify("Discarded obsolete file/search result", false),
     }
+
     false
 }

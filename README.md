@@ -8,7 +8,7 @@ editor behavior to its owner and traces input, file jobs and language-service
 results. [AGENTS.md](AGENTS.md) describes contribution conventions. Run
 `pwsh -File scripts/test.ps1 -Mode Fast` for focused development and
 `-Mode Full` for shared editing, async or native changes. The
-[testing guide](docs/TESTING.md) explains feature sets, fixtures and coverage.
+[testing guide](docs/TESTING.md) explains feature sets, fixtures and coverage. For failed saves, missing completions or stuck workers, start with the [debugging guide](docs/DEBUGGING.md).
 
 Transient application events use transparent top-right toasts with hover-paused
 lifetime lines; command feedback stays in the command bar. See the
@@ -16,7 +16,7 @@ lifetime lines; command feedback stays in the command bar. See the
 durations, reduced motion and manual checks.
 
 ```powershell
-cargo run --locked -- path\to\file.rs
+cargo run --locked --bin filavim -- path\to\file.rs
 ```
 
 Or open `target/debug/filavim.exe` directly after `cargo build --locked`.
@@ -44,7 +44,7 @@ Splits, recent-file history, snippet browsing, and Git hunk controls remain
 outstanding. Font provenance and licenses are in [assets/fonts](assets/fonts/README.md).
 Historical checkpoints [1](GPUI_CHECKPOINT1.md), [2](GPUI_CHECKPOINT2.md), and
 [3–4](GPUI_CHECKPOINTS_3_4.md) record earlier development and validation.
-The retired terminal edition is preserved in Git history at `dbcfd3a`.
+The [pre-cleanup archive](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup) preserves the retired sources and guides. The terminal baseline is `dbcfd3a`.
 
 LSP completion uses a caret-anchored floating menu: type in Insert mode or press
 Ctrl-Space; use arrows/Ctrl-N/P, Enter/Tab, and Escape. Documentation appears beside

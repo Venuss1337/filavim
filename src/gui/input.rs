@@ -1,21 +1,23 @@
 use crate::key::{KeyCode, KeyEvent, KeyModifiers};
 use gpui::Keystroke;
+
 /// Text arrives through GPUI's native input handler. This translates bindings only.
-pub fn translate(k: &Keystroke) -> Option<KeyEvent> {
-    if k.modifiers.platform {
+pub fn translate(keystroke: &Keystroke) -> Option<KeyEvent> {
+    if keystroke.modifiers.platform {
         return None;
     }
-    let mut m = KeyModifiers::NONE;
-    if k.modifiers.control {
-        m |= KeyModifiers::CONTROL;
+
+    let mut modifiers = KeyModifiers::NONE;
+    if keystroke.modifiers.control {
+        modifiers |= KeyModifiers::CONTROL;
     }
-    if k.modifiers.alt {
-        m |= KeyModifiers::ALT;
+    if keystroke.modifiers.alt {
+        modifiers |= KeyModifiers::ALT;
     }
-    if k.modifiers.shift {
-        m |= KeyModifiers::SHIFT;
+    if keystroke.modifiers.shift {
+        modifiers |= KeyModifiers::SHIFT;
     }
-    let code = match k.key.as_str() {
+    let code = match keystroke.key.as_str() {
         "escape" => KeyCode::Esc,
         "enter" => KeyCode::Enter,
         "tab" => KeyCode::Tab,
@@ -31,25 +33,27 @@ pub fn translate(k: &Keystroke) -> Option<KeyEvent> {
         "pagedown" => KeyCode::PageDown,
         "space" => KeyCode::Char(' '),
         "f1" => KeyCode::F(1),
-        s => {
-            let s = k
+        key_name => {
+            let layout_text = keystroke
                 .key_char
                 .as_deref()
                 .filter(|s| s.chars().count() == 1)
-                .unwrap_or(s);
-            let mut chars = s.chars();
+                .unwrap_or(key_name);
+            let mut chars = layout_text.chars();
             let c = chars.next()?;
             if chars.next().is_some() {
                 return None;
             }
-            KeyCode::Char(
-                if m.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
-                    c.to_ascii_uppercase()
-                } else {
-                    c
-                },
-            )
+
+            let binding_char = if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase()
+            {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            };
+            KeyCode::Char(binding_char)
         }
     };
-    Some(KeyEvent::new(code, m))
+
+    Some(KeyEvent::new(code, modifiers))
 }

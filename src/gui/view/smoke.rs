@@ -8,6 +8,20 @@ use gpui::{
 use std::path::PathBuf;
 
 impl EditorView {
+    fn press_smoke_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let event = KeyDownEvent {
+            keystroke: Keystroke::parse(key)?,
+            is_held: false,
+        };
+        self.key(&event, window, cx);
+        Ok(())
+    }
+
     /// Exercises the same handlers as native events, only in explicit smoke mode.
     pub(in crate::gui) fn smoke_edit(
         &mut self,
@@ -15,7 +29,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.busy && self.model.editor.document_id > 0,
+            !self.files.has_pending_job() && self.model.editor.document_id > 0,
             "fixture has not loaded"
         );
         let initial = self.model.id();
@@ -43,22 +57,7 @@ impl EditorView {
             "switch lost second document"
         );
         let original = self.model.editor.buffer.text.clone();
-        let press = |view: &mut Self,
-                     key: &str,
-                     window: &mut Window,
-                     cx: &mut Context<Self>|
-         -> anyhow::Result<()> {
-            view.key(
-                &KeyDownEvent {
-                    keystroke: Keystroke::parse(key)?,
-                    is_held: false,
-                },
-                window,
-                cx,
-            );
-            Ok(())
-        };
-        press(self, "i", window, cx)?;
+        self.press_smoke_key("i", window, cx)?;
         anyhow::ensure!(
             self.model.editor.mode == Mode::Insert,
             "Insert binding failed"
@@ -69,26 +68,28 @@ impl EditorView {
             "text handler did not edit the real buffer"
         );
         let edited = self.model.editor.buffer.text.clone();
-        press(self, "escape", window, cx)?;
-        press(self, "u", window, cx)?;
+        self.press_smoke_key("escape", window, cx)?;
+        self.press_smoke_key("u", window, cx)?;
         anyhow::ensure!(self.model.editor.buffer.text == original, "Undo failed");
-        press(self, "ctrl-r", window, cx)?;
+        self.press_smoke_key("ctrl-r", window, cx)?;
         anyhow::ensure!(self.model.editor.buffer.text == edited, "Redo failed");
-        press(self, "u", window, cx)?;
-        press(self, "v", window, cx)?;
-        press(self, "d", window, cx)?;
+        self.press_smoke_key("u", window, cx)?;
+        self.press_smoke_key("v", window, cx)?;
+        self.press_smoke_key("d", window, cx)?;
         anyhow::ensure!(
             self.model.editor.selection().is_some_and(|r| !r.is_empty()),
             "Visual binding failed"
         );
-        press(self, "escape", window, cx)?;
+        self.press_smoke_key("escape", window, cx)?;
         // The fixture's third row is long, exercising horizontal visibility.
         self.model.editor.execute_command("3");
-        press(self, "end", window, cx)?;
+        self.press_smoke_key("end", window, cx)?;
         window.resize(size(px(920.), px(640.)));
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_geometry(
         &mut self,
         window: &mut Window,
@@ -96,6 +97,7 @@ impl EditorView {
     ) -> anyhow::Result<()> {
         let e = &self.model.editor;
         let row = self
+            .viewport
             .cache
             .as_ref()
             .and_then(|c| c.lines.iter().find(|r| r.source.row == e.buffer.row()))
@@ -108,6 +110,7 @@ impl EditorView {
             .shape
             .x_for_index(row.source.byte_for_char(e.buffer.cursor));
         let bounds = self
+            .viewport
             .bounds
             .ok_or_else(|| anyhow::anyhow!("missing viewport geometry"))?;
         anyhow::ensure!(
@@ -119,13 +122,13 @@ impl EditorView {
             .ok_or_else(|| anyhow::anyhow!("hit test failed"))?;
         anyhow::ensure!(at == e.buffer.cursor, "hit test / shaped cursor mismatch");
         let top = self.model.editor.top;
-        let before = self.shaped_rows;
-        let reused = self.reused_rows;
-        self.follow_cursor = false;
+        let before = self.viewport.shaped_rows;
+        let reused = self.viewport.reused_rows;
+        self.viewport.follow_cursor = false;
         self.model.editor.top = top + 1;
         self.prepare(bounds, window, cx);
         anyhow::ensure!(
-            self.shaped_rows - before <= 1 && self.reused_rows > reused,
+            self.viewport.shaped_rows - before <= 1 && self.viewport.reused_rows > reused,
             "scroll failed to reuse viewport shapes"
         );
         self.model.editor.top = top;
@@ -138,8 +141,10 @@ impl EditorView {
             window,
             cx,
         );
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_project(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let root = self
             .model
@@ -158,14 +163,16 @@ impl EditorView {
             .save(Some(root.join("saved-native.rs")), false)
             .ok_or_else(|| anyhow::anyhow!("save request unavailable"))?;
         self.request(request, cx);
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_project_ready(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.busy, "native save still pending");
+        anyhow::ensure!(!self.files.has_pending_job(), "native save still pending");
         anyhow::ensure!(self.model.order.len() == 2, "native tab state lost");
         anyhow::ensure!(
             !self.model.editor.buffer.dirty(),
@@ -177,9 +184,11 @@ impl EditorView {
         );
         self.explorer.width = 320.;
         window.resize(size(px(1100.), px(700.)));
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_popup(
         &mut self,
         window: &mut Window,
@@ -204,20 +213,23 @@ impl EditorView {
             self.services.panel.is_some(),
             "picker key escaped modal input policy"
         );
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_popup_ready(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.popup_frames > 0 && !self.popup_bounds.is_empty(),
+            self.popup_frames > 0 && !self.popup.bounds.is_empty(),
             "floating popup was not prepainted"
         );
         let viewport = window.viewport_size();
-        for bounds in &self.popup_bounds {
+
+        for bounds in &self.popup.bounds {
             anyhow::ensure!(
                 bounds.left() >= px(0.)
                     && bounds.right() <= viewport.width
@@ -226,6 +238,7 @@ impl EditorView {
                 "popup outside viewport"
             );
         }
+
         self.key(
             &KeyDownEvent {
                 keystroke: Keystroke::parse("escape")?,
@@ -246,8 +259,10 @@ impl EditorView {
             "dirty close did not create floating confirmation"
         );
         cx.notify();
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_confirmation_ready(
         &mut self,
         window: &mut Window,
@@ -268,21 +283,24 @@ impl EditorView {
         );
         self.model.act(Action::Undo);
         self.services.diagnostics_at(&self.model);
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_information_ready(
         &mut self,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.popup_bounds.is_empty(),
+            !self.popup.bounds.is_empty(),
             "contextual information popup did not prepaint"
         );
         self.dismiss_popup();
         cx.notify();
         Ok(())
     }
+
     pub(in crate::gui) fn set_lsp_smoke_storage(&mut self, data: PathBuf) {
         self.services.manager = crate::lsp_manager::Manager::at(data, self.services.root.clone());
     }
@@ -296,24 +314,11 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<u8> {
         use crate::gui::services::Kind;
-        let press = |v: &mut Self,
-                     key: &str,
-                     w: &mut Window,
-                     cx: &mut Context<Self>|
-         -> anyhow::Result<()> {
-            v.key(
-                &KeyDownEvent {
-                    keystroke: Keystroke::parse(key)?,
-                    is_held: false,
-                },
-                w,
-                cx,
-            );
-            Ok(())
-        };
+
         match stage {
             0 => {
                 let manager = &mut self.services.manager;
+
                 if self.model.editor.buffer.path.is_some()
                     && manager.loaded
                     && !manager.snapshot.trusted
@@ -326,9 +331,11 @@ impl EditorView {
                     );
                     manager.submit(crate::lsp_manager::Operation::TrustWorkspace(true));
                 }
-                if self.busy || !self.services.completion_ready(&self.model) {
+
+                if self.files.has_pending_job() || !self.services.completion_ready(&self.model) {
                     return Ok(0);
                 }
+
                 let text = self.model.editor.buffer.text.to_string();
                 let byte = text
                     .find("widget.com")
@@ -338,6 +345,7 @@ impl EditorView {
                 self.model.editor.set_mode(Mode::Insert);
                 let range = self.model.to_utf16(start)..self.model.to_utf16(start + 3);
                 self.replace_text_in_range(Some(range), "co", window, cx);
+
                 Ok(1)
             }
             1 => {
@@ -353,33 +361,38 @@ impl EditorView {
                     cx.notify();
                     return Ok(2);
                 }
+
                 if tick.is_multiple_of(30) {
                     let text = self.model.editor.buffer.text.to_string();
+
                     if let Some(byte) = text.find("widget.co") {
                         let start = text[..byte + "widget.".len()].chars().count();
                         let end = self.model.editor.buffer.cursor;
                         let replacement = if end - start == 2 { "com" } else { "co" };
+
                         let range = self.model.to_utf16(start)..self.model.to_utf16(end);
                         self.replace_text_in_range(Some(range), replacement, window, cx);
                     }
                 }
+
                 Ok(1)
             }
             2 => {
                 anyhow::ensure!(
-                    !self.popup_bounds.is_empty(),
+                    !self.popup.bounds.is_empty(),
                     "real completion dropdown did not prepaint"
                 );
                 window.resize(size(px(620.), px(380.)));
-                press(self, "f1", window, cx)?;
+                self.press_smoke_key("f1", window, cx)?;
                 Ok(20)
             }
             20 => {
                 if self.services.resolving_selected() {
                     return Ok(20);
                 }
+
                 anyhow::ensure!(
-                    self.documentation_only && !self.popup_bounds.is_empty(),
+                    self.popup.documentation_only && !self.popup.bounds.is_empty(),
                     "completion documentation did not prepaint"
                 );
                 anyhow::ensure!(
@@ -389,8 +402,9 @@ impl EditorView {
                         .is_some_and(|p| p.rows[p.selected].detail.contains("Computes")),
                     "real completion documentation unavailable"
                 );
-                press(self, "f1", window, cx)?;
-                press(self, "enter", window, cx)?;
+                self.press_smoke_key("f1", window, cx)?;
+                self.press_smoke_key("enter", window, cx)?;
+
                 Ok(3)
             }
             3 => {
@@ -398,14 +412,16 @@ impl EditorView {
                 let Some(byte) = text.find("widget.compute(") else {
                     return Ok(3);
                 };
+
                 anyhow::ensure!(
                     self.model.editor.mode == Mode::Insert && !text.contains("${"),
                     "completion violated mode or inserted raw snippet syntax"
                 );
-                press(self, "escape", window, cx)?;
+                self.press_smoke_key("escape", window, cx)?;
                 self.model.editor.buffer.cursor = text[..byte + "widget.co".len()].chars().count();
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 self.command("Hover".into(), window, cx);
+
                 Ok(4)
             }
             4 => {
@@ -414,12 +430,14 @@ impl EditorView {
                 }) {
                     return Ok(5);
                 }
+
                 // rust-analyzer can reject the first hover while indexing the
                 // just-accepted completion. Retry only that transient response.
                 if tick.is_multiple_of(5) && self.model.editor.message.contains("-32801") {
                     self.model.editor.message.clear();
                     self.command("Hover".into(), window, cx);
                 }
+
                 Ok(4)
             }
             5 => {
@@ -431,34 +449,39 @@ impl EditorView {
                     .to_string()
                     .contains("_wrong = (")
                 {
-                    anyhow::ensure!(!self.popup_bounds.is_empty(), "real hover did not prepaint");
+                    anyhow::ensure!(!self.popup.bounds.is_empty(), "real hover did not prepaint");
                 }
-                if !self.services.diagnostics.values().any(|(rev, _, items)| {
-                    *rev == self.model.editor.buffer.revision && !items.is_empty()
+
+                if !self.services.diagnostic_reports().any(|report| {
+                    report.revision == self.model.editor.buffer.revision && !report.items.is_empty()
                 }) {
                     let text = self.model.editor.buffer.text.to_string();
+
                     if let Some(byte) = text.find("_wrong = ;") {
                         let at = text[..byte + "_wrong = ".len()].chars().count();
                         self.model.editor.buffer.cursor = at;
                         self.model.editor.set_mode(Mode::Insert);
                         self.replace_text_in_range(None, "(", window, cx);
-                        press(self, "escape", window, cx)?;
+                        self.press_smoke_key("escape", window, cx)?;
                     }
+
                     return Ok(5);
                 }
+
                 let text = self.model.editor.buffer.text.to_string();
                 let byte = text
                     .find("_wrong")
                     .ok_or_else(|| anyhow::anyhow!("fixture needs _wrong diagnostic marker"))?;
                 self.model.editor.buffer.cursor = text[..byte].chars().count();
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 self.services.diagnostics_at(&self.model);
                 cx.notify();
+
                 Ok(6)
             }
             6 => {
                 anyhow::ensure!(
-                    !self.popup_bounds.is_empty()
+                    !self.popup.bounds.is_empty()
                         && self
                             .services
                             .panel
@@ -468,30 +491,34 @@ impl EditorView {
                 );
                 self.dismiss_popup();
                 self.command("Commands".into(), window, cx);
+
                 Ok(7)
             }
             7 => {
                 anyhow::ensure!(
-                    !self.popup_bounds.is_empty(),
+                    !self.popup.bounds.is_empty(),
                     "floating command picker missing"
                 );
                 let before = self.model.editor.buffer.text.clone();
-                press(self, "down", window, cx)?;
-                press(self, "escape", window, cx)?;
+                self.press_smoke_key("down", window, cx)?;
+                self.press_smoke_key("escape", window, cx)?;
                 anyhow::ensure!(
                     self.model.editor.buffer.text == before && self.services.panel.is_none(),
                     "picker dismissal changed text"
                 );
                 self.services.shutdown();
+
                 Ok(8)
             }
             8 => Ok(if self.services.stopped() { 9 } else { 8 }),
             _ => Ok(9),
         }
     }
+
     pub(in crate::gui) fn smoke_shutdown(&mut self, cx: &mut Context<Self>) {
         self.finish_quit(cx);
     }
+
     pub(in crate::gui) fn smoke_cursor_motion(
         &mut self,
         tick: usize,
@@ -499,6 +526,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         self.dismiss_popup();
+
         if tick == 0 {
             self.model.editor.set_mode(Mode::Normal);
             self.model.editor.buffer.cursor = self
@@ -507,9 +535,10 @@ impl EditorView {
                 .buffer
                 .text
                 .line_to_char(10.min(self.model.editor.buffer.text.len_lines() - 1));
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             return Ok(());
         }
+
         self.key(
             &KeyDownEvent {
                 keystroke: Keystroke::parse(if tick % 16 < 8 { "right" } else { "left" })?,
@@ -518,8 +547,10 @@ impl EditorView {
             window,
             cx,
         );
+
         Ok(())
     }
+
     pub(in crate::gui) fn smoke_summary(&self, cx: &App) -> String {
         format!(
             "painted_frames={} document_id={} chars={} lines={} cached_rows={} busy={} error={} message={} shaped_rows={} reused_rows={} cursor_frames={} cursor_active={}\n",
@@ -527,12 +558,12 @@ impl EditorView {
             self.model.editor.document_id,
             self.model.editor.buffer.text.len_chars(),
             self.model.editor.buffer.text.len_lines(),
-            self.cache.as_ref().map_or(0, |c| c.lines.len()),
-            self.busy,
+            self.viewport.cache.as_ref().map_or(0, |c| c.lines.len()),
+            self.files.has_pending_job(),
             self.model.editor.error,
             self.model.editor.message,
-            self.shaped_rows,
-            self.reused_rows,
+            self.viewport.shaped_rows,
+            self.viewport.reused_rows,
             self.cursor.read(cx).frames,
             self.cursor.read(cx).active()
         )

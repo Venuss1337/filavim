@@ -1,11 +1,13 @@
 //! Theme options are independent of GPUI; legacy Moon overrides remain readable.
 use serde::Deserialize;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeName {
     Cyberdream,
     RosePineMoon,
 }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Variant {
@@ -15,6 +17,7 @@ pub enum Variant {
     Muted,
     Light,
 }
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Surfaces {
@@ -22,6 +25,7 @@ pub struct Surfaces {
     pub popup_opacity: f32,
     pub sidebar_opacity: f32,
 }
+
 impl Default for Surfaces {
     fn default() -> Self {
         Self {
@@ -31,6 +35,7 @@ impl Default for Surfaces {
         }
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
@@ -41,6 +46,7 @@ pub struct ThemeConfig {
     pub italic_comments: bool,
     pub surfaces: Surfaces,
 }
+
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
@@ -53,6 +59,7 @@ impl Default for ThemeConfig {
         }
     }
 }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fit {
@@ -61,6 +68,7 @@ pub enum Fit {
     Contain,
     Stretch,
 }
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BackgroundConfig {
@@ -70,6 +78,7 @@ pub struct BackgroundConfig {
     pub opacity: f32,
     pub overlay_opacity: f32,
 }
+
 impl Default for BackgroundConfig {
     fn default() -> Self {
         Self {
@@ -81,6 +90,7 @@ impl Default for BackgroundConfig {
         }
     }
 }
+
 pub fn unit(value: f32) -> bool {
     value.is_finite() && (0.0..=1.).contains(&value)
 }
@@ -89,6 +99,7 @@ pub fn unit(value: f32) -> bool {
 mod tests {
     use super::*;
     use crate::config::Config;
+
     #[test]
     fn settings_variants_legacy_moon_and_invalid_values() {
         let c=Config::parse("[theme]\nname='cyberdream'\nvariant='muted'\nsaturation=0.8\n[theme.surfaces]\neditor_opacity=0.2\n[background]\nimage='art.png'\nfit='contain'").unwrap();
@@ -97,6 +108,7 @@ mod tests {
         assert_eq!(c.background.fit, Fit::Contain);
         let old = Config::parse("theme_name='rose-pine-moon'\n[theme]\ntext='#e0def4'").unwrap();
         assert_eq!(old.theme["text"], "#e0def4");
+
         for text in [
             "[theme]\nname='unknown'",
             "[theme]\nvariant='dawn'",
@@ -109,6 +121,7 @@ mod tests {
             assert!(Config::parse(text).is_err(), "accepted {text}");
         }
     }
+
     #[test]
     fn settings_persist_with_unrelated_preferences_intact() {
         let temp = tempfile::tempdir().unwrap();

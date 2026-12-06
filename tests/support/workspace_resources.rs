@@ -51,6 +51,72 @@ fn case_only_file_and_directory_renames_preserve_identity_and_allow_following_ed
         );
     }
 }
+#[cfg(windows)]
+#[test]
+fn failed_overwrite_rename_reconciles_the_displaced_destination() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let temp = support::tempdir();
+    let source = temp.path().join("source");
+    let destination = temp.path().join("destination");
+    std::fs::write(&source, "source text").unwrap();
+    std::fs::write(&destination, "destination text").unwrap();
+
+    let mut documents = docs();
+    let source_id = tracked(&mut documents, &source);
+    let destination_id = tracked(&mut documents, &destination);
+    let change = json!({"kind":"rename", "oldUri":uri(&source), "newUri":uri(&destination),
+                        "options":{"overwrite":true}});
+    let plan = workspace::plan(
+        &request(vec![change]),
+        temp.path(),
+        snapshots(&documents),
+        lsp::Encoding::Utf16,
+    )
+    .unwrap();
+
+    // Permit verification of the source but deny its move, after the destination is backed up.
+    let _reader = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&source)
+        .unwrap();
+    let outcome = workspace::execute(plan);
+    assert_eq!(outcome.response()["applied"], false);
+    assert_eq!(outcome.response()["failedChange"], 0);
+    assert!(
+        outcome.response()["failureReason"]
+            .as_str()
+            .unwrap()
+            .contains("displaced before its requested operation could complete")
+    );
+    assert_eq!(outcome.applied.len(), 1);
+    assert!(matches!(
+        outcome.applied[0].step.operation,
+        workspace::Operation::Ignore
+    ));
+    assert_eq!(
+        outcome.applied[0].displaced,
+        [PathBuf::from(filavim::paths::display_path(&destination))]
+    );
+    assert_eq!(outcome.displaced, outcome.applied[0].displaced);
+
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "source text");
+    assert!(!destination.exists());
+    assert_eq!(outcome.backups.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(outcome.backups[0].join("original")).unwrap(),
+        "destination text"
+    );
+
+    filavim::gui::services::reconcile_workspace(&mut documents, &outcome).unwrap();
+    assert_eq!(documents.find(&source), Some(source_id));
+    let recovered = &documents.get(destination_id).unwrap().buffer;
+    assert!(recovered.path.is_none() && recovered.dirty());
+    assert_eq!(recovered.text.to_string(), "destination text");
+}
+
 #[test]
 fn reconciliation_keeps_newer_text_but_still_maps_the_committed_resource_prefix() {
     let temp = support::tempdir();
@@ -668,9 +734,9 @@ fn server_apply_edit_rejection_and_stale_approval_reply_without_mutation() {
         );
         until(|| {
             s.poll(&mut d);
-            s.workspace_approval.is_some()
+            s.workspace_approval().is_some()
         });
-        let token = s.workspace_approval.as_ref().unwrap().token;
+        let token = s.workspace_approval().unwrap().token;
         if stale {
             d.editor.buffer.insert("new");
         }
@@ -715,10 +781,10 @@ fn client_action_and_duplicate_server_request_apply_once_and_remap_uris() {
     s.accept(&mut d);
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
     assert_eq!(d.editor.buffer.text.to_string(), "Ralue");
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     until(|| {
         s.poll(&mut d);
@@ -966,7 +1032,7 @@ fn real_rust_analyzer_create_module_resource_action() {
     let module = loop {
         s.poll(&mut d);
         s.update(&d);
-        if let Some(approval) = &s.workspace_approval {
+        if let Some(approval) = s.workspace_approval() {
             let token = approval.token;
             s.workspace_answer(&d, token, true);
         }
@@ -1198,9 +1264,9 @@ fn server_can_reuse_a_completed_request_id_and_partial_failures_report_the_index
     s.request(&d, Kind::Execute, Some(json!({"command":"mock.fix"})));
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, false);
     until(|| wire_response(&log).is_some());
     let created = temp.path().join("created");
@@ -1218,13 +1284,13 @@ fn server_can_reuse_a_completed_request_id_and_partial_failures_report_the_index
     s.request(&d, Kind::Execute, Some(json!({"command":"mock.fix"})));
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
     let original = std::fs::metadata(&kept).unwrap().permissions();
     let mut readonly = original.clone();
     readonly.set_readonly(true);
     std::fs::set_permissions(&kept, readonly).unwrap();
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     let responses = || {
         std::fs::read_to_string(&log)
@@ -1311,9 +1377,9 @@ fn deleting_the_last_file_can_execute_a_command_and_acknowledge_its_nested_edit(
     );
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     until(|| {
         s.poll(&mut d);
@@ -1399,9 +1465,9 @@ fn catalog_rename_reuses_the_running_process_during_asynchronous_path_resolution
     );
     until(|| {
         s.poll(&mut d);
-        s.workspace_approval.is_some()
+        s.workspace_approval().is_some()
     });
-    let token = s.workspace_approval.as_ref().unwrap().token;
+    let token = s.workspace_approval().unwrap().token;
     s.workspace_answer(&d, token, true);
     until(|| {
         s.poll(&mut d);

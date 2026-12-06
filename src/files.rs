@@ -31,17 +31,20 @@ pub fn open(path: &Path) -> Result<Rope> {
         Err(e) => Err(e).with_context(|| format!("Cannot open {}", path.display())),
     }
 }
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
+
 /// Persist a snapshot via a synced temporary file beside the destination.
 /// Existing symlinks are followed, permissions retained, and read-only targets
 /// rejected. This blocking operation does not update Buffer's saved-state identity.
 pub fn save(path: &Path, text: &Rope) -> Result<()> {
     save_impl(path, None, |file| text.write_to(file)).map(|_| ())
 }
+
 fn save_impl(
     path: &Path,
     expected: Option<&DiskState>,
@@ -53,6 +56,7 @@ fn save_impl(
     } else {
         path.into()
     };
+
     let metadata = match fs::metadata(&target) {
         Ok(m) => {
             if !m.is_file() {
@@ -81,7 +85,7 @@ fn save_impl(
     // On Windows this denies ordinary write handles during final verification
     // and replacement, but permits deletion so our atomic rename can succeed.
     // A path replacement by another process can still race; this is not CAS.
-    let _guard = if expected.is_some() {
+    let _destination_write_guard = if expected.is_some() {
         save_guard(path)?
     } else {
         None
@@ -106,6 +110,7 @@ fn save_impl(
         replace_temp(temp, &target, expected)
             .with_context(|| format!("Cannot replace {}", path.display()))?;
     }
+
     Ok(identity)
 }
 
@@ -115,19 +120,24 @@ pub fn find(text: &Rope, query: &str, start: usize) -> Option<usize> {
     if pattern.is_empty() {
         return None;
     }
+
+    // KMP fallback lengths let the scan resume across Rope chunks without backing up.
     let mut failure = vec![0; pattern.len()];
+
     for i in 1..pattern.len() {
-        let mut j = failure[i - 1];
-        while j > 0 && pattern[i] != pattern[j] {
-            j = failure[j - 1];
+        let mut prefix_len = failure[i - 1];
+        while prefix_len > 0 && pattern[i] != pattern[prefix_len] {
+            prefix_len = failure[prefix_len - 1];
         }
-        if pattern[i] == pattern[j] {
-            j += 1;
+        if pattern[i] == pattern[prefix_len] {
+            prefix_len += 1;
         }
-        failure[i] = j;
+        failure[i] = prefix_len;
     }
+
     let scan = |from: usize, to: usize| {
         let mut matched = 0;
+
         for (offset, c) in text.slice(from..to).chars().enumerate() {
             while matched > 0 && c != pattern[matched] {
                 matched = failure[matched - 1];
@@ -139,15 +149,14 @@ pub fn find(text: &Rope, query: &str, start: usize) -> Option<usize> {
                 return Some(from + offset + 1 - matched);
             }
         }
+
         None
     };
     let start = start.min(text.len_chars());
     scan(start, text.len_chars()).or_else(|| {
-        scan(
-            0,
-            (start + pattern.len().saturating_sub(1)).min(text.len_chars()),
-        )
-        .filter(|p| *p < start)
+        // Include matches that begin before the cursor and end after it.
+        let wrap_end = (start + pattern.len().saturating_sub(1)).min(text.len_chars());
+        scan(0, wrap_end).filter(|position| *position < start)
     })
 }
 
@@ -166,9 +175,11 @@ pub enum DiskState {
         created: Option<std::time::SystemTime>,
     },
 }
+
 pub fn disk_state(path: &Path) -> Result<DiskState> {
     disk_state_cancellable(path, || false)
 }
+
 pub(crate) fn disk_state_cancellable(path: &Path, cancel: impl Fn() -> bool) -> Result<DiskState> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -181,20 +192,24 @@ pub(crate) fn disk_state_cancellable(path: &Path, cancel: impl Fn() -> bool) -> 
     }
     let mut hash = Sha256::new();
     let mut bytes = [0; 65536];
+
     loop {
         if cancel() {
             bail!("Operation cancelled");
         }
-        let n = file.read(&mut bytes)?;
-        if n == 0 {
+        let bytes_read = file.read(&mut bytes)?;
+        if bytes_read == 0 {
             break;
         }
-        hash.update(&bytes[..n]);
+
+        hash.update(&bytes[..bytes_read]);
     }
+
     let after = file.metadata()?;
     if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
         bail!("File changed while being read; retry the operation");
     }
+
     Ok(DiskState::Present {
         identity: file_identity(&file)?,
         bytes: after.len(),
@@ -203,6 +218,7 @@ pub(crate) fn disk_state_cancellable(path: &Path, cancel: impl Fn() -> bool) -> 
         created: after.created().ok(),
     })
 }
+
 /// Resolve the parent through the filesystem, never by lexical removal of `..`.
 pub fn resolve_path(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
@@ -213,6 +229,7 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf> {
                 bail!("Cannot resolve destination symlink");
             }
             let name = path.file_name().context("Path has no filename")?;
+
             Ok(fs::canonicalize(parent(path))
                 .context("Cannot resolve parent directory")?
                 .join(name))
@@ -220,10 +237,11 @@ pub fn resolve_path(path: &Path) -> Result<PathBuf> {
         Err(e) => Err(e).context("Cannot resolve file path"),
     }
 }
+
 pub fn open_tracked(path: &Path) -> Result<(Rope, DiskState)> {
-    let before = disk_state(path)?;
+    let before = disk_state(path).context("Cannot establish disk baseline before opening")?;
     let text = open(path)?;
-    let after = disk_state(path)?;
+    let after = disk_state(path).context("Cannot verify disk baseline after reading")?;
     let snapshot_matches = match &after {
         DiskState::Missing => text.len_bytes() == 0,
         DiskState::Present { digest, .. } => *digest == text_digest(&text),
@@ -231,13 +249,17 @@ pub fn open_tracked(path: &Path) -> Result<(Rope, DiskState)> {
     if before != after || !snapshot_matches {
         bail!("File changed while opening; retry");
     }
+
     Ok((text, after))
 }
+
 pub fn save_checked(path: &Path, text: &Rope, expected: &DiskState) -> Result<DiskState> {
     verify_state(path, expected)?;
     let staged_identity = save_impl(path, Some(expected), |file| text.write_to(file))?;
-    let saved = disk_state(path)?;
+    let saved = disk_state(path)
+        .context("File was written but its new disk baseline could not be verified")?;
     let digest = text_digest(text);
+
     if !matches!(
         &saved,
         DiskState::Present { digest: actual, identity, .. }
@@ -245,6 +267,7 @@ pub fn save_checked(path: &Path, text: &Rope, expected: &DiskState) -> Result<Di
     ) {
         bail!("Destination changed immediately after saving; editor contents remain unsaved");
     }
+
     Ok(saved)
 }
 
@@ -255,10 +278,12 @@ fn text_digest(text: &Rope) -> [u8; 32] {
     }
     hash.finalize().into()
 }
+
 #[derive(Debug)]
 pub struct Conflict {
     pub actual: DiskState,
 }
+
 impl std::fmt::Display for Conflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
@@ -266,10 +291,13 @@ impl std::fmt::Display for Conflict {
         )
     }
 }
+
 impl std::error::Error for Conflict {}
+
 pub(crate) fn verify_state(path: &Path, expected: &DiskState) -> Result<()> {
     verify_state_cancellable(path, expected, || false)
 }
+
 pub(crate) fn verify_state_cancellable(
     path: &Path,
     expected: &DiskState,
@@ -279,6 +307,7 @@ pub(crate) fn verify_state_cancellable(
     if &actual != expected {
         return Err(Conflict { actual }.into());
     }
+
     Ok(())
 }
 
@@ -294,17 +323,20 @@ pub(crate) fn file_identity(file: &File) -> Result<Option<[u64; 2]>> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    Ok(Some([
-        u64::from(information.dwVolumeSerialNumber),
-        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
-    ]))
+
+    let volume = u64::from(information.dwVolumeSerialNumber);
+    let file_index =
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+    Ok(Some([volume, file_index]))
 }
+
 #[cfg(unix)]
 pub(crate) fn file_identity(file: &File) -> Result<Option<[u64; 2]>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok(Some([metadata.dev(), metadata.ino()]))
 }
+
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn file_identity(_: &File) -> Result<Option<[u64; 2]>> {
     Ok(None)
@@ -332,6 +364,7 @@ fn replace_temp(
     let destination = wide(target);
     let source = wide(&path);
     let old = wide(&backup);
+
     // All pointers live through this synchronous call. READ/DELETE target access
     // is compatible with save_guard. A backup protects ReplaceFile's documented
     // partial-failure cases; it is discarded only after checking the displaced file.
@@ -357,8 +390,10 @@ fn replace_temp(
             )
         });
     }
+
     if let Some(expected) = expected {
         let displaced = disk_state(&backup);
+
         if !displaced.as_ref().is_ok_and(|state| state == expected) {
             let backup = backup.keep()?;
             bail!(
@@ -367,11 +402,14 @@ fn replace_temp(
             );
         }
     }
+
     backup
         .close()
         .context("Saved, but could not remove verified backup")?;
+
     Ok(())
 }
+
 #[cfg(not(windows))]
 fn replace_temp(temp: tempfile::NamedTempFile, target: &Path, _: Option<&DiskState>) -> Result<()> {
     temp.persist(target).map_err(|e| e.error)?;
@@ -382,12 +420,14 @@ fn replace_temp(temp: tempfile::NamedTempFile, target: &Path, _: Option<&DiskSta
 pub(crate) fn save_guard(path: &Path) -> Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
     match fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path) {
         Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("Cannot protect destination while saving; another program may hold write access. Close that handle and retry"),
     }
 }
+
 #[cfg(not(windows))]
 pub(crate) fn save_guard(_: &Path) -> Result<Option<File>> {
     Ok(None)
@@ -419,6 +459,7 @@ fn disk_full_during_staging_preserves_the_original_and_cleans_partial_snapshot()
 #[cfg(all(test, windows))]
 mod sharing_tests {
     use super::*;
+
     #[test]
     fn guard_denies_writers_but_allows_atomic_replacement() {
         let directory = tempfile::tempdir().unwrap();
@@ -460,6 +501,7 @@ mod sharing_tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read_to_string(&backups[0]).unwrap(), "external");
     }
+
     #[test]
     fn failed_replace_retains_save_snapshot_and_original() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -481,13 +523,16 @@ mod sharing_tests {
         assert_eq!(fs::read_to_string(retained).unwrap(), "snapshot");
         drop(handle);
     }
+
     #[test]
     fn guarded_write_process_fixture() {
         let Some(path) = std::env::var_os("FILAVIM_GUARDED_FILE") else {
             return;
         };
+
         assert!(fs::OpenOptions::new().write(true).open(path).is_err());
     }
+
     #[test]
     fn guard_is_enforced_against_a_separate_process() {
         let directory = tempfile::tempdir().unwrap();
@@ -511,6 +556,7 @@ mod sharing_tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         drop(guard);
     }
+
     #[test]
     fn an_existing_writer_causes_a_safe_failed_save() {
         let directory = tempfile::tempdir().unwrap();

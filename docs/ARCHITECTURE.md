@@ -8,19 +8,12 @@ only the relevant flow. [AGENTS.md](../AGENTS.md) defines engineering convention
 ## Active application boundary
 
 [Cargo.toml](../Cargo.toml) is a single package, not a multi-crate workspace.
-Cargo disables automatic test and example discovery and the root build script.
-Use the manifest's explicit targets when locating coverage. In particular,
-`tests/ide.rs` and the terminal examples are historical sources.
-The default `native` feature enables GPUI **0.2.2** and image decoding. The
-`filavim` binary requires `native`; `gpui-tests`, `test-tools` and `perf` are opt-in.
+Cargo lists its supported tests explicitly. The default `native` feature enables GPUI **0.2.2** and image decoding. The
+`filavim` binary requires `native`; `gpui-tests`, `test-tools`, `perf` and `diagnostics` are opt-in.
 [src/lib.rs](../src/lib.rs) and [gui/mod.rs](../src/gui/mod.rs) define the active
 module graph. Several `gui` adapters compile without GPUI for headless testing.
 
-Historical terminal sources such as `app.rs`, `runtime.rs`, `ui.rs`, `terminal.rs`,
-`workspace_ui.rs`, `smear.rs`, `pixiedust.rs` and `font/` are **not declared by these
-native entry modules**. Their presence is not evidence of a migrated feature.
-The native application neither embeds a terminal nor invokes Neovim. Keep the
-original terminal worktree separate; do not revive old UI paths to fix native ones.
+The [pre-cleanup archive](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup) preserves the removed terminal sources, tests and guides. The terminal baseline is commit dbcfd3a. Native development starts in this tree.
 
 ```mermaid
 flowchart TD
@@ -49,7 +42,7 @@ flowchart TD
 | UI coordination | [gui/view.rs](../src/gui/view.rs), `EditorView`: routes focus/keys/commands, dispatches effects, owns service/explorer adapters and visible-row cache. The tool-manager overlay lives in `manager_view.rs`. [view/smoke.rs](../src/gui/view/smoke.rs) exercises the real handlers in explicit native smoke mode. |
 | Viewport/shaping | [gui/viewport.rs](../src/gui/viewport.rs), `VisibleLine`: clipped display strings and scalar/byte mapping. `EditorView::prepare` shapes visible rows and reuses compatible cached rows; `paint` draws geometry/decorations. |
 | Cursor | [gui/cursor.rs](../src/gui/cursor.rs) is time-based four-corner simulation; [cursor_view.rs](../src/gui/cursor_view.rs) owns GPUI scheduling/clipping. The root caches editor content separately from cursor frames. No particles. |
-| Language services | [gui/services.rs](../src/gui/services.rs), `Services`: document sync, server selection/runtime instances, pending requests, syntax snapshots, diagnostics and popup state. `update`, `poll`, `request`, `accept` are the main integration points. |
+| Language services | [gui/services.rs](../src/gui/services.rs) coordinates document updates, worker wakes and publication on the editor thread. The language-service module map below identifies the owners of each step. |
 | Completion | [gui/completion.rs](../src/gui/completion.rs), `Session`/`Source`: context lifetime, provider snapshots, matching, edit rebasing and application of the selected completion as one undo group. [completion_context.rs](../src/gui/completion_context.rs) provides conservative local TypeScript type keywords. |
 | Popup policy/chrome | [gui/popup.rs](../src/gui/popup.rs): headless placement and input routing. [floating.rs](../src/gui/floating.rs): shared GPUI styling/content helpers. The view owns focus, keyboard/mouse dispatch and popup rendering. |
 | Notifications | [gui/toast.rs](../src/gui/toast.rs): controlled-time, bounded lifetime/stack model. [toast_view.rs](../src/gui/toast_view.rs): native translucent overlay, independent entity and single owned animation timer. Services queues application notices; command feedback remains in Editor. |
@@ -75,6 +68,20 @@ shutdown even after ordinary events have been rejected.
 Document tabs, Git status and LSP preferences use `paths::path_key` for lexical
 lookup. File identity and write-conflict checks belong to `files.rs`.
 
+## Native editor maintenance map
+
+The native view uses one GPUI entity for input, worker callbacks and layout.
+Its [coordinator](../src/gui/view.rs) owns the wake subscription and orders search,
+recovery, deferred navigation, service updates and completion after editor changes.
+
+| Follow an interaction | Implementation |
+|---|---|
+| A key or platform text event arrives | [interaction.rs](../src/gui/view/interaction.rs) checks workspace restrictions, manager, prompt and confirmation before popup routing. Search shortcuts, marked text and snippet navigation have explicit places in that order. Committed and marked text reach the per-document Model through separate platform callbacks. |
+| A command schedules a file change | [commands.rs](../src/gui/view/commands.rs) dispatches application commands. [files.rs](../src/gui/view/files.rs) prepares the job, applies its result, and carries close or quit intent through conflict and recovery decisions. |
+| A popup changes selection | [overlays.rs](../src/gui/view/overlays.rs) owns mounted request identity, scroll handles and hit bounds. Services owns the selected row and resolves or accepts it. Mouse callbacks carry the request ID captured by their row. |
+| Scrolling, cursor placement or IME geometry looks wrong | [rendering.rs](../src/gui/view/rendering.rs) owns shaped rows and the content compatibility check. Prepaint positions reused rows before deriving the cursor target. Platform ranges and pointer hit tests use those same shaped lines. |
+| Change window chrome or layout | [layout.rs](../src/gui/view/layout.rs) composes the title bar, document tabs, explorer, canvases and status area. The cursor entity remains a sibling of the cached editor content. |
+
 ## Input, coordinates and rendering
 
 Key events enter `EditorView::key`, pass popup/focus routing, then the active
@@ -84,7 +91,7 @@ Model's text methods. User character typing reaches `Editor::type_character` and
 paths so pairing is not recursively applied. Do not add another Vim dispatcher.
 
 Buffer edits update revision, undo state, bounded edit history and display caches.
-`EditorView::changed` calls `Services::update`, advances automatic completion when
+`EditorView::reconcile_editor_state` calls `Services::update`, advances automatic completion when
 logical identity changes, and requests a GPUI update. Rendering consumes the real
 buffer through visible fragments, not a second document representation.
 
@@ -136,7 +143,7 @@ Dirty close/quit uses the existing confirmation flow; never bypass it to simplif
 
 ### Recovery snapshots
 
-`recovery.rs` owns a coalescing local snapshot worker. `EditorView::changed`
+`recovery.rs` owns a coalescing local snapshot worker. `EditorView::reconcile_editor_state`
 publishes changed Rope roots for active and inactive documents, and publishes
 removals after save or deliberate close/discard. A 750ms debounce is capped at
 two seconds during sustained typing. Each document snapshot is limited to 16 MiB
@@ -150,6 +157,14 @@ flushes pending cleanup before exit. TestWindow fixtures disable automatic acces
 to persistent recovery storage; storage tests use isolated temporary directories.
 
 ### LSP, completion and syntax
+
+| To investigate | Start here |
+|---|---|
+| A server starts, stops or sees an old URI | [servers.rs](../src/gui/services/servers.rs) selects and retires runtimes, rotates event collection, and owns the last URI and revision sent to each process. |
+| A popup arrives late or accepts the wrong candidate | [requests.rs](../src/gui/services/requests.rs) owns pending request identity, cancellation and publication. Follow `publish_provider_candidates` for session reuse and `publish_resolved_candidate` for selection identity. |
+| A response has incorrect rows or ranges | [responses.rs](../src/gui/services/responses.rs) converts wire payloads on one keyed worker. It returns the original request or diagnostic publication identity with the result. |
+| A diagnostic or highlight outlives its document | [analysis.rs](../src/gui/services/analysis.rs) validates diagnostic origin, revision and invalidation epoch, and pairs parser results with the latest requested generation. Rendering and navigation borrow the accepted snapshots. |
+| An edit awaits approval or its server disappears | [services/workspace.rs](../src/gui/services/workspace.rs) owns the approval, cancellation, progress and reply address. It rechecks the initiating instance before execution and delivery. Disk planning and execution belong to [lsp_workspace.rs](../src/lsp_workspace.rs). |
 
 `Services::update` resolves selected tools/project roots and lazily starts compatible
 server instances. The installer resolves executables; `lsp::Client` handles process
@@ -165,7 +180,7 @@ operations. Managed tools can be staged and probed in isolated temporary workspa
 
 Completion flow:
 
-1. `changed` / typed triggers / explicit invocation reach `automatic_completion`
+1. `reconcile_editor_state` / typed triggers / explicit invocation reach `automatic_completion`
    or `request_completion` after document reconciliation.
 2. A compatible `Session` persists across prefix edits. Existing sources filter
    immediately; contextual local TypeScript keywords can publish without an LSP.
@@ -189,6 +204,15 @@ Request routing belongs in Services, placement in `popup.rs`, styling in
 Syntax jobs/results carry document, revision and generation. Services validates all
 three, retains live-document state, and requests viewport projection of old spans
 while new parses run. Highlights use bytes; do not transform them as scalar ranges.
+
+### Ordered workspace edits
+
+| Maintenance question | Implementation |
+|---|---|
+| Which paths and text does the next change see? | [planning.rs](../src/lsp_workspace/planning.rs) captures the approval baseline once. Its `Simulation` moves the simulated filesystem, document snapshots and text-source mappings together. Edits within one protocol change use one snapshot. The next change sees the updated text. |
+| What makes an approved operation eligible to run? | [execution.rs](../src/lsp_workspace/execution.rs) rechecks every original observation before starting. For each step it checks immediate parent identities, acquires commit guards and verifies targets against simulated state and any baselines produced by earlier steps. [filesystem.rs](../src/lsp_workspace/filesystem.rs) implements component checks, identity comparisons, Windows sharing guards and platform-specific no-replace moves. |
+| What survives a failure or cancellation? | `Execution::retain_original` records a displaced original before rescanning its backup. `Execution::apply_step` records any irreversible part of a failed step alongside the completed prefix. A failed operation can therefore leave both a backup and an open buffer to recover. |
+| How does the editor use the result? | [lsp_workspace.rs](../src/lsp_workspace.rs) defines the ordered outcome and derives file notifications. [services/workspace.rs](../src/gui/services/workspace.rs) owns approval and replays displacements, renames and text edits into open documents before replying to the server. Text edits stay unsaved with one undo group per affected document. |
 
 ### Scheduling and shutdown
 
@@ -251,7 +275,7 @@ server. Confirm wallpaper remains visible through the panel and idle work stops.
 
 Use the ownership table to choose a file, search its responsible symbol and callers,
 then inspect the closest tests. For example, completion flicker starts at Session,
-`Services::publish_completion` and `EditorView::changed`/`accept_popup`; a misplaced
+`Services::publish_completion` and `EditorView::reconcile_editor_state`/`accept_popup`; a misplaced
 popup starts at `popup::place`/`assistance` and the view's caret geometry. A save
 race starts at `Request::Save`, `gui::io::apply` and document routing, not paint.
 

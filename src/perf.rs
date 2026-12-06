@@ -17,8 +17,10 @@ struct Recorder {
     max_depth: usize,
     counters: BTreeMap<&'static str, u64>,
 }
+
 #[cfg(feature = "perf")]
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
+
 #[cfg(feature = "perf")]
 fn recorder() -> &'static Mutex<Recorder> {
     RECORDER.get_or_init(Default::default)
@@ -28,6 +30,7 @@ pub struct Timer {
     #[cfg(feature = "perf")]
     at: Instant,
 }
+
 impl Timer {
     #[inline]
     pub fn start() -> Self {
@@ -36,6 +39,7 @@ impl Timer {
             at: Instant::now(),
         }
     }
+
     #[inline]
     pub fn finish(self, stage: &'static str) {
         #[cfg(feature = "perf")]
@@ -44,6 +48,7 @@ impl Timer {
         let _ = stage;
     }
 }
+
 #[cfg(feature = "perf")]
 pub fn record(stage: &'static str, duration: Duration) {
     let mut r = recorder().lock().unwrap();
@@ -52,6 +57,7 @@ pub fn record(stage: &'static str, duration: Duration) {
         samples.push(duration.as_nanos().min(u64::MAX as u128) as u64);
     }
 }
+
 #[cfg(feature = "perf")]
 pub fn trace(stage: &'static str, identity: String) {
     let mut r = recorder().lock().unwrap();
@@ -59,6 +65,7 @@ pub fn trace(stage: &'static str, identity: String) {
         r.trace.push((stage, identity, Instant::now()));
     }
 }
+
 #[cfg(feature = "perf")]
 pub fn enqueued() -> Instant {
     let at = Instant::now();
@@ -67,17 +74,20 @@ pub fn enqueued() -> Instant {
     r.max_depth = r.max_depth.max(r.depth);
     at
 }
+
 #[cfg(feature = "perf")]
 pub fn dispatched(at: Instant) {
     record("input_queue", at.elapsed());
     let mut r = recorder().lock().unwrap();
     r.depth = r.depth.saturating_sub(1);
 }
+
 #[cfg(feature = "perf")]
 pub fn completed(at: Instant) {
     record("input_to_action", at.elapsed());
     recorder().lock().unwrap().waiting.push(at);
 }
+
 #[cfg(feature = "perf")]
 pub fn frame_completed() {
     let waiting = std::mem::take(&mut recorder().lock().unwrap().waiting);
@@ -85,10 +95,12 @@ pub fn frame_completed() {
         record("input_to_frame", at.elapsed());
     }
 }
+
 #[cfg(feature = "perf")]
 pub fn reset() {
     *recorder().lock().unwrap() = Recorder::default();
 }
+
 #[cfg(feature = "perf")]
 pub fn report() -> String {
     let r = recorder().lock().unwrap();
@@ -104,21 +116,26 @@ pub fn report() -> String {
         if samples.is_empty() {
             continue;
         }
+
         let mut samples = samples.clone();
         samples.sort_unstable();
-        let p =
-            |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1] as f64 / 1000.;
+        let percentile_us = |percent: usize| {
+            let rank = (samples.len() * percent).div_ceil(100);
+            samples[rank - 1] as f64 / 1000.
+        };
         text.push_str(&format!(
             "{name}: n={} p50_us={:.2} p95_us={:.2} p99_us={:.2} max_us={:.2}\n",
             samples.len(),
-            p(50),
-            p(95),
-            p(99),
-            p(100)
+            percentile_us(50),
+            percentile_us(95),
+            percentile_us(99),
+            percentile_us(100)
         ));
     }
+
     text
 }
+
 #[cfg(feature = "perf")]
 pub fn samples(stage: &'static str) -> Vec<u64> {
     recorder()
@@ -129,6 +146,7 @@ pub fn samples(stage: &'static str) -> Vec<u64> {
         .cloned()
         .unwrap_or_default()
 }
+
 #[cfg(feature = "perf")]
 pub fn traces() -> Vec<(&'static str, String, Instant)> {
     recorder().lock().unwrap().trace.clone()

@@ -3,7 +3,7 @@
 //! [`editor`] owns logical editing state; [`gui`] adapts it to GPUI without a
 //! second text buffer. Native rendering is gated by the `native` feature, while
 //! document, viewport, and service logic remains available to headless tests.
-//! See `docs/ARCHITECTURE.md` for the active module graph and legacy-source boundary.
+//! See `docs/ARCHITECTURE.md` for the active module graph and subsystem boundaries.
 pub mod appearance;
 pub mod background;
 pub mod buffer;

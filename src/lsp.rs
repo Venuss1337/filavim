@@ -6,6 +6,7 @@
 //! protocol state cannot silently continue after dropping a message.
 #[path = "lsp_workspace.rs"]
 pub mod workspace;
+
 pub use crate::paths::path_key;
 use anyhow::{Context, Result, anyhow, bail};
 use lsp_types::{Position, Range, TextEdit};
@@ -34,6 +35,7 @@ pub struct ServerConfig {
     pub initialization_options: Value,
     pub settings: Value,
 }
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -47,6 +49,7 @@ impl Default for ServerConfig {
         }
     }
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -56,6 +59,7 @@ pub struct Config {
     pub timeout_ms: u64,
     pub servers: Vec<ServerConfig>,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -103,6 +107,7 @@ impl Default for Config {
         }
     }
 }
+
 pub fn language(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()? {
         "rs" => Some("rust"),
@@ -119,16 +124,19 @@ pub fn language(path: &Path) -> Option<&'static str> {
         _ => None,
     }
 }
+
 pub fn uri(path: &Path) -> Result<String> {
     url::Url::from_file_path(Path::new(&crate::paths::display_path(path)))
         .map(|u| u.to_string())
         .map_err(|_| anyhow!("Not an absolute file path"))
 }
+
 pub fn path(uri: &str) -> Result<PathBuf> {
     url::Url::parse(uri)?
         .to_file_path()
         .map_err(|_| anyhow!("Only local file URIs are supported"))
 }
+
 /// Position units negotiated with the language server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
@@ -185,6 +193,7 @@ pub fn offset(text: &Rope, p: Position, encoding: Encoding) -> Result<usize> {
         .context("LSP position splits a code point or exceeds line")
 }
 
+/// Convert edits against one snapshot into disjoint scalar ranges, rightmost first.
 pub fn ranges(
     text: &Rope,
     edits: &[TextEdit],
@@ -193,26 +202,32 @@ pub fn ranges(
     let mut result = edits
         .iter()
         .map(|e| {
-            let a = offset(text, e.range.start, encoding)?;
-            let b = offset(text, e.range.end, encoding)?;
-            if a > b {
+            let start = offset(text, e.range.start, encoding)?;
+            let end = offset(text, e.range.end, encoding)?;
+            if start > end {
                 bail!("Reversed text edit")
             };
-            Ok((a..b, e.new_text.clone()))
+            Ok((start..end, e.new_text.clone()))
         })
         .collect::<Result<Vec<_>>>()?;
     result.sort_by_key(|(r, _)| (r.start, r.end));
+
     for pair in result.windows(2) {
-        if pair[0].0.end > pair[1].0.start || pair[0].0.start == pair[1].0.start {
+        let (previous, next) = (&pair[0].0, &pair[1].0);
+        if previous.end > next.start || previous.start == next.start {
             bail!("Overlapping/ambiguous LSP edits")
         }
     }
+
     result.reverse();
+
     Ok(result)
 }
+
 pub fn read_message(reader: &mut impl BufRead) -> Result<Value> {
     let mut length = None;
     let mut total = 0;
+
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
@@ -232,6 +247,7 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Value> {
             length = Some(value.trim().parse::<usize>()?);
         }
     }
+
     let length = length.context("Missing Content-Length")?;
     if length > 16 * 1024 * 1024 {
         bail!("Oversized LSP message")
@@ -243,8 +259,10 @@ pub fn read_message(reader: &mut impl BufRead) -> Result<Value> {
     let parse = crate::perf::Timer::start();
     let value = serde_json::from_slice(&bytes)?;
     parse.finish("lsp_json_parse");
+
     Ok(value)
 }
+
 pub fn write_message(writer: &mut impl Write, message: &Value) -> Result<()> {
     let bytes = serde_json::to_vec(message)?;
     write!(writer, "Content-Length: {}\r\n\r\n", bytes.len())?;
@@ -252,6 +270,7 @@ pub fn write_message(writer: &mut impl Write, message: &Value) -> Result<()> {
     writer.flush()?;
     Ok(())
 }
+
 pub enum Event {
     Ready {
         capabilities: Value,
@@ -273,6 +292,7 @@ pub enum Event {
     },
     Stopped(String),
 }
+
 enum Input {
     Send(Value),
     Saved(String, Option<Rope>),
@@ -283,8 +303,10 @@ enum Input {
     Stop,
     Overloaded,
 }
+
 const QUEUE_DEPTH: usize = 256;
 const QUEUE_BYTES: usize = 32 * 1024 * 1024;
+
 struct DocumentUpdate {
     uri: String,
     language: String,
@@ -295,6 +317,7 @@ struct DocumentUpdate {
     text_capacity: usize,
     change_capacity: usize,
 }
+
 impl Input {
     fn queued_bytes(&self) -> usize {
         match self {
@@ -310,9 +333,11 @@ impl Input {
         }
     }
 }
+
 type DocumentSlot = std::sync::Arc<std::sync::Mutex<Option<DocumentUpdate>>>;
 type DocumentSlots =
     std::sync::Mutex<BTreeMap<String, std::sync::Weak<std::sync::Mutex<Option<DocumentUpdate>>>>>;
+
 /// Nonblocking UI-facing handle to one external server and its transport workers.
 /// Construction starts asynchronous initialization; wait for `Event::Ready` before
 /// capability-dependent requests. Shutdown is requested without joining the UI thread.
@@ -326,9 +351,12 @@ pub struct Client {
     documents: DocumentSlots,
     stderr: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
 }
+
 type SharedLog = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>;
 type SharedProcess = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
+
 struct Events(crate::queue::Sender<Event>);
+
 impl Events {
     fn send(&self, event: Event) -> Result<(), Box<mpsc::SendError<Event>>> {
         let bytes = match &event {
@@ -347,6 +375,7 @@ impl Events {
         result.map_err(Box::new)
     }
 }
+
 impl Client {
     pub fn start(config: ServerConfig, root: PathBuf, timeout: Duration) -> Self {
         let (tx, rx) = crate::queue::bounded(QUEUE_DEPTH, QUEUE_BYTES, Some(|| Input::Overloaded));
@@ -372,6 +401,7 @@ impl Client {
             ) {
                 let _ = events_tx.send_terminal(Event::Stopped(format!("{e:#}")));
             }
+
             done.store(true, std::sync::atomic::Ordering::Release);
             crate::background::wake();
         });
@@ -386,6 +416,7 @@ impl Client {
             stderr,
         }
     }
+
     pub fn stderr(&self) -> String {
         let bytes: Vec<_> = self.stderr.lock().unwrap().iter().copied().collect();
         String::from_utf8_lossy(&bytes)
@@ -393,18 +424,22 @@ impl Client {
             .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
             .collect()
     }
+
     pub fn saved(&self, uri: String, text: Option<Rope>) {
         self.seal_documents();
         let bytes = uri.len() + text.as_ref().map_or(0, |t| t.len_bytes());
         let _ = self.tx.send_sized(Input::Saved(uri, text), bytes);
     }
+
     pub fn notify(&self, method: &str, params: Value) {
         self.seal_documents();
         self.send_json(json!({"jsonrpc":"2.0","method":method,"params":params}));
     }
+
     pub fn document(&self, uri: String, language: String, version: u64, text: Rope, open: bool) {
         self.document_changes(uri, language, version, text, open, None);
     }
+
     pub fn document_changes(
         &self,
         uri: String,
@@ -415,6 +450,8 @@ impl Client {
         changes: Option<(u64, Vec<crate::buffer::TextChange>)>,
     ) {
         let mut slots = self.documents.lock().unwrap();
+
+        // Reuse a queued edit only within its admitted byte budget. An open is a barrier.
         if let Some(slot) = slots.get(&uri).and_then(std::sync::Weak::upgrade)
             && let Some(previous) = slot.lock().unwrap().as_mut()
             && !previous.open
@@ -424,9 +461,11 @@ impl Client {
             if version <= previous.version {
                 return;
             }
+
             previous.changes = match (previous.changes.take(), changes) {
                 (Some((base, mut edits)), Some((from, next))) if from == previous.version => {
                     edits.extend(next);
+
                     if edits.len() <= 256
                         && edits.iter().map(|e| e.text.len()).sum::<usize>()
                             <= previous.change_capacity
@@ -440,9 +479,9 @@ impl Client {
             };
             previous.version = version;
             previous.text = text;
-            previous.open |= open;
             return;
         }
+
         slots.retain(|_, slot| slot.strong_count() > 0);
         let text_capacity = text.len_bytes().max(4096).next_power_of_two();
         let change_capacity = changes
@@ -467,11 +506,13 @@ impl Client {
         let bytes = input.queued_bytes();
         let _ = self.tx.send_sized(input, bytes);
     }
+
     // Requests/notifications are ordering barriers: edits after one must never be
     // folded into a document update queued before it.
     fn seal_documents(&self) {
         self.documents.lock().unwrap().clear();
     }
+
     pub fn request(&self, id: u64, method: &str, params: Value) {
         self.seal_documents();
         let bytes = value_volume(&params) + method.len() + 64;
@@ -483,30 +524,37 @@ impl Client {
             bytes,
         );
     }
+
     pub fn cancel(&self, id: u64) {
         self.seal_documents();
         let _ = self.tx.send(Input::Cancel(id));
     }
+
     pub fn respond(&self, id: Value, result: Value) {
         self.seal_documents();
         self.send_json(json!({"jsonrpc":"2.0","id":id,"result":result}));
     }
+
     pub fn respond_error(&self, id: Value, code: i64, message: &str) {
         self.seal_documents();
         self.send_json(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}));
     }
+
     fn send_json(&self, value: Value) {
         let bytes = value_volume(&value);
         let _ = self.tx.send_sized(Input::Send(value), bytes);
     }
+
     pub fn shutdown(&self) {
         self.seal_documents();
         let _ = self.tx.send(Input::Stop);
+
         if !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
             let process = self.process.clone();
             let stopped = self.stopped.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(800));
+
                 if !stopped.load(std::sync::atomic::Ordering::Acquire)
                     && let Some(child) = process.lock().unwrap().as_mut()
                 {
@@ -516,17 +564,21 @@ impl Client {
         }
     }
 }
+
 impl Drop for Client {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
+
 struct Process(SharedProcess);
+
 impl Process {
     fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         self.0.lock().unwrap().as_mut().unwrap().try_wait()
     }
 }
+
 impl Drop for Process {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.lock().unwrap().take() {
@@ -535,6 +587,128 @@ impl Drop for Process {
         }
     }
 }
+
+fn initialize_request(root: &std::path::Path, root_uri: &str, config: &ServerConfig) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "processId": std::process::id(),
+            "clientInfo": {"name": "Filavim", "version": env!("CARGO_PKG_VERSION")},
+            "rootUri": root_uri,
+            "workspaceFolders": [{
+                "uri": root_uri,
+                "name": root.file_name().unwrap_or_default().to_string_lossy()
+            }],
+            "capabilities": {
+                "general": {
+                    "positionEncodings": ["utf-16", "utf-8", "utf-32"]
+                },
+                "workspace": {
+                    "configuration": true,
+                    "applyEdit": true,
+                    "fileOperations": {
+                        "dynamicRegistration": false,
+                        "didCreate": true,
+                        "didRename": true,
+                        "didDelete": true
+                    },
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"],
+                        "failureHandling": "abort",
+                        "changeAnnotationSupport": {
+                            "groupsOnLabel": false
+                        }
+                    }
+                },
+                "textDocument": {
+                    "completion": {
+                        "contextSupport": true,
+                        "completionList": {
+                            "itemDefaults": ["commitCharacters", "editRange", "insertTextFormat", "data"]
+                        },
+                        "completionItem": {
+                            "snippetSupport": true,
+                            "commitCharactersSupport": true,
+                            "preselectSupport": true,
+                            "insertReplaceSupport": true,
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "resolveSupport": {
+                                "properties": ["detail", "documentation", "additionalTextEdits"]
+                            }
+                        }
+                    },
+                    "signatureHelp": {
+                        "contextSupport": true,
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "activeParameterSupport": true,
+                            "parameterInformation": {
+                                "labelOffsetSupport": true
+                            }
+                        }
+                    },
+                    "hover": {
+                        "contentFormat": ["markdown", "plaintext"]
+                    },
+                    "publishDiagnostics": {
+                        "versionSupport": true
+                    },
+                    "codeAction": {
+                        "dataSupport": true,
+                        "resolveSupport": {
+                            "properties": ["edit", "command"]
+                        },
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["quickfix", "refactor", "source.organizeImports"]
+                            }
+                        }
+                    }
+                }
+            },
+            "initializationOptions": config.initialization_options
+        }
+    })
+}
+
+/// Give the server time to acknowledge shutdown and exit before Process drops the child.
+fn shutdown_server(
+    writer: &mut impl Write,
+    rx: &crate::queue::Receiver<Input>,
+    child: &Process,
+) -> Result<()> {
+    const SHUTDOWN_ID: u64 = 9_007_199_254_740_991;
+    write_message(
+        writer,
+        &json!({"jsonrpc":"2.0","id":SHUTDOWN_ID,"method":"shutdown","params":null}),
+    )?;
+    let until = Instant::now() + Duration::from_millis(500);
+
+    while Instant::now() < until {
+        if let Ok(Input::Wire(Ok(v))) = rx.recv_timeout(Duration::from_millis(20))
+            && v["id"].as_u64() == Some(SHUTDOWN_ID)
+        {
+            break;
+        }
+    }
+
+    write_message(writer, &json!({"jsonrpc":"2.0","method":"exit"}))?;
+    let until = Instant::now() + Duration::from_millis(200);
+
+    while Instant::now() < until {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    Ok(())
+}
+
 fn serve(
     config: ServerConfig,
     root: PathBuf,
@@ -569,10 +743,12 @@ fn serve(
     thread::spawn(move || {
         use std::io::Read;
         let mut chunk = [0; 4096];
+
         while let Ok(n) = stderr.read(&mut chunk) {
             if n == 0 {
                 break;
             }
+
             let mut log = log.lock().unwrap();
             let remove = (log.len() + n).saturating_sub(32 * 1024);
             log.drain(..remove);
@@ -581,6 +757,7 @@ fn serve(
     });
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
+
         loop {
             #[cfg(feature = "perf")]
             crate::perf::trace("lsp_read_started", String::new());
@@ -601,16 +778,14 @@ fn serve(
         }
     });
     let root_uri = uri(&root)?;
-    write_message(
-        &mut stdin,
-        &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"processId":std::process::id(),"clientInfo":{"name":"Filavim","version":env!("CARGO_PKG_VERSION")},"rootUri":root_uri,"workspaceFolders":[{"uri":root_uri,"name":root.file_name().unwrap_or_default().to_string_lossy()}],"capabilities":{"general":{"positionEncodings":["utf-16","utf-8","utf-32"]},"workspace":{"configuration":true,"applyEdit":true,"fileOperations":{"dynamicRegistration":false,"didCreate":true,"didRename":true,"didDelete":true},"workspaceEdit":{"documentChanges":true,"resourceOperations":["create","rename","delete"],"failureHandling":"abort","changeAnnotationSupport":{"groupsOnLabel":false}}},"textDocument":{"completion":{"contextSupport":true,"completionList":{"itemDefaults":["commitCharacters","editRange","insertTextFormat","data"]},"completionItem":{"snippetSupport":true,"commitCharactersSupport":true,"preselectSupport":true,"insertReplaceSupport":true,"documentationFormat":["markdown","plaintext"],"resolveSupport":{"properties":["detail","documentation","additionalTextEdits"]}}},"signatureHelp":{"contextSupport":true,"signatureInformation":{"documentationFormat":["markdown","plaintext"],"activeParameterSupport":true,"parameterInformation":{"labelOffsetSupport":true}}},"hover":{"contentFormat":["markdown","plaintext"]},"publishDiagnostics":{"versionSupport":true},"codeAction":{"dataSupport":true,"resolveSupport":{"properties":["edit","command"]},"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","source.organizeImports"]}}}}},"initializationOptions":config.initialization_options}}),
-    )?;
+    write_message(&mut stdin, &initialize_request(&root, &root_uri, &config))?;
     let mut initialized = false;
     let mut sync = DocumentSync::default();
     let init_deadline = Instant::now() + timeout;
     let mut queued = Vec::new();
     let mut queued_bytes = 0usize;
     let mut pending = BTreeMap::new();
+
     loop {
         anyhow::ensure!(
             !rx.overflowed() && !events.0.overflowed(),
@@ -627,6 +802,7 @@ fn serve(
         } else {
             init_deadline.saturating_duration_since(now)
         };
+
         let input = match rx.recv_timeout(wait) {
             Ok(i) => Some(i),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -637,18 +813,14 @@ fn serve(
             bail!("Language server initialization timed out")
         }
         if !initialized
-            && matches!(
-                input,
-                Some(
-                    Input::Send(_)
-                        | Input::Saved(..)
-                        | Input::Document(_)
-                        | Input::Request(..)
-                        | Input::Cancel(_)
-                )
-            )
+            && let Some(
+                input @ (Input::Send(_)
+                | Input::Saved(..)
+                | Input::Document(_)
+                | Input::Request(..)
+                | Input::Cancel(_)),
+            ) = input
         {
-            let input = input.unwrap();
             queued_bytes = queued_bytes.saturating_add(input.queued_bytes());
             anyhow::ensure!(
                 queued.len() < QUEUE_DEPTH && queued_bytes <= QUEUE_BYTES,
@@ -657,30 +829,12 @@ fn serve(
             queued.push(input);
             continue;
         }
+
         match input {
             Some(Input::Overloaded) => bail!("Language server input queue overloaded"),
             Some(Input::Stop) => {
                 if initialized {
-                    write_message(
-                        &mut stdin,
-                        &json!({"jsonrpc":"2.0","id":9_007_199_254_740_991_u64,"method":"shutdown","params":null}),
-                    )?;
-                    let until = Instant::now() + Duration::from_millis(500);
-                    while Instant::now() < until {
-                        if let Ok(Input::Wire(Ok(v))) = rx.recv_timeout(Duration::from_millis(20))
-                            && v["id"].as_u64() == Some(9_007_199_254_740_991)
-                        {
-                            break;
-                        }
-                    }
-                    write_message(&mut stdin, &json!({"jsonrpc":"2.0","method":"exit"}))?;
-                    let until = Instant::now() + Duration::from_millis(200);
-                    while Instant::now() < until {
-                        if child.try_wait()?.is_some() {
-                            return Ok(());
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    shutdown_server(&mut stdin, &rx, &child)?;
                 }
                 return Ok(());
             }
@@ -724,6 +878,7 @@ fn serve(
                             "window/workDoneProgress/create" => Some(Value::Null),
                             _ => None,
                         };
+
                         if let Some(result) = result {
                             write_message(
                                 &mut stdin,
@@ -764,6 +919,7 @@ fn serve(
                         capabilities,
                         encoding,
                     });
+
                     for input in queued.drain(..) {
                         match input {
                             Input::Send(v) => sync.send(&mut stdin, &v)?,
@@ -802,11 +958,13 @@ fn serve(
             }
             None => {}
         }
+
         let expired = pending
             .iter()
             .filter(|(_, d)| **d <= Instant::now())
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
+
         for id in expired {
             pending.remove(&id);
             write_message(
@@ -821,12 +979,14 @@ fn serve(
         }
     }
 }
+
 #[derive(Default)]
 struct DocumentSync {
     encoding: Encoding,
     incremental: bool,
-    documents: BTreeMap<String, (u64, Rope)>,
+    documents: BTreeMap<String, Snapshot>,
 }
+
 impl DocumentSync {
     fn send(&mut self, writer: &mut impl Write, value: &Value) -> Result<()> {
         if value["method"] == "textDocument/didClose"
@@ -834,9 +994,11 @@ impl DocumentSync {
         {
             self.documents.remove(uri);
         }
+
         write_message(writer, value)
     }
 }
+
 fn saved_notification(uri: String, text: Option<Rope>) -> Value {
     let mut params = json!({"textDocument":{"uri":uri}});
     if let Some(text) = text {
@@ -844,6 +1006,7 @@ fn saved_notification(uri: String, text: Option<Rope>) -> Value {
     }
     json!({"jsonrpc":"2.0","method":"textDocument/didSave","params":params})
 }
+
 fn write_document(
     writer: &mut impl Write,
     update: DocumentUpdate,
@@ -858,14 +1021,16 @@ fn write_document(
         changes,
         ..
     } = update;
+
     if !open
         && sync
             .documents
             .get(&uri)
-            .is_some_and(|(old, _)| *old >= version)
+            .is_some_and(|sent| sent.revision >= version)
     {
         return Ok(());
     }
+
     #[cfg(feature = "perf")]
     crate::perf::trace("lsp_sync_serializing", format!("{uri}@{version}"));
     let (method, params) = if open {
@@ -876,7 +1041,10 @@ fn write_document(
     } else {
         let incremental = changes.filter(|(base, edits)| {
             sync.incremental
-                && sync.documents.get(&uri).is_some_and(|(old, _)| old == base)
+                && sync
+                    .documents
+                    .get(&uri)
+                    .is_some_and(|sent| sent.revision == *base)
                 && edits.last().is_some_and(|e| e.revision == version)
         });
         let content = if let Some((_, edits)) = incremental {
@@ -891,36 +1059,49 @@ fn write_document(
                 .collect::<Vec<_>>()
         } else {
             let mut change = json!({"text":text.to_string()});
+
             if sync.incremental
-                && let Some((_, before)) = sync.documents.get(&uri)
+                && let Some(sent) = sync.documents.get(&uri)
             {
                 change["range"] = json!(selection_range(
-                    before,
-                    0..before.len_chars(),
+                    &sent.text,
+                    0..sent.text.len_chars(),
                     sync.encoding
                 ));
             }
+
             vec![change]
         };
+
         (
             "textDocument/didChange",
             json!({"textDocument":{"uri":uri,"version":version},"contentChanges":content}),
         )
     };
+
     write_message(
         writer,
         &json!({"jsonrpc":"2.0","method":method,"params":params}),
     )?;
     #[cfg(feature = "perf")]
     crate::perf::trace("lsp_sync_written", format!("{uri}@{version}"));
-    sync.documents.insert(uri, (version, text));
+    sync.documents.insert(
+        uri,
+        Snapshot {
+            revision: version,
+            text,
+        },
+    );
+
     Ok(())
 }
+
 #[derive(Clone)]
 pub struct Snapshot {
     pub text: Rope,
     pub revision: u64,
 }
+
 pub struct PlannedDocument {
     pub path: PathBuf,
     pub disk_state: Option<crate::files::DiskState>,
@@ -928,6 +1109,7 @@ pub struct PlannedDocument {
     pub revision: Option<u64>,
     pub edits: Vec<(std::ops::Range<usize>, String)>,
 }
+
 pub(crate) fn validate_workspace_edit(edit: &Value) -> Result<()> {
     anyhow::ensure!(edit.is_object(), "WorkspaceEdit must be an object");
     anyhow::ensure!(
@@ -940,6 +1122,7 @@ pub(crate) fn validate_workspace_edit(edit: &Value) -> Result<()> {
             && edit.get("changeAnnotations").is_none_or(Value::is_object),
         "Invalid WorkspaceEdit changes, documentChanges, or changeAnnotations"
     );
+
     Ok(())
 }
 
@@ -952,6 +1135,7 @@ fn unannotated_text_edits(items: &Value, annotations: &Value) -> Result<Vec<Text
         confirmations.is_empty(),
         "Workspace edit requires explicit annotation approval; no edits applied"
     );
+
     Ok(serde_json::from_value(items.clone())?)
 }
 
@@ -965,29 +1149,12 @@ pub fn plan_edit(
     encoding: Encoding,
 ) -> Result<Vec<PlannedDocument>> {
     validate_workspace_edit(edit)?;
-    let mut groups: BTreeMap<String, (Option<u64>, Vec<TextEdit>)> = BTreeMap::new();
-    if let Some(changes) = edit["changes"].as_object() {
-        for (uri, edits) in changes {
-            groups.insert(
-                uri.clone(),
-                (
-                    None,
-                    unannotated_text_edits(edits, &edit["changeAnnotations"])?,
-                ),
-            );
-        }
-    }
+
     if let Some(changes) = edit["documentChanges"].as_array() {
         // Each TextDocumentEdit is evaluated against the result of earlier edits.
         // Collapse only after evaluating the protocol-defined sequence.
-        type WorkingText = (
-            PathBuf,
-            Rope,
-            Rope,
-            Option<u64>,
-            Option<crate::files::DiskState>,
-        );
-        let mut working: BTreeMap<String, WorkingText> = BTreeMap::new();
+        let mut working: BTreeMap<String, (PlannedDocument, Rope)> = BTreeMap::new();
+
         for change in changes {
             anyhow::ensure!(
                 change.get("kind").is_none(),
@@ -998,90 +1165,92 @@ pub fn plan_edit(
                 .context("Missing document URI")?;
             let target = path(uri)?;
             let key = path_key(&target);
-            if !working.contains_key(&key) {
-                let (before, revision, baseline) = if let Some(snapshot) = snapshots.get(&key) {
-                    (snapshot.text.clone(), Some(snapshot.revision), None)
-                } else {
-                    let (text, baseline) = crate::files::open_tracked(&target)?;
-                    anyhow::ensure!(
-                        baseline != crate::files::DiskState::Missing,
-                        "Workspace edit target does not exist"
-                    );
-                    (text, None, Some(baseline))
-                };
-                working.insert(
-                    key.clone(),
-                    (target, before.clone(), before, revision, baseline),
-                );
-            }
-            let (_, _, text, revision, _) = working.get_mut(&key).unwrap();
+            let (document, text) = match working.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let document = snapshot_for_edit(target, snapshots.get(entry.key()))?;
+                    let text = document.before.clone();
+                    entry.insert((document, text))
+                }
+            };
+
             if !change["textDocument"]["version"].is_null() {
                 let version = change["textDocument"]["version"]
                     .as_u64()
                     .context("Invalid document version")?;
                 anyhow::ensure!(
-                    *revision == Some(version),
+                    document.revision == Some(version),
                     "Stale or unopened document version"
                 );
             }
+
             let edits = unannotated_text_edits(&change["edits"], &edit["changeAnnotations"])?;
             for (range, replacement) in ranges(text, &edits, encoding)? {
                 text.remove(range.clone());
                 text.insert(range.start, &replacement);
             }
         }
+
         return Ok(working
             .into_values()
-            .map(|(path, before, text, revision, disk_state)| {
-                let edits = if text == before {
-                    Vec::new()
-                } else {
-                    vec![(0..before.len_chars(), text.to_string())]
-                };
-                PlannedDocument {
-                    path,
-                    before,
-                    revision,
-                    disk_state,
-                    edits,
+            .map(|(mut document, text)| {
+                if text != document.before {
+                    document
+                        .edits
+                        .push((0..document.before.len_chars(), text.to_string()));
                 }
+
+                document
             })
             .collect());
     }
-    let mut plan = Vec::new();
-    for (uri, (version, edits)) in groups {
-        let path = path(&uri)?;
-        let snapshot = snapshots.get(&path_key(&path));
-        if let (Some(expected), Some(snapshot)) = (version, snapshot)
-            && expected != snapshot.revision
-        {
-            bail!("Stale document version")
+
+    // Decode all changes before opening any files so malformed edits fail first.
+    let mut groups = BTreeMap::new();
+
+    if let Some(changes) = edit["changes"].as_object() {
+        for (uri, edits) in changes {
+            groups.insert(
+                uri,
+                unannotated_text_edits(edits, &edit["changeAnnotations"])?,
+            );
         }
-        if version.is_some() && snapshot.is_none() {
-            bail!("Versioned edit for unopened document")
-        }
-        let (before, disk_state) = match snapshot {
-            Some(s) => (s.text.clone(), None),
-            None => {
-                let (text, state) = crate::files::open_tracked(&path)?;
-                anyhow::ensure!(
-                    state != crate::files::DiskState::Missing,
-                    "Workspace edit target does not exist"
-                );
-                (text, Some(state))
-            }
-        };
-        let edits = ranges(&before, &edits, encoding)?;
-        plan.push(PlannedDocument {
-            path,
-            disk_state,
-            before,
-            revision: snapshot.map(|s| s.revision),
-            edits,
-        });
     }
+
+    let mut plan = Vec::new();
+
+    for (uri, edits) in groups {
+        let path = path(uri)?;
+        let snapshot = snapshots.get(&path_key(&path));
+        let mut document = snapshot_for_edit(path, snapshot)?;
+        document.edits = ranges(&document.before, &edits, encoding)?;
+        plan.push(document);
+    }
+
     Ok(plan)
 }
+
+fn snapshot_for_edit(path: PathBuf, open: Option<&Snapshot>) -> Result<PlannedDocument> {
+    let (before, revision, disk_state) = if let Some(snapshot) = open {
+        (snapshot.text.clone(), Some(snapshot.revision), None)
+    } else {
+        let (text, baseline) = crate::files::open_tracked(&path)?;
+        anyhow::ensure!(
+            baseline != crate::files::DiskState::Missing,
+            "Workspace edit target does not exist"
+        );
+        (text, None, Some(baseline))
+    };
+
+    Ok(PlannedDocument {
+        path,
+        before,
+        revision,
+        disk_state,
+        edits: Vec::new(),
+    })
+}
+
 /// Return requested configuration sections in order. Unknown sections are null.
 pub fn configuration_values(settings: &Value, params: &Value) -> Value {
     Value::Array(
@@ -1096,6 +1265,7 @@ pub fn configuration_values(settings: &Value, params: &Value) -> Value {
                         if let Some(value) = settings.get(section) {
                             return value.clone();
                         }
+
                         section
                             .split('.')
                             .try_fold(settings, |value, key| value.get(key))
@@ -1112,6 +1282,7 @@ pub fn configuration_values(settings: &Value, params: &Value) -> Value {
 mod performance_tests {
     use super::*;
     use crate::buffer::Buffer;
+
     fn update(buffer: &Buffer, base: u64) -> DocumentUpdate {
         DocumentUpdate {
             uri: "file:///test.rs".into(),
@@ -1124,6 +1295,7 @@ mod performance_tests {
             change_capacity: 4096,
         }
     }
+
     #[test]
     fn incremental_changes_roundtrip_unicode_multiline_and_undo() {
         for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
@@ -1134,7 +1306,13 @@ mod performance_tests {
             let mut sync = DocumentSync {
                 incremental: true,
                 encoding,
-                documents: BTreeMap::from([("file:///test.rs".into(), (0, original.clone()))]),
+                documents: BTreeMap::from([(
+                    "file:///test.rs".into(),
+                    Snapshot {
+                        revision: 0,
+                        text: original.clone(),
+                    },
+                )]),
             };
             let mut wire = Vec::new();
             write_document(&mut wire, update(&b, 0), &mut sync).unwrap();
@@ -1142,6 +1320,7 @@ mod performance_tests {
             let changes = message["params"]["contentChanges"].as_array().unwrap();
             assert_eq!(changes.len(), 2);
             let mut replay = original;
+
             for change in changes {
                 let range: lsp_types::Range =
                     serde_json::from_value(change["range"].clone()).unwrap();
@@ -1150,6 +1329,7 @@ mod performance_tests {
                 replay.remove(a..z);
                 replay.insert(a, change["text"].as_str().unwrap());
             }
+
             assert_eq!(replay, b.text);
             let revision = b.revision;
             assert!(b.undo());
@@ -1163,6 +1343,7 @@ mod performance_tests {
             );
         }
     }
+
     #[test]
     fn coalescing_preserves_request_barriers() {
         let (tx, rx) = crate::queue::channel();
@@ -1209,6 +1390,7 @@ mod performance_tests {
         let Input::Document(slot) = rx.try_recv().unwrap() else {
             panic!()
         };
+
         let first = slot.lock().unwrap().take().unwrap();
         assert_eq!(first.version, 2);
         assert_eq!(first.text, "ab");
@@ -1217,8 +1399,10 @@ mod performance_tests {
         let Input::Document(slot) = rx.try_recv().unwrap() else {
             panic!()
         };
+
         assert_eq!(slot.lock().unwrap().take().unwrap().text, "abc");
     }
+
     #[test]
     #[ignore = "release microbenchmark: cargo test --release sync_payload_benchmark -- --ignored --nocapture"]
     fn sync_payload_benchmark() {
@@ -1226,23 +1410,33 @@ mod performance_tests {
         let before = buffer.text.clone();
         buffer.cursor = 500_000;
         buffer.insert("é");
+
         for incremental in [false, true] {
             let at = Instant::now();
             let mut bytes = 0;
+
             for _ in 0..100 {
                 let mut sync = DocumentSync {
                     incremental,
                     encoding: Encoding::Utf16,
-                    documents: BTreeMap::from([("file:///test.rs".into(), (0, before.clone()))]),
+                    documents: BTreeMap::from([(
+                        "file:///test.rs".into(),
+                        Snapshot {
+                            revision: 0,
+                            text: before.clone(),
+                        },
+                    )]),
                 };
                 let mut wire = Vec::new();
                 write_document(&mut wire, update(&buffer, 0), &mut sync).unwrap();
                 bytes = wire.len();
             }
+
             println!(
                 "sync incremental={incremental} bytes={bytes} us/op={:.2}",
                 at.elapsed().as_secs_f64() * 1e4
             );
+
             if incremental {
                 assert!(bytes < 400);
             } else {
@@ -1268,11 +1462,13 @@ fn value_volume(value: &Value) -> usize {
 // variable when no write is active; there is no idle polling or UI-thread wait.
 type WriteRegistry = std::sync::Arc<(std::sync::Mutex<WriteState>, std::sync::Condvar)>;
 type WeakProcess = std::sync::Weak<std::sync::Mutex<Option<std::process::Child>>>;
+
 #[derive(Default)]
 struct WriteState {
     serial: u64,
     active: BTreeMap<u64, (Instant, WeakProcess)>,
 }
+
 fn write_registry() -> &'static WriteRegistry {
     static REGISTRY: std::sync::OnceLock<WriteRegistry> = std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| {
@@ -1282,12 +1478,14 @@ fn write_registry() -> &'static WriteRegistry {
             loop {
                 let expired = {
                     let mut state = worker.0.lock().unwrap();
+
                     loop {
                         let next = state
                             .active
                             .iter()
                             .min_by_key(|(_, (deadline, _))| *deadline)
                             .map(|(id, (at, _))| (*id, *at));
+
                         match next {
                             None => state = worker.1.wait(state).unwrap(),
                             Some((id, at)) => {
@@ -1300,6 +1498,7 @@ fn write_registry() -> &'static WriteRegistry {
                         }
                     }
                 };
+
                 if let Some(process) = expired.upgrade()
                     && let Some(child) = process.lock().unwrap().as_mut()
                 {
@@ -1310,7 +1509,9 @@ fn write_registry() -> &'static WriteRegistry {
         registry
     })
 }
+
 struct WriteLease(u64);
+
 impl Drop for WriteLease {
     fn drop(&mut self) {
         let r = write_registry();
@@ -1318,11 +1519,13 @@ impl Drop for WriteLease {
         r.1.notify_one();
     }
 }
+
 struct DeadlineWriter {
     inner: std::process::ChildStdin,
     process: SharedProcess,
     timeout: Duration,
 }
+
 impl DeadlineWriter {
     fn lease(&self) -> WriteLease {
         let r = write_registry();
@@ -1340,11 +1543,13 @@ impl DeadlineWriter {
         WriteLease(id)
     }
 }
+
 impl Write for DeadlineWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let _lease = self.lease();
         self.inner.write(bytes)
     }
+
     fn flush(&mut self) -> std::io::Result<()> {
         let _lease = self.lease();
         self.inner.flush()
@@ -1354,6 +1559,7 @@ impl Write for DeadlineWriter {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+
     #[test]
     fn requested_configuration_sections_preserve_order_and_unknown_sections() {
         let settings = json!({"python":{"analysis":{"typeCheckingMode":"strict"}},"rust-analyzer":{"check":{"command":"clippy"}}});

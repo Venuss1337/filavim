@@ -19,6 +19,7 @@ pub enum Mode {
     Dialog,
     Terminal,
 }
+
 impl Mode {
     pub fn label(self) -> &'static str {
         match self {
@@ -33,6 +34,7 @@ impl Mode {
         }
     }
 }
+
 /// A frontend-owned side effect; save requests carry the exact Rope/state snapshot.
 /// Returning a request does not itself perform I/O or mark a document saved.
 pub enum Request {
@@ -56,35 +58,45 @@ pub enum Request {
     Clipboard(String),
     Quit,
 }
+
 /// One document's logical state, including mode, selection, undo-owning buffer and pairs.
 /// Native tabs retain this value rather than reconstructing it on each switch.
 pub struct Editor {
     pub buffer: Buffer,
     pub document_id: u64,
+
     pub mode: Mode,
     pub anchor: Option<usize>,
+
     pub dashboard: bool,
     pub help: bool,
     pub help_page: usize,
+
     pub command: String,
     pub searching: bool,
+
     pub last_search: String,
     pub search_options: crate::search::Options,
     pub search_ranges: Vec<Range<usize>>,
     pub search_revision: u64,
     pub search_projected_revision: u64,
     pub search_error: bool,
+
     pub message: String,
     pub error: bool,
+
     pub top: usize,
     pub left: usize,
     pub page_height: usize,
+
     pub register: String,
     pub(crate) register_linewise: bool,
+
     pub config: Config,
     pairs: crate::pairs::Pairs,
     pub snippet: Option<crate::snippet::Session>,
 }
+
 impl Editor {
     pub fn new(config: Config) -> Self {
         Self {
@@ -115,10 +127,12 @@ impl Editor {
             snippet: None,
         }
     }
+
     pub fn notify(&mut self, message: impl Into<String>, error: bool) {
         self.message = message.into();
         self.error = error;
     }
+
     pub fn set_buffer(&mut self, buffer: Buffer) {
         self.buffer = buffer;
         self.snippet = None;
@@ -129,6 +143,7 @@ impl Editor {
         self.left = 0;
         self.set_mode(Mode::Normal);
     }
+
     pub fn set_mode(&mut self, mode: Mode) {
         if mode != Mode::Insert {
             self.snippet = None;
@@ -144,6 +159,7 @@ impl Editor {
         };
         self.mode = mode;
     }
+
     /// Visual selections include the grapheme under the cursor.
     pub fn selection(&self) -> Option<Range<usize>> {
         if let Some(range) = self
@@ -153,9 +169,15 @@ impl Editor {
         {
             return Some(range);
         }
-        self.anchor
-            .map(|a| a.min(self.buffer.cursor)..self.buffer.next(a.max(self.buffer.cursor)))
+
+        let anchor = self.anchor?;
+        let cursor = self.buffer.cursor;
+        let first = anchor.min(cursor);
+        let last = anchor.max(cursor);
+
+        Some(first..self.buffer.next(last))
     }
+
     pub fn replace_snippet(&mut self, range: Range<usize>, text: &str) -> bool {
         let Some(mut snippet) = self.snippet.take() else {
             return false;
@@ -163,39 +185,48 @@ impl Editor {
         if !snippet.replace(&mut self.buffer, range, text) {
             return false;
         }
+
         self.snippet = Some(snippet);
         true
     }
+
     pub fn snippet_next(&mut self, backwards: bool) -> bool {
         let Some(mut snippet) = self.snippet.take() else {
             return false;
         };
-        match snippet.navigate(&mut self.buffer, backwards) {
-            Some(keep) => {
-                if keep {
-                    self.snippet = Some(snippet);
-                }
-                true
-            }
-            None => false,
+
+        let Some(keep_session) = snippet.navigate(&mut self.buffer, backwards) else {
+            return false;
+        };
+
+        if keep_session {
+            self.snippet = Some(snippet);
         }
+        true
     }
+
     pub fn completion_range(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
         self.pairs.completion_range(&self.buffer, range, text)
     }
+
     pub fn adopt_completion_pair(&mut self) {
-        let at = self.buffer.cursor;
-        if at > 0 && at < self.buffer.text.len_chars() {
-            let left = self.buffer.text.char(at - 1);
-            let right = self.buffer.text.char(at);
-            if matches!(
-                (left, right),
-                ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
-            ) {
-                self.pairs.record(&self.buffer, at - 1, at, left, right);
-            }
+        let cursor = self.buffer.cursor;
+        if cursor == 0 || cursor >= self.buffer.text.len_chars() {
+            return;
+        }
+
+        let left = self.buffer.text.char(cursor - 1);
+        let right = self.buffer.text.char(cursor);
+
+        if matches!(
+            (left, right),
+            ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
+        ) {
+            self.pairs
+                .record(&self.buffer, cursor - 1, cursor, left, right);
         }
     }
+
     /// Intentional single-character input only. Paste, IME and programmatic edits bypass this path.
     pub fn type_character(&mut self, c: char) {
         let range = self
@@ -204,14 +235,18 @@ impl Editor {
         if self.replace_snippet(range, &c.to_string()) {
             return;
         }
+
         self.type_character_with_context(c, None);
     }
+
     pub fn type_character_with_context(&mut self, c: char, token: Option<crate::syntax::Token>) {
         if self.mode != Mode::Insert && self.mode != Mode::Visual {
             return;
         }
+
         self.dashboard = false;
         self.pairs.sync(&self.buffer);
+
         if self.mode == Mode::Insert
             && self.config.pairs.enabled
             && self.config.pairs.overtype
@@ -219,34 +254,43 @@ impl Editor {
         {
             return;
         }
-        let blocked = matches!(token, Some(crate::syntax::Token::Comment))
-            && !self.config.pairs.in_comments
-            || matches!(token, Some(crate::syntax::Token::String)) && !self.config.pairs.in_strings;
-        let right = if blocked {
+
+        let pairing_disabled = match token {
+            Some(crate::syntax::Token::Comment) => !self.config.pairs.in_comments,
+            Some(crate::syntax::Token::String) => !self.config.pairs.in_strings,
+            _ => false,
+        };
+        let selection = self.selection();
+        let right = if pairing_disabled {
             None
-        } else if self.selection().is_some() {
+        } else if selection.is_some() {
             crate::pairs::surround_closer(&self.buffer, c, &self.config.pairs)
         } else {
             crate::pairs::closer(&self.buffer, c, &self.config.pairs)
         };
-        if let Some(r) = self.selection() {
+
+        if let Some(range) = selection {
             if self.config.pairs.surround
                 && let Some(right) = right
             {
                 // Two Rope edits, one undo transaction; never copy the selected text.
                 self.buffer.end_group();
                 self.buffer.begin_group();
-                self.buffer.replace(r.end..r.end, &right.to_string());
-                self.buffer.replace(r.start..r.start, &c.to_string());
+                self.buffer
+                    .replace(range.end..range.end, &right.to_string());
+                self.buffer
+                    .replace(range.start..range.start, &c.to_string());
                 self.buffer.end_group();
-                self.buffer.cursor = r.start;
+                self.buffer.cursor = range.start;
                 self.set_mode(Mode::Normal);
                 return;
             }
-            self.buffer.replace(r, &c.to_string());
+
+            self.buffer.replace(range, &c.to_string());
             self.set_mode(Mode::Insert);
             return;
         }
+
         if let Some(right) = right {
             let at = self.buffer.cursor;
             self.buffer.insert(&format!("{c}{right}"));
@@ -256,6 +300,7 @@ impl Editor {
             self.buffer.insert(&c.to_string());
         }
     }
+
     pub fn type_text(&mut self, text: &str) {
         match self.mode {
             Mode::Insert => {
@@ -266,6 +311,7 @@ impl Editor {
             _ => {}
         }
     }
+
     pub fn paste_external(&mut self, text: &str) {
         if self.help {
             return;
@@ -286,12 +332,14 @@ impl Editor {
             _ => self.notify("Enter Insert mode (I) to paste text.", false),
         }
     }
+
     pub fn act(&mut self, action: Action) -> Option<Request> {
         use Action::*;
         if let Some(reason) = action.unavailable_reason() {
             self.notify(reason, true);
             return None;
         }
+
         if self.mode == Mode::Insert && self.snippet.is_some() {
             if matches!(action, Backspace | Delete) {
                 let range = self.selection().unwrap_or_else(|| {
@@ -308,6 +356,7 @@ impl Editor {
                 self.snippet = None;
             }
         }
+
         if self.help {
             if matches!(action, PageDown | Right | PageUp | Left) {
                 self.help_page = (self.help_page + 1) % 2;
@@ -317,35 +366,11 @@ impl Editor {
             }
             return None;
         }
+
         if self.mode == Mode::Command {
-            match action {
-                ClearInput => self.command.clear(),
-                Normal => {
-                    self.set_mode(Mode::Normal);
-                    self.command.clear();
-                }
-                Backspace => {
-                    let end = self
-                        .command
-                        .grapheme_indices(true)
-                        .next_back()
-                        .map_or(0, |(i, _)| i);
-                    self.command.truncate(end);
-                }
-                Submit => {
-                    let command = std::mem::take(&mut self.command);
-                    self.set_mode(Mode::Normal);
-                    if self.searching {
-                        self.last_search = command;
-                        return self.search();
-                    }
-                    return self.execute_command(&command);
-                }
-                Help => self.help = true,
-                _ => {}
-            }
-            return None;
+            return self.command_action(action);
         }
+
         match action {
             Up => self.buffer.vertical(-1, self.config.tab_width),
             Down => self.buffer.vertical(1, self.config.tab_width),
@@ -403,12 +428,14 @@ impl Editor {
                     self.set_mode(Mode::Normal);
                 } else if action == Delete {
                     self.buffer.delete();
-                } else if !(self.mode == Mode::Insert
-                    && self.config.pairs.enabled
-                    && self.config.pairs.smart_delete
-                    && self.pairs.delete(&mut self.buffer))
-                {
-                    self.buffer.backspace();
+                } else {
+                    let smart_delete_enabled = self.mode == Mode::Insert
+                        && self.config.pairs.enabled
+                        && self.config.pairs.smart_delete;
+                    let removed_pair = smart_delete_enabled && self.pairs.delete(&mut self.buffer);
+                    if !removed_pair {
+                        self.buffer.backspace();
+                    }
                 }
             }
             DeleteLine => {
@@ -416,38 +443,7 @@ impl Editor {
                 self.delete_line();
                 self.set_mode(Mode::Normal);
             }
-            Newline => {
-                let indent = self.indent_unit();
-                if !(self.mode == Mode::Insert
-                    && self.config.pairs.enabled
-                    && self.config.auto_indent
-                    && self.pairs.newline(&mut self.buffer, &indent))
-                {
-                    let row = self.buffer.row();
-                    let start = self.buffer.text.line_to_char(row);
-                    let prefix = self
-                        .buffer
-                        .text
-                        .slice(start..self.buffer.cursor)
-                        .to_string();
-                    let extension = self
-                        .buffer
-                        .path
-                        .as_ref()
-                        .and_then(|p| p.extension())
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("");
-                    let extra = self.config.auto_indent
-                        && (prefix.trim_end().ends_with(['{', '[', '('])
-                            || matches!(extension, "py" | "pyw")
-                                && prefix.trim_end().ends_with(':')
-                                && !prefix.trim_start().starts_with('#'));
-                    self.buffer.newline(self.config.auto_indent);
-                    if extra {
-                        self.buffer.insert(&indent);
-                    }
-                }
-            }
+            Newline => self.insert_newline(),
             OpenBelow => {
                 self.dashboard = false;
                 self.set_mode(Mode::Insert);
@@ -457,6 +453,7 @@ impl Editor {
             Tab if self.selection().is_some() => self.indent_lines(false),
             Tab => {
                 let style = self.indentation();
+
                 if !style.tabs {
                     let count = style.width - self.buffer.column(style.width) % style.width;
                     self.buffer.insert(&" ".repeat(count));
@@ -464,15 +461,20 @@ impl Editor {
                     self.buffer.insert("\t");
                 }
             }
-            Undo => {
-                let insert = self.mode == Mode::Insert;
-                self.buffer.undo();
-                self.set_mode(if insert { Mode::Insert } else { Mode::Normal });
-            }
-            Redo => {
-                let insert = self.mode == Mode::Insert;
-                self.buffer.redo();
-                self.set_mode(if insert { Mode::Insert } else { Mode::Normal });
+            Undo | Redo => {
+                let resume_mode = if self.mode == Mode::Insert {
+                    Mode::Insert
+                } else {
+                    Mode::Normal
+                };
+
+                if action == Undo {
+                    self.buffer.undo();
+                } else {
+                    self.buffer.redo();
+                }
+
+                self.set_mode(resume_mode);
             }
             Copy | Cut => {
                 if let Some(range) = self.selection() {
@@ -487,41 +489,12 @@ impl Editor {
                         self.delete_line();
                     }
                 }
+
                 self.set_mode(Mode::Normal);
                 self.notify("Copied to register and clipboard.", false);
                 return Some(Request::Clipboard(self.register.clone()));
             }
-            Paste => {
-                if !self.register.is_empty() {
-                    self.dashboard = false;
-                    let text = self.register.clone();
-                    if let Some(range) = self.selection() {
-                        self.buffer.replace(range, &text);
-                        self.set_mode(Mode::Normal);
-                    } else if self.register_linewise {
-                        if self.buffer.text.len_chars() == 0 {
-                            self.buffer.insert(&text);
-                            return None;
-                        }
-                        self.buffer.end();
-                        let row = self.buffer.row();
-                        if row + 1 < self.buffer.text.len_lines() {
-                            self.buffer.cursor = self.buffer.text.line_to_char(row + 1);
-                            let text = if text.ends_with('\n') {
-                                text
-                            } else {
-                                format!("{text}{}", self.buffer.newline)
-                            };
-                            self.buffer.insert(&text);
-                        } else {
-                            let text = format!("{}{text}", self.buffer.newline);
-                            self.buffer.insert(&text);
-                        }
-                    } else {
-                        self.buffer.insert(&text);
-                    }
-                }
-            }
+            Paste => self.paste_register(),
             ToggleComment => self.toggle_comment(),
             Unindent => self.indent_lines(true),
             Save => return self.save(None, false),
@@ -532,33 +505,153 @@ impl Editor {
             Submit | Noop => {}
             _ => {}
         }
+
         None
     }
+
+    fn command_action(&mut self, action: Action) -> Option<Request> {
+        use Action::*;
+
+        match action {
+            ClearInput => self.command.clear(),
+            Normal => {
+                self.set_mode(Mode::Normal);
+                self.command.clear();
+            }
+            Backspace => {
+                let end = self
+                    .command
+                    .grapheme_indices(true)
+                    .next_back()
+                    .map_or(0, |(i, _)| i);
+                self.command.truncate(end);
+            }
+            Submit => {
+                let command = std::mem::take(&mut self.command);
+                self.set_mode(Mode::Normal);
+                if self.searching {
+                    self.last_search = command;
+                    return self.search();
+                }
+
+                return self.execute_command(&command);
+            }
+            Help => self.help = true,
+            _ => {}
+        }
+
+        None
+    }
+
+    fn insert_newline(&mut self) {
+        let indent = self.indent_unit();
+
+        if self.mode == Mode::Insert
+            && self.config.pairs.enabled
+            && self.config.auto_indent
+            && self.pairs.newline(&mut self.buffer, &indent)
+        {
+            return;
+        }
+
+        let row = self.buffer.row();
+        let start = self.buffer.text.line_to_char(row);
+        let prefix = self
+            .buffer
+            .text
+            .slice(start..self.buffer.cursor)
+            .to_string();
+
+        let extension = self
+            .buffer
+            .path
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        let opens_python_suite = matches!(extension, "py" | "pyw")
+            && prefix.trim_end().ends_with(':')
+            && !prefix.trim_start().starts_with('#');
+        let opens_block = self.config.auto_indent
+            && (prefix.trim_end().ends_with(['{', '[', '(']) || opens_python_suite);
+
+        self.buffer.newline(self.config.auto_indent);
+        if opens_block {
+            self.buffer.insert(&indent);
+        }
+    }
+
+    fn paste_register(&mut self) {
+        if self.register.is_empty() {
+            return;
+        }
+
+        self.dashboard = false;
+        let text = &self.register;
+
+        if let Some(range) = self.selection() {
+            self.buffer.replace(range, text);
+            self.set_mode(Mode::Normal);
+            return;
+        }
+
+        if !self.register_linewise || self.buffer.text.len_chars() == 0 {
+            self.buffer.insert(text);
+            return;
+        }
+
+        self.buffer.end();
+        let next_row = self.buffer.row() + 1;
+
+        if next_row < self.buffer.text.len_lines() {
+            self.buffer.cursor = self.buffer.text.line_to_char(next_row);
+
+            if text.ends_with('\n') {
+                self.buffer.insert(text);
+            } else {
+                self.buffer
+                    .insert(&format!("{text}{}", self.buffer.newline));
+            }
+        } else {
+            let text = format!("{}{text}", self.buffer.newline);
+            self.buffer.insert(&text);
+        }
+    }
+
     fn copy_line(&mut self) {
         let row = self.buffer.row();
         self.register = self.buffer.text.line(row).to_string();
         self.register_linewise = true;
     }
+
     fn delete_line(&mut self) {
         let row = self.buffer.row();
         let start = self.buffer.text.line_to_char(row);
-        let end = if row + 1 < self.buffer.text.len_lines() {
-            self.buffer.text.line_to_char(row + 1)
+        let next_row = row + 1;
+        let range = if next_row < self.buffer.text.len_lines() {
+            start..self.buffer.text.line_to_char(next_row)
         } else {
-            self.buffer.text.len_chars()
+            // At EOF the separator belongs to the preceding line.
+            let start = if row > 0 {
+                self.buffer.previous(start)
+            } else {
+                start
+            };
+
+            start..self.buffer.text.len_chars()
         };
-        if row + 1 == self.buffer.text.len_lines() && row > 0 {
-            self.buffer.replace(self.buffer.previous(start)..end, "");
-        } else {
-            self.buffer.replace(start..end, "");
-        }
+
+        self.buffer.replace(range, "");
     }
+
     fn search(&mut self) -> Option<Request> {
         if self.last_search.is_empty() {
             self.notify("Enter a search with /text", false);
             return None;
         }
+
         self.notify("Searching…", false);
+
         Some(Request::Search {
             text: self.buffer.text.clone(),
             query: self.last_search.clone(),
@@ -566,57 +659,46 @@ impl Editor {
             revision: self.buffer.revision,
         })
     }
+
     pub fn save(&mut self, path: Option<PathBuf>, quit: bool) -> Option<Request> {
-        match path.or_else(|| self.buffer.path.clone()) {
-            Some(path) => {
-                self.notify("Saving…", false);
-                Some(Request::Save {
-                    expected: self
-                        .buffer
-                        .disk_state
-                        .clone()
-                        .filter(|_| {
-                            self.buffer.path.as_ref().is_some_and(|p| {
-                                crate::paths::path_key(p) == crate::paths::path_key(&path)
-                            })
-                        })
-                        .unwrap_or(crate::files::DiskState::Missing),
-                    path,
-                    text: self.buffer.text.clone(),
-                    state: self.buffer.state(),
-                    quit,
-                })
-            }
-            None => {
-                self.notify("No file name. Use :w <path>", true);
-                None
-            }
-        }
+        let Some(path) = path.or_else(|| self.buffer.path.clone()) else {
+            self.notify("No file name. Use :w <path>", true);
+            return None;
+        };
+
+        // Save As has no known baseline for a different destination.
+        let same_file = self.buffer.path.as_ref().is_some_and(|current| {
+            crate::paths::path_key(current) == crate::paths::path_key(&path)
+        });
+        let expected = if same_file {
+            self.buffer
+                .disk_state
+                .clone()
+                .unwrap_or(crate::files::DiskState::Missing)
+        } else {
+            crate::files::DiskState::Missing
+        };
+
+        self.notify("Saving…", false);
+
+        Some(Request::Save {
+            expected,
+            path,
+            text: self.buffer.text.clone(),
+            state: self.buffer.state(),
+            quit,
+        })
     }
+
     pub fn execute_command(&mut self, command: &str) -> Option<Request> {
         let command = command.trim().trim_start_matches(':');
-        let (name, arg) = command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, ""));
-        let arg = arg.trim();
-        let arg = if arg.len() >= 2
-            && ((arg.starts_with('"') && arg.ends_with('"'))
-                || (arg.starts_with('\'') && arg.ends_with('\'')))
-        {
-            &arg[1..arg.len().saturating_sub(1)]
-        } else {
-            arg
-        };
+        let (name, arg) = command_parts(command);
+
         match name {
             "w" | "write" | "wq" | "x" => {
-                return self.save(
-                    if arg.is_empty() {
-                        None
-                    } else {
-                        Some(arg.into())
-                    },
-                    name == "wq" || name == "x",
-                );
+                let path = (!arg.is_empty()).then(|| PathBuf::from(arg));
+                let quit_after_save = matches!(name, "wq" | "x");
+                return self.save(path, quit_after_save);
             }
             "q" | "quit" | "q!" => {
                 if name != "q!" && self.buffer.dirty() {
@@ -628,19 +710,25 @@ impl Editor {
             "e" | "edit" | "e!" => {
                 if name != "e!" && self.buffer.dirty() {
                     self.notify("Unsaved changes. Use :w or :e! <path> to discard.", true);
-                } else if let Some(path) = if arg.is_empty() {
+                    return None;
+                }
+
+                let path = if arg.is_empty() {
                     self.buffer.path.clone()
                 } else {
-                    Some(arg.into())
-                } {
-                    self.notify("Opening…", false);
-                    return Some(Request::Open {
-                        path,
-                        revision: self.buffer.revision,
-                    });
-                } else {
+                    Some(PathBuf::from(arg))
+                };
+
+                let Some(path) = path else {
                     self.notify("Use :e <path>", true);
-                }
+                    return None;
+                };
+
+                self.notify("Opening…", false);
+                return Some(Request::Open {
+                    path,
+                    revision: self.buffer.revision,
+                });
             }
             "new" | "new!" | "enew" => {
                 if self.buffer.dirty() && name != "new!" {
@@ -652,16 +740,34 @@ impl Editor {
             }
             "help" => self.help = true,
             "" => {}
-            line if line.parse::<usize>().is_ok() => {
-                let row = line
-                    .parse::<usize>()
-                    .unwrap()
-                    .saturating_sub(1)
-                    .min(self.buffer.text.len_lines() - 1);
-                self.buffer.cursor = self.buffer.text.line_to_char(row);
-            }
-            _ => self.notify(format!("Unknown command: {name}. Use :help",), true),
+            _ => match name.parse::<usize>() {
+                Ok(line) => {
+                    let last_row = self.buffer.text.len_lines() - 1;
+                    let row = line.saturating_sub(1).min(last_row);
+                    self.buffer.cursor = self.buffer.text.line_to_char(row);
+                }
+                Err(_) => self.notify(format!("Unknown command: {name}. Use :help"), true),
+            },
         }
+
         None
     }
+}
+
+/// Split a trimmed command and remove a matching pair of quotes around its argument.
+pub(crate) fn command_parts(command: &str) -> (&str, &str) {
+    let (name, arg) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    let arg = arg.trim();
+    let arg = if arg.len() >= 2
+        && ((arg.starts_with('"') && arg.ends_with('"'))
+            || (arg.starts_with('\'') && arg.ends_with('\'')))
+    {
+        &arg[1..arg.len() - 1]
+    } else {
+        arg
+    };
+
+    (name, arg)
 }

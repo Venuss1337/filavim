@@ -6,6 +6,7 @@
 //! Uninstallation must remain restricted to installations owned by valid receipts.
 #[path = "lsp_install.rs"]
 mod managed;
+
 use crate::{
     lsp::ServerConfig,
     lsp_catalog::{self, Entry, Method},
@@ -31,6 +32,7 @@ pub struct Launch {
     pub command: PathBuf,
     pub args: Vec<String>,
 }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -42,6 +44,7 @@ pub struct Preferences {
     pub dismissed: BTreeSet<String>,
     pub all_disabled: Option<bool>,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Installation {
     pub directory: PathBuf,
@@ -49,11 +52,13 @@ pub struct Installation {
     pub launch: Launch,
     pub source: String,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CachedVersion {
     pub version: String,
     pub checked_unix: u64,
 }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
@@ -64,26 +69,30 @@ pub struct Store {
     pub workspaces: BTreeMap<String, Preferences>,
     pub trusted_workspaces: BTreeMap<String, [u64; 2]>,
 }
+
 impl Store {
     pub fn preferences(&self, workspace: &Path) -> Preferences {
-        let mut p = self.global.clone();
+        let mut effective = self.global.clone();
+
         if let Some(local) = self.workspaces.get(&crate::paths::path_key(workspace)) {
             for id in &local.enabled {
-                p.disabled.remove(id);
+                effective.disabled.remove(id);
             }
-            p.enabled.extend(local.enabled.clone());
-            p.disabled.extend(local.disabled.clone());
-            p.primary.extend(local.primary.clone());
-            p.custom.extend(local.custom.clone());
-            p.settings.extend(local.settings.clone());
-            p.dismissed.extend(local.dismissed.clone());
+            effective.enabled.extend(local.enabled.clone());
+            effective.disabled.extend(local.disabled.clone());
+            effective.primary.extend(local.primary.clone());
+            effective.custom.extend(local.custom.clone());
+            effective.settings.extend(local.settings.clone());
+            effective.dismissed.extend(local.dismissed.clone());
             if local.all_disabled.is_some() {
-                p.all_disabled = local.all_disabled;
+                effective.all_disabled = local.all_disabled;
             }
         }
-        p
+
+        effective
     }
 }
+
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub launch: Option<Launch>,
@@ -102,6 +111,7 @@ pub enum LaunchOrigin {
     Workspace,
     System,
 }
+
 impl Status {
     pub fn update_available(&self) -> bool {
         self.managed
@@ -109,15 +119,19 @@ impl Status {
                 .available
                 .as_ref()
                 .zip(self.version.as_ref())
-                .is_some_and(|(a, b)| a.trim_start_matches('v') != b.trim_start_matches('v'))
+                .is_some_and(|(available, installed)| {
+                    available.trim_start_matches('v') != installed.trim_start_matches('v')
+                })
     }
 }
+
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub id: String,
     pub root: PathBuf,
     pub config: ServerConfig,
 }
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub store: Store,
@@ -127,6 +141,7 @@ pub struct Snapshot {
     pub trusted: bool,
     pub trusted_paths: BTreeSet<String>,
 }
+
 #[derive(Clone, Debug)]
 pub enum Change {
     Enable(String, bool),
@@ -136,6 +151,7 @@ pub enum Change {
     Dismiss(Vec<String>),
     All(bool),
 }
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Refresh,
@@ -148,35 +164,43 @@ pub enum Operation {
     TrustWorkspace(bool),
     Configure { workspace: bool, change: Change },
 }
+
 enum Event {
     Progress(String),
     Complete(PathBuf, Box<Result<Snapshot, String>>),
 }
+
 pub struct Manager {
     pub data: PathBuf,
     pub snapshot: Snapshot,
     pub loaded: bool,
     pub has_snapshot: bool,
+
     pub busy: bool,
     pub progress: String,
     pub operation: Option<Operation>,
     pub error: Option<String>,
+
     workspace: PathBuf,
     paths: BTreeSet<PathBuf>,
     refresh_needed: bool,
     closed: bool,
+
     tx: mpsc::SyncSender<Event>,
     rx: mpsc::Receiver<Event>,
     cancel: Arc<AtomicBool>,
 }
+
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("FILAVIM_LSP_HOME") {
         return p.into();
     }
+
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
+
     if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -191,10 +215,12 @@ pub fn data_dir() -> PathBuf {
             .join("filavim/lsp")
     }
 }
+
 impl Manager {
     pub fn new(workspace: PathBuf) -> Self {
         Self::at(data_dir(), workspace)
     }
+
     pub fn at(data: PathBuf, workspace: PathBuf) -> Self {
         let (tx, rx) = mpsc::sync_channel(16);
         Self {
@@ -215,6 +241,7 @@ impl Manager {
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
+
     pub fn set_workspace(&mut self, workspace: &Path) {
         if self.workspace != workspace {
             self.workspace = workspace.into();
@@ -227,6 +254,7 @@ impl Manager {
             self.refresh_needed = true;
         }
     }
+
     pub fn observe(&mut self, paths: BTreeSet<PathBuf>) {
         if self.closed {
             return;
@@ -235,14 +263,17 @@ impl Manager {
             self.paths = paths;
             self.refresh_needed = true;
         }
+
         if (!self.loaded || self.refresh_needed) && !self.busy {
             self.submit(Operation::Refresh);
         }
     }
+
     pub fn submit(&mut self, operation: Operation) -> bool {
         if self.busy || self.closed {
             return false;
         }
+
         self.busy = true;
         self.error = None;
         self.refresh_needed = false;
@@ -273,18 +304,23 @@ impl Manager {
         });
         true
     }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
+
     pub fn shutdown(&mut self) {
         self.closed = true;
         self.refresh_needed = false;
         self.cancel();
     }
+
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+
         while let Ok(event) = self.rx.try_recv() {
             changed = true;
+
             match event {
                 Event::Progress(s) => self.progress = s,
                 Event::Complete(workspace, result) => {
@@ -295,6 +331,7 @@ impl Manager {
                         self.refresh_needed = true;
                         continue;
                     }
+
                     match *result {
                         Ok(s) => {
                             self.snapshot = s;
@@ -305,15 +342,18 @@ impl Manager {
                 }
             }
         }
+
         if self.refresh_needed && !self.busy && !self.closed {
             self.submit(Operation::Refresh);
         }
         changed
     }
+
     pub fn preferences(&self) -> Preferences {
         self.snapshot.store.preferences(&self.workspace)
     }
 }
+
 impl Drop for Manager {
     fn drop(&mut self) {
         self.cancel();
@@ -327,6 +367,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     );
     Ok(())
 }
+
 fn load(data: &Path) -> Result<Store> {
     match std::fs::read(data.join("state.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -335,6 +376,7 @@ fn load(data: &Path) -> Result<Store> {
         Err(e) => Err(e.into()),
     }
 }
+
 fn save(data: &Path, store: &Store) -> Result<()> {
     std::fs::create_dir_all(data)?;
     let mut file = tempfile::NamedTempFile::new_in(data)?;
@@ -343,8 +385,10 @@ fn save(data: &Path, store: &Store) -> Result<()> {
     file.persist(data.join("state.json"))
         .map_err(|e| e.error)
         .context("Cannot atomically save LSP preferences")?;
+
     Ok(())
 }
+
 fn tool(name: &str) -> Result<PathBuf> {
     crate::setup::executable(name)
         .filter(|path| path.is_absolute())
@@ -352,16 +396,19 @@ fn tool(name: &str) -> Result<PathBuf> {
             format!("Missing dependency: {name}. Install it and reopen the manager / Refresh.")
         })
 }
+
 fn command(program: &Path, args: &[String]) -> Command {
     let mut c = Command::new(program);
     c.args(args);
     crate::setup::hide_window(&mut c);
     c
 }
+
 /// No shell strings. Log files avoid pipe deadlocks and bound returned UI text.
 fn run(cmd: Command, cancel: &AtomicBool, seconds: u64) -> Result<String> {
     run_with_tick(cmd, cancel, seconds, || {})
 }
+
 fn run_with_tick(
     mut cmd: Command,
     cancel: &AtomicBool,
@@ -385,14 +432,23 @@ fn run_with_tick(
             tick();
             last_tick = Instant::now();
         }
+
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if cancel.load(Ordering::Acquire)
-            || started.elapsed() > Duration::from_secs(seconds)
-            || out.metadata()?.len() > 8 * 1024 * 1024
-            || err.metadata()?.len() > 8 * 1024 * 1024
+        const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
+        let stop_reason = if cancel.load(Ordering::Acquire) {
+            Some("Tool operation cancelled")
+        } else if started.elapsed() > Duration::from_secs(seconds) {
+            Some("Tool process timed out")
+        } else if out.metadata()?.len() > MAX_OUTPUT_BYTES
+            || err.metadata()?.len() > MAX_OUTPUT_BYTES
         {
+            Some("Tool process exceeded the output limit")
+        } else {
+            None
+        };
+        if let Some(reason) = stop_reason {
             #[cfg(windows)]
             {
                 let mut kill = Command::new("taskkill.exe");
@@ -402,8 +458,9 @@ fn run_with_tick(
             }
             let _ = child.kill();
             let _ = child.wait();
-            bail!("Operation cancelled or timed out; active installation unchanged");
+            bail!("{reason}; active installation unchanged");
         }
+
         std::thread::sleep(Duration::from_millis(25));
     };
     use std::io::{Seek, SeekFrom};
@@ -415,8 +472,10 @@ fn run_with_tick(
     };
     let (out, err) = (read(out)?, read(err)?);
     ensure!(status.success(), "Tool exited {status}: {out}\n{err}");
+
     Ok(if out.trim().is_empty() { err } else { out })
 }
+
 fn npm() -> Result<(PathBuf, PathBuf)> {
     let node = tool("node")?;
     // Invoke npm's JavaScript entry directly; Windows .cmd shims require a shell.
@@ -431,14 +490,17 @@ fn npm() -> Result<(PathBuf, PathBuf)> {
         .into_iter()
         .find(|p| p.is_file())
         .context("Cannot resolve npm-cli.js beside npm; reinstall Node.js/npm")?;
+
     Ok((node, cli))
 }
+
 fn python() -> Result<(PathBuf, Vec<String>)> {
     let names = if cfg!(windows) {
         ["py", "python", "python3"]
     } else {
         ["python3", "python", "py"]
     };
+
     for name in names {
         if let Some(p) = crate::setup::executable(name) {
             if cfg!(windows)
@@ -448,11 +510,13 @@ fn python() -> Result<(PathBuf, Vec<String>)> {
             {
                 continue;
             }
+
             let args = if name == "py" {
                 vec!["-3".into()]
             } else {
                 vec![]
             };
+
             let mut c = command(&p, &args);
             c.arg("--version");
             if run(c, &AtomicBool::new(false), 3).is_ok_and(|s| s.starts_with("Python 3.")) {
@@ -460,137 +524,10 @@ fn python() -> Result<(PathBuf, Vec<String>)> {
             }
         }
     }
+
     bail!(
         "Python 3 with venv/pip is required; Windows App Execution Alias is not a Python installation"
     )
-}
-fn json_url(url: &str, cancel: &AtomicBool) -> Result<Value> {
-    ensure!(url.starts_with("https://"), "HTTPS source required");
-    let temp = tempfile::NamedTempFile::new()?;
-    download(url, temp.path(), cancel, 4 * 1024 * 1024)?;
-    serde_json::from_reader(temp.reopen()?).context("Package source returned invalid JSON")
-}
-fn download(url: &str, dest: &Path, cancel: &AtomicBool, max: u64) -> Result<()> {
-    download_progress(url, dest, cancel, max, &|_| {})
-}
-enum DownloadSource {
-    Trusted,
-    #[cfg(test)]
-    Loopback(String),
-}
-impl DownloadSource {
-    fn validate(&self, address: &str) -> Result<()> {
-        match self {
-            Self::Trusted => managed::trusted(address),
-            #[cfg(test)]
-            Self::Loopback(origin) => {
-                let url = url::Url::parse(address)?;
-                ensure!(
-                    url.origin().ascii_serialization() == *origin
-                        && url.host_str() == Some("127.0.0.1"),
-                    "Fixture redirect escaped loopback origin"
-                );
-                Ok(())
-            }
-        }
-    }
-    fn protocol(&self) -> &'static str {
-        match self {
-            Self::Trusted => "=https",
-            #[cfg(test)]
-            Self::Loopback(_) => "=http",
-        }
-    }
-}
-fn download_progress(
-    url: &str,
-    dest: &Path,
-    cancel: &AtomicBool,
-    max: u64,
-    report: &impl Fn(&str),
-) -> Result<()> {
-    download_from(url, dest, cancel, max, report, DownloadSource::Trusted)
-}
-fn download_from(
-    url: &str,
-    dest: &Path,
-    cancel: &AtomicBool,
-    max: u64,
-    report: &impl Fn(&str),
-    source: DownloadSource,
-) -> Result<()> {
-    let mut url = url.to_owned();
-    for _ in 0..6 {
-        source.validate(&url)?;
-        let headers = tempfile::NamedTempFile::new()?;
-        let mut c = Command::new(tool("curl")?);
-        c.args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--proto",
-            source.protocol(),
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "--retry",
-            "2",
-            "--max-filesize",
-            &max.to_string(),
-            "--user-agent",
-            "Filavim-LSP-Manager",
-            "--dump-header",
-        ])
-        .arg(headers.path())
-        .args(["--write-out", "%{http_code}", "--output"])
-        .arg(dest)
-        .arg(&url);
-        let status = run_with_tick(c, cancel, 190, || {
-            if let Ok(meta) = std::fs::metadata(dest) {
-                let total = std::fs::read_to_string(headers.path())
-                    .ok()
-                    .filter(|s| s.len() <= 65536)
-                    .and_then(|text| {
-                        text.lines()
-                            .filter_map(|line| line.split_once(':'))
-                            .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                            .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
-                            .next_back()
-                    });
-                if let Some(total) = total {
-                    report(&format!("Downloading: {} / {total} bytes", meta.len()));
-                } else {
-                    report(&format!("Downloading: {} bytes received", meta.len()));
-                }
-            }
-        })?;
-        ensure!(
-            headers.as_file().metadata()?.len() <= 65536,
-            "Response headers exceed limit"
-        );
-        if status.trim().starts_with('3') {
-            let text = std::fs::read_to_string(headers.path())?;
-            let location = text
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case("location"))
-                .map(|(_, value)| value.trim())
-                .context("Redirect has no location")?;
-            url = url::Url::parse(&url)?.join(location)?.to_string();
-            continue;
-        }
-        ensure!(
-            status.trim() == "200",
-            "Unexpected download response {status}"
-        );
-        ensure!(
-            std::fs::metadata(dest)?.len() <= max,
-            "Download exceeds size limit"
-        );
-        return Ok(());
-    }
-    bail!("Too many download redirects")
 }
 
 fn package_url(entry: &Entry) -> String {
@@ -598,7 +535,8 @@ fn package_url(entry: &Entry) -> String {
 }
 
 fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
-    let mut value = json_url(&package_url(entry), cancel)?;
+    let mut value = managed::json_url(&package_url(entry), cancel)?;
+
     if let Method::Python(package) = entry.method {
         let tag = value["tag_name"]
             .as_str()
@@ -612,11 +550,12 @@ fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
                     .all(|c| c.is_ascii_alphanumeric() || ".-+_".contains(c)),
             "Invalid Python release tag"
         );
-        value = json_url(
+        value = managed::json_url(
             &format!("https://pypi.org/pypi/{package}/{tag}/json"),
             cancel,
         )?;
     }
+
     let version = match entry.method {
         Method::Npm(_) => value["version"].as_str(),
         Method::Python(_) => value["info"]["version"].as_str(),
@@ -636,12 +575,14 @@ fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
         value["prerelease"] != true && value["draft"] != true,
         "Stable release required"
     );
+
     if matches!(entry.method, Method::Npm(_)) {
         ensure!(
             !version.contains('-'),
             "Prerelease npm packages are not installed by default"
         );
     }
+
     if entry.id == "typescript-native" {
         ensure!(
             version
@@ -652,8 +593,10 @@ fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
             "Stable TypeScript source does not provide version 7 or newer"
         );
     }
+
     Ok((version, value))
 }
+
 fn npm_launch(prefix: &Path, package: &str, bin: &str) -> Result<Launch> {
     let directory = prefix.join("node_modules").join(package);
     let node = std::fs::read(prefix.join(".filavim-node.json"))
@@ -662,9 +605,11 @@ fn npm_launch(prefix: &Path, package: &str, bin: &str) -> Result<Launch> {
         .transpose()?;
     package_launch_with_node(&directory, bin, node)
 }
+
 fn package_launch(directory: &Path, bin: &str) -> Result<Launch> {
     package_launch_with_node(directory, bin, None)
 }
+
 fn package_launch_with_node(directory: &Path, bin: &str, node: Option<PathBuf>) -> Result<Launch> {
     let value: Value = serde_json::from_slice(&std::fs::read(directory.join("package.json"))?)?;
     let relative = value["bin"]
@@ -676,6 +621,7 @@ fn package_launch_with_node(directory: &Path, bin: &str, node: Option<PathBuf>) 
         script.starts_with(directory.canonicalize()?),
         "Package executable escapes its package directory"
     );
+
     Ok(Launch {
         command: match node {
             Some(node) => node,
@@ -684,6 +630,7 @@ fn package_launch_with_node(directory: &Path, bin: &str, node: Option<PathBuf>) 
         args: vec![script.to_string_lossy().into_owned()],
     })
 }
+
 fn validate_launch(launch: &Launch) -> Result<()> {
     ensure!(
         launch.command.is_file(),
@@ -697,6 +644,7 @@ fn validate_launch(launch: &Launch) -> Result<()> {
             .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")),
         "Choose the native executable, not a .cmd/.bat wrapper. Node tools are resolved through their package metadata."
     );
+
     if launch.args.first().is_some_and(|a| {
         Path::new(a).extension().is_some_and(|e| e == "js") || a.contains("node_modules")
     }) {
@@ -705,8 +653,10 @@ fn validate_launch(launch: &Launch) -> Result<()> {
             "Node entry script is missing"
         );
     }
+
     Ok(())
 }
+
 fn installed_launch(entry: &Entry, dir: &Path) -> Result<Launch> {
     match entry.method {
         Method::Npm(p) => npm_launch(dir, p, entry.executable),
@@ -727,6 +677,7 @@ fn installed_launch(entry: &Entry, dir: &Path) -> Result<Launch> {
                     "clangd"
                 },
             )?;
+
             Ok(Launch {
                 command: executable,
                 args: vec![],
@@ -742,6 +693,7 @@ fn installed_launch(entry: &Entry, dir: &Path) -> Result<Launch> {
         }),
     }
 }
+
 fn detect_version(
     entry: &Entry,
     dir: Option<&Path>,
@@ -757,11 +709,14 @@ fn detect_version(
             .context("Installed package has no version")?
             .into());
     }
+
     let mut c = command(&launch.command, &launch.args);
     c.arg("--version");
+
     Ok(run(c, cancel, 5)?.trim().chars().take(200).collect())
 }
-fn safe_directory(data: &Path, id: &str, dir: &Path) -> Result<()> {
+
+fn verify_owned_generation(data: &Path, id: &str, dir: &Path) -> Result<()> {
     ensure!(lsp_catalog::entry(id).is_some(), "Unknown managed tool");
     let packages = data.join("packages").join(id).canonicalize()?;
     let path = dir.canonicalize()?;
@@ -777,8 +732,103 @@ fn safe_directory(data: &Path, id: &str, dir: &Path) -> Result<()> {
         std::fs::read_to_string(path.join(".filavim-owned"))? == id,
         "Installation is not owned by Filavim"
     );
+
     Ok(())
 }
+
+fn install_rust_analyzer(
+    release: &Value,
+    staging: &Path,
+    cancel: &AtomicBool,
+    report: &impl Fn(&str),
+) -> Result<()> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => bail!("rust-analyzer downloads support x86_64/aarch64 only"),
+    };
+    let target = match std::env::consts::OS {
+        "windows" => "pc-windows-msvc.zip",
+        "macos" => "apple-darwin.gz",
+        "linux" => "unknown-linux-gnu.gz",
+        _ => bail!("Unsupported rust-analyzer platform"),
+    };
+    let name = format!("rust-analyzer-{arch}-{target}");
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["name"] == name))
+        .context("Release has no executable for this OS/architecture")?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .context("Missing download URL")?;
+    ensure!(
+        url.starts_with("https://github.com/rust-lang/rust-analyzer/releases/download/"),
+        "Unexpected release download host/path"
+    );
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .context("No publisher asset SHA-256 available; refusing unverified executable")?;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid SHA-256 digest"
+    );
+    let archive = staging.join("download");
+    report("Downloading official executable and verifying SHA-256");
+    managed::download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut downloaded_file = std::fs::File::open(&archive)?;
+    let mut chunk = [0; 65536];
+
+    loop {
+        check(cancel)?;
+        let bytes_read = downloaded_file.read(&mut chunk)?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        hash.update(&chunk[..bytes_read]);
+    }
+
+    ensure!(
+        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest),
+        "Download SHA-256 mismatch"
+    );
+    let output = staging.join(if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    });
+
+    if cfg!(windows) {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)?;
+        let mut member = zip.by_name("rust-analyzer.exe")?;
+        ensure!(
+            member.size() <= 256 * 1024 * 1024,
+            "Uncompressed executable exceeds limit"
+        );
+        std::io::copy(&mut member, &mut std::fs::File::create(&output)?)?;
+    } else {
+        let mut gzip = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?)
+            .take(256 * 1024 * 1024 + 1);
+        let size = std::io::copy(&mut gzip, &mut std::fs::File::create(&output)?)?;
+        ensure!(
+            size <= 256 * 1024 * 1024,
+            "Uncompressed executable exceeds limit"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    std::fs::remove_file(archive)?;
+
+    Ok(())
+}
+
 fn install(
     data: &Path,
     entry: &Entry,
@@ -800,6 +850,7 @@ fn install(
         .prefix("generation-")
         .tempdir_in(&parent)?;
     std::fs::write(staging.path().join(".filavim-owned"), entry.id)?;
+
     match entry.method {
         Method::Npm(package) => {
             let (node, cli) = managed::node(data, cancel, report)?;
@@ -897,6 +948,7 @@ fn install(
             } else {
                 "bin/python"
             }));
+
             c.args([
                 "-m",
                 "pip",
@@ -919,98 +971,22 @@ fn install(
             })?;
         }
         Method::GithubClang => managed::install_clang(&release, staging.path(), cancel, report)?,
-        Method::GithubRust => {
-            let arch = match std::env::consts::ARCH {
-                "x86_64" => "x86_64",
-                "aarch64" => "aarch64",
-                _ => bail!("rust-analyzer downloads support x86_64/aarch64 only"),
-            };
-            let target = match std::env::consts::OS {
-                "windows" => "pc-windows-msvc.zip",
-                "macos" => "apple-darwin.gz",
-                "linux" => "unknown-linux-gnu.gz",
-                _ => bail!("Unsupported rust-analyzer platform"),
-            };
-            let name = format!("rust-analyzer-{arch}-{target}");
-            let asset = release["assets"]
-                .as_array()
-                .and_then(|a| a.iter().find(|v| v["name"] == name))
-                .context("Release has no executable for this OS/architecture")?;
-            let url = asset["browser_download_url"]
-                .as_str()
-                .context("Missing download URL")?;
-            ensure!(
-                url.starts_with("https://github.com/rust-lang/rust-analyzer/releases/download/"),
-                "Unexpected release download host/path"
-            );
-            let digest = asset["digest"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("sha256:"))
-                .context("No publisher asset SHA-256 available; refusing unverified executable")?;
-            ensure!(
-                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Invalid SHA-256 digest"
-            );
-            let archive = staging.path().join("download");
-            report("Downloading official executable and verifying SHA-256");
-            download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
-            use sha2::{Digest, Sha256};
-            let mut hash = Sha256::new();
-            let mut f = std::fs::File::open(&archive)?;
-            let mut buf = [0; 65536];
-            loop {
-                check(cancel)?;
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buf[..n]);
-            }
-            ensure!(
-                format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest),
-                "Download SHA-256 mismatch"
-            );
-            let output = staging.path().join(if cfg!(windows) {
-                "rust-analyzer.exe"
-            } else {
-                "rust-analyzer"
-            });
-            if cfg!(windows) {
-                let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)?;
-                let mut member = zip.by_name("rust-analyzer.exe")?;
-                ensure!(
-                    member.size() <= 256 * 1024 * 1024,
-                    "Uncompressed executable exceeds limit"
-                );
-                std::io::copy(&mut member, &mut std::fs::File::create(&output)?)?;
-            } else {
-                let mut gzip = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?)
-                    .take(256 * 1024 * 1024 + 1);
-                let size = std::io::copy(&mut gzip, &mut std::fs::File::create(&output)?)?;
-                ensure!(
-                    size <= 256 * 1024 * 1024,
-                    "Uncompressed executable exceeds limit"
-                );
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700))?;
-                }
-            }
-            std::fs::remove_file(archive)?;
-        }
+        Method::GithubRust => install_rust_analyzer(&release, staging.path(), cancel, report)?,
     }
+
     check(cancel)?;
     report("Validating executable and launch prerequisites");
     let mut launch = installed_launch(entry, staging.path())?;
     validate_launch(&launch)?;
     let actual = detect_version(entry, Some(staging.path()), &launch, cancel)?;
+
     if matches!(entry.method, Method::Npm(_)) {
         ensure!(
             actual == version,
             "Installed version differs from pinned source"
         );
     }
+
     if entry.id == "typescript-native" {
         let mut c = command(&launch.command, &launch.args);
         c.arg("--version");
@@ -1019,6 +995,7 @@ fn install(
             "Native TypeScript executable failed version verification"
         );
     }
+
     launch.args.extend(entry.args.iter().map(|s| s.to_string()));
     report("Checking LSP initialize / shutdown in an empty temporary workspace");
     probe(entry, &launch, cancel)?;
@@ -1036,10 +1013,13 @@ fn install(
     let previous = old
         .as_ref()
         .and_then(|old| store.previous.insert(entry.id.into(), old.clone()));
+
     if let Err(e) = save(data, store) {
         let _ = std::fs::remove_dir_all(&directory);
+
         if let Some(old) = old {
             store.installed.insert(entry.id.into(), old);
+
             if let Some(previous) = previous {
                 store.previous.insert(entry.id.into(), previous);
             } else {
@@ -1048,12 +1028,15 @@ fn install(
         } else {
             store.installed.remove(entry.id);
         }
+
         return Err(e);
     }
+
     // An old generation can still be used by a process. Keep it until explicit
     // uninstall rather than deleting files from beneath a running server.
     Ok(())
 }
+
 fn resolve(
     entry: &Entry,
     root: &Path,
@@ -1067,6 +1050,7 @@ fn resolve(
             entry.supports_host(),
             "Unsupported OS/architecture for this catalog entry"
         );
+
         if let Some(custom) = prefs.custom.get(entry.id) {
             validate_launch(custom)?;
             return Ok((
@@ -1075,6 +1059,7 @@ fn resolve(
                 LaunchOrigin::Configured,
             ));
         }
+
         // Project-local tools are never modified or removed by the manager.
         if let Method::Npm(p) = entry.method
             && root
@@ -1085,6 +1070,7 @@ fn resolve(
         {
             let mut launch = npm_launch(root, p, entry.executable)?;
             let v = detect_version(entry, Some(root), &launch, cancel)?;
+
             if entry.id == "typescript-native" {
                 ensure!(
                     v.split('.')
@@ -1094,14 +1080,17 @@ fn resolve(
                     "Project TypeScript is older than 7; select vtsls"
                 );
             }
+
             launch.args.extend(entry.args.iter().map(|s| s.to_string()));
             return Ok((launch, v, LaunchOrigin::Workspace));
         }
+
         if let Some(i) = store.installed.get(entry.id) {
-            safe_directory(data, entry.id, &i.directory)?;
+            verify_owned_generation(data, entry.id, &i.directory)?;
             validate_launch(&i.launch)?;
             return Ok((i.launch.clone(), i.version.clone(), LaunchOrigin::Managed));
         }
+
         if matches!(entry.method, Method::Python(_)) {
             for environment in [".venv", "venv"] {
                 let executable = root.join(environment).join(if cfg!(windows) {
@@ -1109,6 +1098,7 @@ fn resolve(
                 } else {
                     format!("bin/{}", entry.executable)
                 });
+
                 if executable.is_file() {
                     let mut launch = Launch {
                         command: executable,
@@ -1120,6 +1110,7 @@ fn resolve(
                 }
             }
         }
+
         let path = tool(entry.executable)?;
         let (mut launch, v) = if let Method::Npm(package) = entry.method {
             let real = path.canonicalize()?;
@@ -1129,6 +1120,7 @@ fn resolve(
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                     .is_some_and(|v| v["name"] == package)
             });
+
             if let Some(directory) = directory {
                 let value: Value =
                     serde_json::from_slice(&std::fs::read(directory.join("package.json"))?)?;
@@ -1154,6 +1146,7 @@ fn resolve(
             let v = detect_version(entry, None, &launch, cancel)?;
             (launch, v)
         };
+
         if entry.id == "typescript-native" {
             ensure!(
                 v.split('.')
@@ -1163,9 +1156,12 @@ fn resolve(
                 "System tsc is older than TypeScript 7"
             );
         }
+
         launch.args.extend(entry.args.iter().map(|s| s.to_string()));
+
         Ok((launch, v, LaunchOrigin::System))
     })();
+
     match result {
         Ok((launch, version, origin)) => Status {
             launch: Some(launch),
@@ -1185,6 +1181,7 @@ fn resolve(
         },
     }
 }
+
 pub fn selected_for(entry: &Entry, language: &str, prefs: &Preferences) -> bool {
     if prefs.all_disabled == Some(true)
         || prefs.disabled.contains(entry.id)
@@ -1192,23 +1189,25 @@ pub fn selected_for(entry: &Entry, language: &str, prefs: &Preferences) -> bool 
     {
         return false;
     }
-    entry.complementary
-        || prefs.primary.get(language).map_or_else(
-            || {
-                lsp_catalog::CATALOG
-                    .iter()
-                    .find(|e| {
-                        !e.complementary
-                            && e.languages.contains(&language)
-                            && prefs.custom.contains_key(e.id)
-                            && !prefs.disabled.contains(e.id)
-                    })
-                    .or_else(|| lsp_catalog::primary(language))
-                    .is_some_and(|p| p.id == entry.id)
-            },
-            |id| id == entry.id,
-        )
+
+    if entry.complementary {
+        return true;
+    }
+    if let Some(selected) = prefs.primary.get(language) {
+        return selected == entry.id;
+    }
+
+    let configured_primary = lsp_catalog::CATALOG.iter().find(|candidate| {
+        !candidate.complementary
+            && candidate.languages.contains(&language)
+            && prefs.custom.contains_key(candidate.id)
+            && !prefs.disabled.contains(candidate.id)
+    });
+    configured_primary
+        .or_else(|| lsp_catalog::primary(language))
+        .is_some_and(|primary| primary.id == entry.id)
 }
+
 pub fn selected(entry: &Entry, prefs: &Preferences) -> bool {
     entry
         .languages
@@ -1237,6 +1236,7 @@ fn scan(
         trusted,
         ..Snapshot::default()
     };
+
     for entry in lsp_catalog::CATALOG {
         check(cancel)?;
         let mut status = if trusted {
@@ -1244,6 +1244,7 @@ fn scan(
         } else {
             untrusted_status(entry, data, &store)
         };
+
         status.dependency_warning = if trusted {
             match entry.method {
                 Method::Npm(_) => None,
@@ -1270,22 +1271,28 @@ fn scan(
         status.available = store.latest.get(entry.id).map(|v| v.version.clone());
         snapshot.statuses.insert(entry.id.into(), status);
     }
+
     let Some(workspace_root) = canonical_workspace.filter(|_| trusted) else {
         return Ok(snapshot);
     };
+
     let workspace_root = PathBuf::from(crate::paths::display_path(&workspace_root));
+
     for path in paths {
         let Ok(canonical_path) = crate::files::resolve_path(path) else {
             continue;
         };
+
         let canonical_path = PathBuf::from(crate::paths::display_path(&canonical_path));
         if crate::lsp::workspace::relative_path(&canonical_path, &workspace_root).is_none() {
             continue;
         }
+
         snapshot.trusted_paths.insert(crate::paths::path_key(path));
         let Some(language) = crate::lsp::language(path) else {
             continue;
         };
+
         for entry in lsp_catalog::CATALOG
             .iter()
             .filter(|e| selected_for(e, language, &prefs))
@@ -1296,11 +1303,13 @@ fn scan(
             } else {
                 workspace_root.clone()
             };
+
             let status = if crate::paths::path_key(&root) == crate::paths::path_key(workspace) {
                 snapshot.statuses[entry.id].clone()
             } else {
                 resolve(entry, &root, data, &store, &prefs, cancel)
             };
+
             if snapshot
                 .statuses
                 .get(entry.id)
@@ -1309,6 +1318,7 @@ fn scan(
             {
                 snapshot.statuses.insert(entry.id.into(), status.clone());
             }
+
             if let Some(launch) = status.launch {
                 snapshot
                     .resolved
@@ -1336,6 +1346,7 @@ fn scan(
             }
         }
     }
+
     Ok(snapshot)
 }
 
@@ -1343,7 +1354,8 @@ fn untrusted_status(entry: &Entry, data: &Path, store: &Store) -> Status {
     let Some(installation) = store.installed.get(entry.id) else {
         return Status::default();
     };
-    let valid = safe_directory(data, entry.id, &installation.directory)
+
+    let valid = verify_owned_generation(data, entry.id, &installation.directory)
         .and_then(|()| validate_launch(&installation.launch));
     Status {
         launch: valid.is_ok().then(|| installation.launch.clone()),
@@ -1354,8 +1366,10 @@ fn untrusted_status(entry: &Entry, data: &Path, store: &Store) -> Status {
         ..Status::default()
     }
 }
+
 fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&str)) -> Result<()> {
     let mut retained = BTreeSet::new();
+
     if let Ok(pointer) = std::fs::read(data.join("runtimes/node/current.json"))
         && let Ok(node) = serde_json::from_slice::<PathBuf>(&pointer)
     {
@@ -1370,8 +1384,10 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
             }
         }
     }
+
     for installation in store.installed.values().chain(store.previous.values()) {
         retained.insert(installation.directory.canonicalize()?);
+
         for parent in installation.launch.command.ancestors() {
             if parent
                 .file_name()
@@ -1382,16 +1398,20 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
             }
         }
     }
+
     let mut roots: Vec<_> = lsp_catalog::CATALOG
         .iter()
         .map(|entry| (data.join("packages").join(entry.id), entry.id))
         .collect();
     roots.push((data.join("runtimes/node"), "node"));
+
     for (root, owner) in roots {
         if !root.exists() {
             continue;
         }
+
         let root = root.canonicalize()?;
+
         for entry in std::fs::read_dir(&root)? {
             check(cancel)?;
             let path = entry?.path();
@@ -1399,11 +1419,13 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
             if !metadata.is_dir() || metadata.file_type().is_symlink() {
                 continue;
             }
+
             let canonical = path.canonicalize()?;
             ensure!(
                 canonical.parent() == Some(root.as_path()),
                 "Cleanup target escaped generation root"
             );
+
             if retained.contains(&canonical)
                 || std::fs::read_to_string(path.join(".filavim-owned"))
                     .ok()
@@ -1412,6 +1434,7 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
             {
                 continue;
             }
+
             let lease = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -1422,6 +1445,7 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
                 report("Generation is in use; retained for later cleanup");
                 continue;
             }
+
             // Rename while the lease is held prevents new clients from opening it.
             let garbage = tempfile::Builder::new()
                 .prefix("cleanup-")
@@ -1432,12 +1456,24 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
             garbage.close()?;
         }
     }
+
     Ok(())
 }
 
+pub(crate) struct GenerationLease(std::fs::File);
+
+impl Drop for GenerationLease {
+    fn drop(&mut self) {
+        // A fork can briefly share this open file description. End our lease at
+        // server teardown even if another descriptor has yet to close.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold managed generations against cleanup for the lifetime of a server process.
-pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<std::fs::File>> {
+pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<GenerationLease>> {
     let mut directories = BTreeSet::new();
+
     for path in std::iter::once(command).chain(args.iter().map(Path::new)) {
         for parent in path.ancestors() {
             if parent.join(".filavim-owned").is_file() {
@@ -1446,6 +1482,7 @@ pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<s
             }
         }
     }
+
     directories
         .into_iter()
         .map(|directory| {
@@ -1457,7 +1494,8 @@ pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<s
                 .open(generation_lease_path(&directory)?)?;
             file.try_lock_shared()
                 .context("Managed generation is being removed; refresh language tools")?;
-            Ok(file)
+
+            Ok(GenerationLease(file))
         })
         .collect()
 }
@@ -1467,6 +1505,7 @@ fn generation_lease_path(directory: &Path) -> Result<PathBuf> {
         .file_name()
         .context("Generation has no name")?
         .to_string_lossy();
+
     Ok(directory
         .parent()
         .context("Generation has no parent")?
@@ -1482,7 +1521,7 @@ fn execute(
     report: &impl Fn(&str),
 ) -> Result<Snapshot> {
     let updates = matches!(operation, Operation::CheckUpdates);
-    let _lock = if !matches!(operation, Operation::Refresh) {
+    let _manager_lock = if !matches!(operation, Operation::Refresh) {
         std::fs::create_dir_all(data)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -1495,11 +1534,14 @@ fn execute(
                 "Another Filavim instance is managing language tools; retry after it finishes: {e}"
             )
         })?;
+
         Some(file)
     } else {
         None
     };
+
     let mut store = load(data)?;
+
     match operation {
         Operation::RepairRuntime => {
             let old_pointer = std::fs::read(data.join("runtimes/node/current.json")).ok();
@@ -1514,7 +1556,8 @@ fn execute(
                     ) {
                         continue;
                     }
-                    safe_directory(data, id, &installation.directory)?;
+
+                    verify_owned_generation(data, id, &installation.directory)?;
                     installation.launch.command = node.clone();
                     probe(
                         lsp_catalog::entry(id).unwrap(),
@@ -1522,9 +1565,11 @@ fn execute(
                         cancel,
                     )?;
                 }
+
                 check(cancel)?;
                 save(data, &store)
             })();
+
             if let Err(error) = result {
                 if let Some(pointer) = old_pointer {
                     crate::files::save(
@@ -1532,6 +1577,7 @@ fn execute(
                         &ropey::Rope::from_str(std::str::from_utf8(&pointer)?),
                     )?;
                 }
+
                 return Err(error).context("Runtime repair failed; server receipts preserved");
             }
         }
@@ -1542,6 +1588,7 @@ fn execute(
                 .context("Cannot resolve workspace to set trust")?;
             ensure!(root.is_dir(), "Only a project directory can be trusted");
             let key = crate::paths::path_key(&root);
+
             if trusted {
                 let identity = crate::lsp::workspace::directory_identity(&root)?
                     .context("Workspace directory identity is unavailable")?;
@@ -1549,6 +1596,7 @@ fn execute(
             } else {
                 store.trusted_workspaces.remove(&key);
             }
+
             save(data, &store)?;
         }
         Operation::Install(id) => install(
@@ -1565,7 +1613,7 @@ fn execute(
                 .get(&id)
                 .cloned()
                 .context("No previous managed installation")?;
-            safe_directory(data, &id, &previous.directory)?;
+            verify_owned_generation(data, &id, &previous.directory)?;
             validate_launch(&previous.launch)?;
             report("Checking the previous version in an empty temporary workspace");
             probe(entry, &previous.launch, cancel)?;
@@ -1583,7 +1631,7 @@ fn execute(
                 .get(&id)
                 .context("Only Filavim-owned installations can be removed")?;
             if i.directory.exists() {
-                safe_directory(data, &id, &i.directory)?;
+                verify_owned_generation(data, &id, &i.directory)?;
             }
             store.installed.remove(&id);
             store.previous.remove(&id);
@@ -1594,7 +1642,7 @@ fn execute(
             workspace: local,
             change,
         } => {
-            let p = if local {
+            let preferences = if local {
                 store
                     .workspaces
                     .entry(crate::paths::path_key(workspace))
@@ -1602,53 +1650,59 @@ fn execute(
             } else {
                 &mut store.global
             };
+
             match change {
                 Change::Enable(id, on) => {
                     ensure!(lsp_catalog::entry(&id).is_some(), "Unknown server");
+
                     if on {
-                        p.disabled.remove(&id);
-                        p.enabled.insert(id);
+                        preferences.disabled.remove(&id);
+                        preferences.enabled.insert(id);
                     } else {
-                        p.enabled.remove(&id);
-                        p.disabled.insert(id);
+                        preferences.enabled.remove(&id);
+                        preferences.disabled.insert(id);
                     }
                 }
                 Change::Select(id) => {
-                    let e = lsp_catalog::entry(&id).context("Unknown server")?;
+                    let entry = lsp_catalog::entry(&id).context("Unknown server")?;
                     ensure!(
-                        !e.complementary,
+                        !entry.complementary,
                         "Complementary tools do not replace primary servers"
                     );
-                    for l in e.languages {
-                        p.primary.insert((*l).into(), id.clone());
+                    for language in entry.languages {
+                        preferences.primary.insert((*language).into(), id.clone());
                     }
-                    p.disabled.remove(&id);
-                    p.enabled.insert(id);
+                    preferences.disabled.remove(&id);
+                    preferences.enabled.insert(id);
                 }
                 Change::Custom(id, launch) => {
                     ensure!(lsp_catalog::entry(&id).is_some(), "Unknown server");
                     validate_launch(&launch)?;
-                    p.custom.insert(id, launch);
+                    preferences.custom.insert(id, launch);
                 }
                 Change::Settings(id, settings) => {
                     ensure!(lsp_catalog::entry(&id).is_some(), "Unknown server");
                     ensure!(settings.is_object(), "Server settings must be an object");
-                    p.settings.insert(id, settings);
+                    preferences.settings.insert(id, settings);
                 }
                 Change::Dismiss(ids) => {
-                    p.dismissed.extend(ids);
+                    preferences.dismissed.extend(ids);
                 }
-                Change::All(disabled) => p.all_disabled = Some(disabled),
+                Change::All(disabled) => preferences.all_disabled = Some(disabled),
             }
+
             save(data, &store)?;
         }
         _ => {}
     }
+
     let mut snapshot = scan(data, workspace, paths, store, cancel)?;
+
     if updates {
         for e in lsp_catalog::CATALOG {
             check(cancel)?;
             report(&format!("Checking {} stable version", e.id));
+
             match available(e, cancel) {
                 Ok((v, _)) => {
                     snapshot.store.latest.insert(
@@ -1669,9 +1723,11 @@ fn execute(
             }
         }
     }
+
     if updates {
         save(data, &snapshot.store)?;
     }
+
     Ok(snapshot)
 }
 
@@ -1691,8 +1747,10 @@ fn probe(entry: &Entry, launch: &Launch, cancel: &AtomicBool) -> Result<()> {
     );
     let result = (|| {
         let started = Instant::now();
+
         loop {
             check(cancel)?;
+
             while let Ok(event) = client.events.try_recv() {
                 match event {
                     crate::lsp::Event::Ready { .. } => return Ok(()),
@@ -1715,6 +1773,7 @@ fn probe(entry: &Entry, launch: &Launch, cancel: &AtomicBool) -> Result<()> {
                     _ => {}
                 }
             }
+
             ensure!(
                 started.elapsed() < Duration::from_secs(18),
                 "Installed server did not initialize within 18 seconds\n{}",
@@ -1723,6 +1782,7 @@ fn probe(entry: &Entry, launch: &Launch, cancel: &AtomicBool) -> Result<()> {
             std::thread::sleep(Duration::from_millis(20));
         }
     })();
+
     client.shutdown();
     let stop = Instant::now();
     while !client.stopped.load(Ordering::Acquire) && stop.elapsed() < Duration::from_secs(2) {
@@ -1735,6 +1795,7 @@ fn probe(entry: &Entry, launch: &Launch, cancel: &AtomicBool) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     #[ignore = "downloads real JSON server and Node runtime in an isolated directory"]
     fn real_runtime_repair_preserves_server_and_rollback_receipts() {
@@ -1744,6 +1805,7 @@ mod tests {
         let data = temp.path().join("tools");
         let cancel = AtomicBool::new(false);
         let report = |message: &str| eprintln!("{message}");
+
         for _ in 0..2 {
             execute(
                 &data,
@@ -1755,6 +1817,7 @@ mod tests {
             )
             .unwrap();
         }
+
         let before = load(&data).unwrap();
         let package = before.installed["json-language-server"].directory.clone();
         execute(
@@ -1800,6 +1863,7 @@ mod tests {
         assert!(load(&data).unwrap().installed.is_empty());
         assert!(!package.exists());
     }
+
     #[test]
     fn cleanup_preserves_receipts_and_process_leases() {
         let temp = tempfile::tempdir().unwrap();
@@ -1807,11 +1871,13 @@ mod tests {
         let active = root.join("generation-active");
         let unused = root.join("generation-unused");
         let leased = root.join("generation-leased");
+
         for path in [&active, &unused, &leased] {
             std::fs::create_dir_all(path).unwrap();
             std::fs::write(path.join(".filavim-owned"), "rust-analyzer").unwrap();
             std::fs::write(path.join("server"), "fixture").unwrap();
         }
+
         let mut store = Store::default();
         store.installed.insert(
             "rust-analyzer".into(),
@@ -1826,11 +1892,17 @@ mod tests {
             },
         );
         let leases = generation_leases(&leased.join("server"), &[]).unwrap();
+        // Model a duplicated descriptor surviving its owner, as can happen across fork.
+        let _duplicate = leases[0].0.try_clone().unwrap();
+        let other_server = generation_leases(&leased.join("server"), &[]).unwrap();
         cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
         assert!(active.exists());
         assert!(leased.exists());
         assert!(!unused.exists());
         drop(leases);
+        cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert!(leased.exists());
+        drop(other_server);
         cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
         assert!(!leased.exists());
         assert!(active.exists());
@@ -1866,6 +1938,7 @@ mod tests {
         } else {
             "greet"
         };
+
         let symbol_at = source.rfind(symbol).unwrap();
 
         for (capability, kind, position, params) in [
@@ -1900,6 +1973,7 @@ mod tests {
             if capabilities[capability].is_null() || capabilities[capability] == false {
                 continue;
             }
+
             services.dismiss();
             docs.editor.buffer.cursor = position;
             services.update(docs);
@@ -1907,6 +1981,7 @@ mod tests {
             let mut next_request = Instant::now();
             let verified = loop {
                 services.poll(docs);
+
                 if services.panel.as_ref().is_some_and(|p| {
                     p.kind == kind
                         && p.rows
@@ -1915,6 +1990,7 @@ mod tests {
                 }) {
                     break true;
                 }
+
                 let now = Instant::now();
                 if now >= deadline {
                     break false;
@@ -1923,8 +1999,10 @@ mod tests {
                     services.request(docs, kind, params.clone());
                     next_request = now + Duration::from_millis(500);
                 }
+
                 std::thread::sleep(Duration::from_millis(15));
             };
+
             if !verified {
                 eprintln!(
                     "REAL EXTENDED {id} {}: advertised, no usable result for this fixture ({:?})",
@@ -1933,6 +2011,7 @@ mod tests {
                 );
                 continue;
             }
+
             if matches!(kind, Kind::Rename | Kind::Formatting) {
                 let revision = docs.editor.buffer.revision;
                 services.accept(docs);
@@ -1941,11 +2020,13 @@ mod tests {
                     services.poll(docs);
                     std::thread::sleep(Duration::from_millis(15));
                 }
+
                 assert!(
                     !services.workspace_active(),
                     "{id}: {} edit did not settle",
                     kind.method()
                 );
+
                 if docs.editor.buffer.revision == revision {
                     eprintln!(
                         "REAL EXTENDED {id} {}: no buffer change ({:?})",
@@ -1954,19 +2035,23 @@ mod tests {
                     );
                     continue;
                 }
+
                 if kind == Kind::Rename {
                     assert_eq!(
                         docs.editor.buffer.text.to_string(),
                         source.replace("greet", "welcome")
                     );
                 }
+
                 assert_eq!(std::fs::read(&path).unwrap(), disk);
                 docs.editor.buffer.undo();
                 assert_eq!(docs.editor.buffer.text.to_string(), source);
             }
+
             eprintln!("REAL EXTENDED {id} {}: verified", kind.method());
         }
     }
+
     fn real_editor_completion(
         data: &Path,
         workspace: &Path,
@@ -1980,6 +2065,7 @@ mod tests {
             model::Model,
             services::{Kind, Services},
         };
+
         if !lsp_catalog::entry(id).unwrap().recommended {
             execute(
                 data,
@@ -1994,6 +2080,7 @@ mod tests {
             )
             .unwrap();
         }
+
         let path = workspace.join(file);
         std::fs::write(&path, text).unwrap();
         let mut docs = Documents::new(
@@ -2023,27 +2110,33 @@ mod tests {
         .unwrap();
         let started = Instant::now();
         let mut request = Instant::now() - Duration::from_secs(2);
+
         loop {
             services.poll(&mut docs);
             services.update(&docs);
+
             if services.panel.as_ref().is_some_and(|p| {
                 p.kind == Kind::Completion && p.rows.iter().any(|r| r.label.starts_with(expected))
             }) {
                 break;
             }
+
             assert!(
                 started.elapsed() < Duration::from_secs(35),
                 "{id} did not return {expected} completion: {:?}",
                 services.runtime(id)
             );
+
             if services.runtime(id).iter().any(|s| s.state == "Running")
                 && request.elapsed() > Duration::from_millis(500)
             {
                 services.request(&docs, Kind::Completion, None);
                 request = Instant::now();
             }
+
             std::thread::sleep(Duration::from_millis(20));
         }
+
         eprintln!(
             "REAL EDITOR {id}: received expected {expected} completion through Services/popup preparation"
         );
@@ -2057,12 +2150,14 @@ mod tests {
             .text
             .slice(prefix..docs.editor.buffer.cursor)
             .to_string();
+
         if let Some(c) = expected.chars().nth(query.chars().count()) {
             docs.editor.type_character(c);
             services.update(&docs);
             services.automatic_completion(&docs);
             assert_eq!(services.panel.as_ref().unwrap().request, session);
         }
+
         let panel = services.panel.as_mut().unwrap();
         panel.selected = panel
             .rows
@@ -2072,6 +2167,7 @@ mod tests {
         let before_acceptance = docs.editor.buffer.revision;
         services.accept(&mut docs);
         let accept_started = Instant::now();
+
         while docs.editor.buffer.revision == before_acceptance {
             services.poll(&mut docs);
             assert!(
@@ -2081,10 +2177,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+
         assert!(!docs.editor.buffer.text.to_string().contains("${"));
         eprintln!(
             "REAL EDITOR {id}: retained session through typing and accepted rebased completion"
         );
+
         if [
             "rust-analyzer",
             "clangd",
@@ -2100,12 +2198,11 @@ mod tests {
                 content[..content.rfind(expected).unwrap()].chars().count() + 1;
             services.update(&docs);
             let started = Instant::now();
-            while !services
-                .diagnostics
-                .iter()
-                .any(|((_, document), (revision, _, _))| {
-                    *document == docs.id() && *revision == docs.editor.buffer.revision
-                })
+
+            while services
+                .current_diagnostics(docs.id(), docs.editor.buffer.revision)
+                .next()
+                .is_none()
             {
                 services.poll(&mut docs);
                 assert!(
@@ -2114,7 +2211,9 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+
             eprintln!("REAL EDITOR {id}: received revision-current diagnostics");
+
             if services.runtime(id).iter().any(|r| {
                 r.capabilities["definitionProvider"] == true
                     || r.capabilities["definitionProvider"].is_object()
@@ -2122,12 +2221,14 @@ mod tests {
                 services.request(&docs, Kind::Definition, None);
                 let started = Instant::now();
                 let mut requested = Instant::now();
+
                 loop {
                     services.poll(&mut docs);
                     if requested.elapsed() > Duration::from_millis(500) {
                         services.request(&docs, Kind::Definition, None);
                         requested = Instant::now();
                     }
+
                     if services
                         .message
                         .as_ref()
@@ -2136,6 +2237,7 @@ mod tests {
                         services.message = None;
                         services.request(&docs, Kind::Definition, None);
                     }
+
                     if services
                         .panel
                         .as_ref()
@@ -2143,6 +2245,7 @@ mod tests {
                     {
                         break;
                     }
+
                     assert!(
                         started.elapsed() < Duration::from_secs(20),
                         "{id}: no definition location: {:?}",
@@ -2150,16 +2253,19 @@ mod tests {
                     );
                     std::thread::sleep(Duration::from_millis(20));
                 }
+
                 eprintln!("REAL EDITOR {id}: definition navigation returned a location");
             } else {
                 eprintln!("REAL EDITOR {id}: definition unsupported");
             }
+
             let runtime = services.runtime(id);
             let caps = &runtime
                 .iter()
                 .find(|server| server.state == "Running")
                 .unwrap()
                 .capabilities;
+
             for capability in [
                 "hoverProvider",
                 "signatureHelpProvider",
@@ -2180,12 +2286,14 @@ mod tests {
                     }
                 );
             }
+
             real_editor_navigation(&mut services, &mut docs, id, caps);
             services.control(id, false, false);
             services.update(&docs);
             assert!(services.runtime(id).is_empty());
             services.control(id, true, false);
             let restart_started = Instant::now();
+
             while !services
                 .runtime(id)
                 .iter()
@@ -2199,16 +2307,16 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+
             eprintln!("REAL EDITOR {id}: stopped and restarted");
         }
+
         if id == "basedpyright" {
             let start = Instant::now();
+
             while !services
-                .diagnostics
-                .iter()
-                .any(|((server, _), (_, _, items))| {
-                    server.starts_with("ruff@") && !items.is_empty()
-                })
+                .diagnostic_reports()
+                .any(|report| report.server.starts_with("ruff@") && !report.items.is_empty())
             {
                 services.poll(&mut docs);
                 services.update(&docs);
@@ -2219,16 +2327,20 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
+
             eprintln!("REAL EDITOR Ruff: nonempty diagnostics alongside basedpyright");
         }
+
         services.shutdown();
         let stopped = Instant::now();
+
         while !services.stopped() {
             services.poll(&mut docs);
             assert!(stopped.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
     #[test]
     #[ignore = "downloads and runs executable tools; requires explicit user consent"]
     fn confirmed_five_installers_round_trip() {
@@ -2238,11 +2350,13 @@ mod tests {
         std::fs::create_dir(&workspace).unwrap();
         let cancel = AtomicBool::new(false);
         let mut paths = BTreeSet::new();
+
         for file in ["test.rs", "test.ts", "test.py"] {
             let path = workspace.join(file);
             std::fs::write(&path, "").unwrap();
             paths.insert(path);
         }
+
         for entry in lsp_catalog::CATALOG {
             let started = Instant::now();
             let snapshot = execute(
@@ -2266,6 +2380,7 @@ mod tests {
             assert!(installed.launch.command.is_file());
             assert!(snapshot.statuses[entry.id].launch.is_some());
         }
+
         std::fs::write(workspace.join("package.json"), "{}").unwrap();
         std::fs::write(workspace.join("pyproject.toml"), "").unwrap();
         real_editor_completion(
@@ -2315,6 +2430,7 @@ mod tests {
         .unwrap();
         assert_ne!(old, updated.store.installed["vtsls"].directory);
         assert!(old.is_dir());
+
         for entry in lsp_catalog::CATALOG {
             execute(
                 &data,
@@ -2327,6 +2443,7 @@ mod tests {
             .unwrap();
             assert!(!load(&data).unwrap().installed.contains_key(entry.id));
         }
+
         assert!(
             std::fs::read_dir(data.join("packages/vtsls"))
                 .unwrap()
@@ -2337,6 +2454,7 @@ mod tests {
             "All five install/initialize/remove checks and a replacement update passed; temporary directory removed on return."
         );
     }
+
     #[test]
     fn recommendations_are_exclusive_and_python_is_complementary() {
         let mut prefs = Preferences::default();
@@ -2350,11 +2468,13 @@ mod tests {
         ));
         assert!(selected(lsp_catalog::entry("pyright").unwrap(), &prefs));
         assert!(selected(lsp_catalog::entry("ruff").unwrap(), &prefs));
+
         for language in lsp_catalog::entry("typescript-native").unwrap().languages {
             prefs
                 .primary
                 .insert((*language).into(), "typescript-native".into());
         }
+
         assert!(!selected(
             lsp_catalog::entry("typescript-language-server").unwrap(),
             &prefs
@@ -2389,6 +2509,7 @@ mod tests {
                 .all(|entry| !selected(entry, &prefs))
         );
     }
+
     #[test]
     fn workspace_overrides_and_dismissals_round_trip_without_touching_global_config() {
         let temp = tempfile::tempdir().unwrap();
@@ -2419,6 +2540,7 @@ mod tests {
             "typescript-native"
         );
     }
+
     #[test]
     fn invalid_state_is_preserved_and_not_silently_reset() {
         let temp = tempfile::tempdir().unwrap();
@@ -2427,18 +2549,20 @@ mod tests {
         assert!(load(temp.path()).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
     }
+
     #[test]
     fn receipt_ownership_rejects_external_and_wrong_tool_directories() {
         let temp = tempfile::tempdir().unwrap();
         let owned = temp.path().join("packages/ruff/generation-test");
         std::fs::create_dir_all(&owned).unwrap();
         std::fs::write(owned.join(".filavim-owned"), "ruff").unwrap();
-        assert!(safe_directory(temp.path(), "ruff", &owned).is_ok());
-        assert!(safe_directory(temp.path(), "basedpyright", &owned).is_err());
-        assert!(safe_directory(temp.path(), "ruff", temp.path()).is_err());
+        assert!(verify_owned_generation(temp.path(), "ruff", &owned).is_ok());
+        assert!(verify_owned_generation(temp.path(), "basedpyright", &owned).is_err());
+        assert!(verify_owned_generation(temp.path(), "ruff", temp.path()).is_err());
         std::fs::write(owned.join(".filavim-owned"), "external").unwrap();
-        assert!(safe_directory(temp.path(), "ruff", &owned).is_err());
+        assert!(verify_owned_generation(temp.path(), "ruff", &owned).is_err());
     }
+
     #[test]
     fn nested_roots_and_project_node_launch_are_resolved_without_shells() {
         let temp = tempfile::tempdir().unwrap();
@@ -2459,6 +2583,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(package.join("server.js"), "").unwrap();
+
         if crate::setup::executable("node").is_some() {
             let launch = npm_launch(&project, "@vtsls/language-server", "vtsls").unwrap();
             assert!(launch.args[0].ends_with("server.js"));
@@ -2471,6 +2596,7 @@ mod tests {
             assert!(npm_launch(&project, "@vtsls/language-server", "vtsls").is_err());
         }
     }
+
     #[test]
     fn cancellation_missing_dependencies_and_invalid_launch_fail_before_activation() {
         let temp = tempfile::tempdir().unwrap();
@@ -2494,8 +2620,11 @@ mod tests {
             })
             .is_err()
         );
-        assert!(json_url("http://example.invalid/package", &AtomicBool::new(false)).is_err());
+        assert!(
+            managed::json_url("http://example.invalid/package", &AtomicBool::new(false)).is_err()
+        );
     }
+
     #[test]
     fn failed_replacement_preserves_previous_installation_metadata() {
         let temp = tempfile::tempdir().unwrap();
@@ -2529,6 +2658,7 @@ mod tests {
             std::fs::read(temp.path().join("state.json")).unwrap()
         );
     }
+
     #[test]
     fn atomic_persistence_failure_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
@@ -2539,6 +2669,7 @@ mod tests {
             "unchanged"
         );
     }
+
     fn http_fixture(response: &'static [u8]) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -2552,6 +2683,7 @@ mod tests {
         });
         (origin, server)
     }
+
     #[test]
     fn downloader_streams_rejects_partial_http_errors_and_cross_origin_redirects() {
         for (response, successful) in [
@@ -2562,12 +2694,13 @@ mod tests {
         ] {
             let (origin, server) = http_fixture(response);
             let destination = tempfile::NamedTempFile::new().unwrap();
-            let result = download_from(&format!("{origin}/artifact"),destination.path(),&AtomicBool::new(false),1024,&|_|{},DownloadSource::Loopback(origin));
+            let result = managed::download_from(&format!("{origin}/artifact"),destination.path(),&AtomicBool::new(false),1024,&|_|{},managed::DownloadSource::Loopback(origin));
             assert_eq!(result.is_ok(), successful, "{result:?}");
             if successful { assert_eq!(std::fs::read(destination.path()).unwrap(), b"abc"); }
             server.join().unwrap();
         }
     }
+
     #[test]
     fn download_cancellation_terminates_a_pending_transfer_without_activation() {
         use std::io::{Read, Write};
@@ -2590,13 +2723,13 @@ mod tests {
         let destination = tempfile::NamedTempFile::new().unwrap();
         let path = destination.path().to_owned();
         let worker = std::thread::spawn(move || {
-            download_from(
+            managed::download_from(
                 &format!("{origin}/artifact"),
                 &path,
                 &worker_cancel,
                 1024,
                 &|_| {},
-                DownloadSource::Loopback(origin),
+                managed::DownloadSource::Loopback(origin),
             )
         });
         accepted_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -2605,6 +2738,7 @@ mod tests {
         release_tx.send(()).unwrap();
         server.join().unwrap();
     }
+
     #[test]
     #[ignore = "opt-in official downloads and real five-server completion acceptance"]
     fn required_catalog_install_and_completion_acceptance() {
@@ -2623,6 +2757,7 @@ mod tests {
             r#"{"type":"object","properties":{"property":{"type":"string","description":"Name shown in the fixture"}}}"#,
         )
         .unwrap();
+
         for (id, file, text, expected) in [
             (
                 "rust-analyzer",

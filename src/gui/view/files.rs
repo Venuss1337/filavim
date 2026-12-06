@@ -1,0 +1,743 @@
+//! File jobs, conflict decisions, recovery and shutdown. Executor results return to their owning document.
+use super::*;
+
+impl EditorView {
+    pub(super) fn workspace_file_busy(&self) -> bool {
+        self.files.has_pending_job()
+            || self.prompt
+            || self.files.quitting
+            || self
+                .confirmation
+                .as_ref()
+                .is_some_and(|c| !matches!(c.decision, Decision::Workspace { .. }))
+    }
+
+    pub fn open_initial(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async move {
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            (path.is_dir(), crate::paths::project_root(&path), path)
+        });
+        cx.spawn(async move |view, cx| {
+            let (directory, root, path) = task.await;
+            let _ = view.update(cx, |v, cx| {
+                v.services.root = root.clone();
+                v.explorer.root = root;
+
+                if directory {
+                    v.services.restart();
+                    v.services.root = path.clone();
+                    v.explorer
+                        .open(path, v.model.editor.config.navigation.clone());
+                    v.reconcile_editor_state(cx);
+                } else {
+                    v.request(
+                        Request::Open {
+                            path,
+                            revision: v.model.editor.buffer.revision,
+                        },
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn poll_recovery(&mut self, cx: &mut Context<Self>) {
+        if self.confirmation.is_some() {
+            return;
+        }
+
+        let events: Vec<_> = self
+            .recovery
+            .as_ref()
+            .map(|r| r.events.try_iter().collect())
+            .unwrap_or_default();
+
+        for event in events {
+            match event {
+                crate::recovery::Event::Available(entries) => {
+                    self.confirmation = Some(Confirmation {
+                        decision: Decision::Recovery(entries),
+                        document: self.model.id(),
+                        revision: self.model.editor.buffer.revision,
+                        selected: 0,
+                    });
+                    self.dismiss_popup();
+                    cx.notify();
+                }
+                crate::recovery::Event::Error(message) => {
+                    self.toast(crate::gui::toast::Category::Error, "Recovery", &message, cx)
+                }
+            }
+        }
+    }
+
+    /// Dispatch search independently of the serialized file jobs.
+    /// Results return to their owning document; reload/search also validate revision.
+    pub(super) fn request(&mut self, mut request: Request, cx: &mut Context<Self>) {
+        if matches!(request, Request::Search { .. }) {
+            self.start_search(
+                request,
+                search_refresh::Intent::Command {
+                    backwards: false,
+                    replacement: None,
+                },
+                cx,
+            );
+            return;
+        }
+
+        // Reject before changing close/reload intent: a second save must not
+        // attach a close request to the operation already in flight.
+        if (self.files.has_pending_job() || self.services.workspace_active())
+            && !matches!(request, Request::Clipboard(_))
+        {
+            self.model.editor.notify(
+                "A file/search operation is in progress; retry when it completes",
+                true,
+            );
+            cx.notify();
+            return;
+        }
+
+        match &mut request {
+            Request::Open { path, .. } | Request::Save { path, .. } => {
+                *path = crate::paths::absolute(&self.services.root, path)
+            }
+            _ => {}
+        }
+
+        if let Request::Open { path, .. } = &request
+            && self.files.reload.is_none()
+            && let Some(id) = self.model.find(path)
+        {
+            self.model.switch(id);
+            self.reconcile_editor_state(cx);
+            return;
+        }
+
+        if let Request::Save { path, quit, .. } = &request {
+            if self
+                .model
+                .find(path)
+                .is_some_and(|id| id != self.model.id())
+            {
+                self.model.editor.notify(
+                    "That path belongs to another open document; close it before Save As",
+                    true,
+                );
+                return;
+            }
+
+            if *quit {
+                self.files.quit_when_clean = self.model.order.len() == 1;
+                self.files.closing = Some(self.model.id());
+            }
+        }
+
+        match request {
+            Request::Clipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            Request::Quit => {
+                if self.model.order.len() == 1 {
+                    self.finish_quit(cx);
+                    return;
+                }
+
+                let id = self.model.id();
+                let _ = self.model.close_document(id, false);
+                self.reconcile_editor_state(cx);
+            }
+            r => {
+                let Some(mut job) = io::Job::from_request(r, self.model.editor.document_id) else {
+                    return;
+                };
+
+                self.files.begin_job(&mut job, &self.model);
+                let task = cx.background_executor().spawn(async move { job.run() });
+                cx.spawn(async move |view, cx| {
+                    let result = task.await;
+                    let _ = view.update(cx, |view, cx| view.finish_file_job(result, cx));
+                })
+                .detach();
+            }
+        }
+    }
+
+    pub(super) fn finish_file_job(
+        &mut self,
+        result: anyhow::Result<io::Done>,
+        cx: &mut Context<Self>,
+    ) {
+        self.files.job_document = None;
+
+        match result {
+            Ok(io::Done::Conflict {
+                path,
+                actual,
+                document,
+            }) => {
+                self.files.quit_when_clean = false;
+                self.files.closing = None;
+
+                if let Some(editor) = self.model.get(document) {
+                    let revision = editor.buffer.revision;
+                    self.confirmation = Some(Confirmation {
+                        document,
+                        revision,
+                        selected: 1,
+                        decision: Decision::Conflict {
+                            path,
+                            actual,
+                            overwrite: false,
+                        },
+                    });
+                    self.dismiss_popup();
+                }
+            }
+            Ok(io::Done::Open {
+                path,
+                text,
+                disk_state,
+                indentation,
+                ..
+            }) => {
+                let mut buffer = crate::buffer::Buffer::new(text, Some(path));
+                buffer.disk_state = Some(disk_state);
+                buffer.indentation = indentation;
+
+                if let Some(target) = self.files.reload.take() {
+                    if let Err(error) =
+                        self.model
+                            .reload(target.document_id, target.expected_revision, buffer)
+                    {
+                        self.model.editor.notify(error.to_string(), true);
+                    }
+                } else if let Err(error) = self.model.add(buffer, true) {
+                    self.model.editor.notify(error.to_string(), true);
+                }
+
+                self.viewport.cache = None;
+            }
+            Ok(
+                done
+                @ (io::Done::Save { document: id, .. } | io::Done::Search { document: id, .. }),
+            ) => {
+                let saved = matches!(&done, io::Done::Save { .. });
+                if matches!(&done, io::Done::Search { .. }) {
+                    self.viewport.cache = None;
+                }
+                if let Some(editor) = self.model.get_mut(id) {
+                    io::apply(editor, done);
+                }
+                if saved {
+                    self.services.saved(&self.model, id);
+                }
+                self.files.finish_pending_close(id, &mut self.model);
+            }
+            Err(error) => {
+                self.files.quit_when_clean = false;
+                self.files.reload = None;
+                self.destination = None;
+                self.files.closing = None;
+                self.toast(
+                    crate::gui::toast::Category::Error,
+                    "File operation failed",
+                    &format!("{error:#}"),
+                    cx,
+                );
+                self.model.editor.notify(format!("{error:#}"), true);
+            }
+        }
+
+        self.continue_quit(cx);
+        self.reconcile_editor_state(cx);
+    }
+
+    pub(super) fn save(&mut self, quit: bool, force_path: bool, cx: &mut Context<Self>) {
+        if self.model.editor.buffer.path.is_some() && !force_path {
+            if let Some(r) = self.model.editor.save(None, quit) {
+                self.request(r, cx);
+            }
+            return;
+        }
+
+        if self.prompt || self.files.has_pending_job() {
+            return;
+        }
+
+        self.prompt = true;
+        let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let document = self.model.editor.document_id;
+        let receiver = cx.prompt_for_new_path(&directory, Some("untitled.txt"));
+        cx.spawn(async move |view, cx| {
+            let result = receiver.await;
+            let _ = view.update(cx, |view, cx| {
+                view.prompt = false;
+
+                match result {
+                    Ok(Ok(Some(path))) if view.model.editor.document_id == document => {
+                        if let Some(r) = view.model.editor.save(Some(path), quit) {
+                            view.request(r, cx);
+                        }
+                    }
+                    Ok(Err(e)) => view.model.editor.notify(format!("{e:#}"), true),
+                    _ => {
+                        view.files.closing = None;
+                        view.files.quit_when_clean = false;
+                    }
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_picker(&mut self, cx: &mut Context<Self>) {
+        if self.prompt || self.files.has_pending_job() {
+            return;
+        }
+
+        self.prompt = true;
+        let document = self.model.editor.document_id;
+        let revision = self.model.editor.buffer.revision;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |view, cx| {
+            let result = receiver.await;
+            let _ = view.update(cx, |view, cx| {
+                view.prompt = false;
+
+                match result {
+                    Ok(Ok(Some(paths)))
+                        if view.model.editor.document_id == document
+                            && view.model.editor.buffer.revision == revision =>
+                    {
+                        if let Some(path) = paths.into_iter().next() {
+                            view.request(Request::Open { path, revision }, cx);
+                        }
+                    }
+                    Ok(Err(e)) => view.model.editor.notify(format!("{e:#}"), true),
+                    _ => {}
+                }
+
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn finish_quit(&mut self, cx: &mut Context<Self>) {
+        if self.services.workspace_active() {
+            self.model
+                .editor
+                .notify("Finish or cancel the workspace edit before closing", true);
+            return;
+        }
+
+        if self.files.quitting {
+            return;
+        }
+
+        self.files.quitting = true;
+        let recovery_flush = self.recovery.as_mut().map(|recovery| {
+            recovery.sync(&self.model);
+            recovery.flush()
+        });
+        let recovery_task = cx.background_executor().spawn(async move {
+            if let Some(flush) = recovery_flush {
+                let _ = flush.recv();
+            }
+        });
+        self.services.shutdown();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            for tick in 0..100 {
+                executor.timer(std::time::Duration::from_millis(50)).await;
+                let (stopped, installing) = view
+                    .update(cx, |v, _| (v.services.stopped(), v.services.manager.busy))
+                    .unwrap_or((true, false));
+                if stopped || tick >= 29 && !installing {
+                    break;
+                }
+            }
+
+            recovery_task.await;
+            let _ = view.update(cx, |_, cx| cx.quit());
+        })
+        .detach();
+    }
+
+    pub(super) fn continue_quit(&mut self, cx: &mut Context<Self>) {
+        if !self.files.quit_when_clean || self.prompt || self.files.has_pending_job() {
+            return;
+        }
+        if self.model.dirty_ids().is_empty() {
+            self.finish_quit(cx);
+            return;
+        }
+
+        if let Some(window) = self.files.quit_window.take() {
+            cx.spawn(async move |_, cx| {
+                let _ = window.update(cx, |root, window, cx| {
+                    root.with_editor(window, cx, |view, window, cx| view.close(window, cx));
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.manager_ui.open = false;
+        self.files.quit_when_clean = true;
+        self.files.quit_window = window.window_handle().downcast();
+        let dirty_documents = self.model.dirty_ids();
+        if dirty_documents.is_empty() && !self.files.has_pending_job() {
+            self.finish_quit(cx);
+            return false;
+        }
+
+        if let Some(id) = dirty_documents.first().copied() {
+            self.model.switch(id);
+            self.close_document(id, window, cx);
+        }
+
+        false
+    }
+
+    pub(super) fn close_document(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.files.has_pending_job()
+            || self.services.workspace_active()
+            || self.prompt
+            || self.confirmation.is_some()
+        {
+            return;
+        }
+
+        let Some(editor) = self.model.get(id) else {
+            return;
+        };
+
+        if !editor.buffer.dirty() {
+            let _ = self.model.close_document(id, false);
+            self.reconcile_editor_state(cx);
+            return;
+        }
+
+        let revision = editor.buffer.revision;
+        self.dismiss_popup();
+        self.confirmation = Some(Confirmation {
+            decision: Decision::Close,
+            document: id,
+            revision,
+            selected: 2,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn workspace_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.confirmation.is_none()
+            && !self.files.has_pending_job()
+            && let Some(approval) = self.services.workspace_approval()
+        {
+            let token = approval.token;
+            self.dismiss_popup();
+            self.manager_ui.open = false;
+            self.confirmation = Some(Confirmation {
+                decision: Decision::Workspace {
+                    token,
+                    expanded: false,
+                    position: 0,
+                },
+                document: self.model.id(),
+                revision: self.model.editor.buffer.revision,
+                selected: 1,
+            });
+            cx.notify();
+        }
+    }
+
+    fn restore_documents(&mut self, entries: Vec<crate::recovery::Entry>) {
+        for entry in entries {
+            let path = entry.path.filter(|p| self.model.find(p).is_none());
+            let mut buffer = crate::buffer::Buffer::new(ropey::Rope::new(), path);
+            buffer.disk_state = entry.baseline;
+            buffer.insert(&entry.text);
+            buffer.mark_recovered();
+            buffer.cursor = entry.cursor.min(buffer.text.len_chars());
+            buffer.snap_cursor();
+
+            match self.model.add(buffer, true) {
+                Ok(id) => {
+                    if let Some(recovery) = &mut self.recovery {
+                        recovery.adopt(id, entry.source.clone());
+                    }
+                    self.recovered_sources.insert(id, entry.source);
+                }
+                Err(error) => self
+                    .model
+                    .editor
+                    .notify(format!("Recovery failed: {error:#}"), true),
+            }
+        }
+    }
+
+    pub(super) fn answer_confirmation(&mut self, answer: usize, cx: &mut Context<Self>) {
+        let Some(confirm) = self.confirmation.take() else {
+            return;
+        };
+
+        if let Decision::Workspace { token, .. } = confirm.decision {
+            self.services.file_busy = self.workspace_file_busy();
+            self.services
+                .workspace_answer(&self.model, token, answer == 0);
+            self.reconcile_editor_state(cx);
+            return;
+        }
+
+        if let Decision::Recovery(entries) = confirm.decision {
+            if answer == 0 {
+                self.restore_documents(entries);
+                self.reconcile_editor_state(cx);
+            } else {
+                if answer == 1
+                    && let Some(recovery) = &self.recovery
+                {
+                    recovery.discard(&entries);
+                }
+
+                cx.notify();
+            }
+
+            return;
+        }
+
+        if self
+            .model
+            .get(confirm.document)
+            .is_none_or(|e| e.buffer.revision != confirm.revision)
+        {
+            self.files.quit_when_clean = false;
+            self.model
+                .editor
+                .notify("Document changed; close it again to confirm", true);
+            cx.notify();
+            return;
+        }
+
+        if let Decision::Conflict {
+            path,
+            actual,
+            overwrite,
+        } = confirm.decision
+        {
+            self.model.switch(confirm.document);
+
+            if overwrite {
+                if answer == 0 {
+                    self.files.overwrite = Some(actual);
+                    if let Some(request) = self.model.editor.save(Some(path), false) {
+                        self.request(request, cx);
+                    }
+                }
+            } else {
+                match answer {
+                    0 => {
+                        self.files.reload = Some(ReloadTarget {
+                            document_id: confirm.document,
+                            expected_revision: confirm.revision,
+                        });
+                        self.request(
+                            Request::Open {
+                                path,
+                                revision: confirm.revision,
+                            },
+                            cx,
+                        );
+                    }
+                    2 => self.save(false, true, cx),
+                    3 => {
+                        self.confirmation = Some(Confirmation {
+                            document: confirm.document,
+                            revision: confirm.revision,
+                            selected: 1,
+                            decision: Decision::Conflict {
+                                path,
+                                actual,
+                                overwrite: true,
+                            },
+                        })
+                    }
+                    _ => {}
+                }
+            }
+
+            cx.notify();
+            return;
+        }
+
+        match answer {
+            0 => {
+                self.model.switch(confirm.document);
+                self.files.closing = Some(confirm.document);
+                self.save(false, false, cx);
+            }
+            1 => {
+                let _ = self.model.close_document(confirm.document, true);
+                self.continue_quit(cx);
+                self.reconcile_editor_state(cx);
+            }
+            _ => {
+                self.files.quit_when_clean = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn project_picker(&mut self, cx: &mut Context<Self>) {
+        if self.prompt {
+            return;
+        }
+
+        self.prompt = true;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open project".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = receiver.await;
+            let _ = view.update(cx, |v, cx| {
+                v.prompt = false;
+
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(root) = paths.into_iter().next()
+                {
+                    v.services.restart();
+                    v.services.root = root.clone();
+                    v.explorer
+                        .open(root, v.model.editor.config.navigation.clone());
+                    v.reconcile_editor_state(cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl EditorView {
+    pub(super) fn synchronize_recovery(&mut self) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.sync(&self.model);
+            let mut obsolete = Vec::new();
+            self.recovered_sources.retain(|id, path| {
+                if self.model.get(*id).is_none_or(|e| !e.buffer.dirty()) {
+                    obsolete.push(path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !obsolete.is_empty() {
+                recovery.discard_paths(obsolete);
+            }
+        }
+    }
+    pub(super) fn apply_pending_navigation(&mut self) {
+        if let Some(NavigationTarget {
+            path,
+            position,
+            encoding,
+        }) = &self.destination
+            && self
+                .model
+                .editor
+                .buffer
+                .path
+                .as_ref()
+                .is_some_and(|p| crate::paths::path_key(p) == crate::paths::path_key(path))
+        {
+            if let Ok(at) = crate::lsp::offset(&self.model.editor.buffer.text, *position, *encoding)
+            {
+                self.model.editor.buffer.cursor = at;
+                self.model.editor.buffer.snap_cursor();
+            }
+
+            self.destination = None;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FileLifecycle {
+    pub(super) job_document: Option<u64>,
+    closing: Option<u64>,
+    pub(super) quit_when_clean: bool,
+    quit_window: Option<WindowHandle<crate::gui::application::NativeWindow>>,
+    pub(super) quitting: bool,
+    pub(super) reload: Option<ReloadTarget>,
+    overwrite: Option<crate::files::DiskState>,
+}
+impl FileLifecycle {
+    pub(super) fn has_pending_job(&self) -> bool {
+        self.job_document.is_some()
+    }
+
+    fn finish_pending_close(&mut self, id: u64, documents: &mut crate::gui::documents::Documents) {
+        if self.closing == Some(id) {
+            self.closing = None;
+            if documents.get(id).is_some_and(|e| !e.buffer.dirty()) {
+                let _ = documents.close_document(id, false);
+            }
+        }
+    }
+
+    fn begin_job(&mut self, job: &mut io::Job, documents: &crate::gui::documents::Documents) {
+        if let io::Job::Save {
+            path,
+            expected,
+            protected,
+            ..
+        } = job
+        {
+            let buffer = &documents.editor.buffer;
+
+            if buffer
+                .path
+                .as_ref()
+                .is_some_and(|p| crate::paths::path_key(p) == crate::paths::path_key(path))
+            {
+                *expected = buffer
+                    .disk_state
+                    .clone()
+                    .unwrap_or(crate::files::DiskState::Missing);
+            }
+
+            *protected = documents
+                .order
+                .iter()
+                .filter(|id| **id != documents.id())
+                .filter_map(|id| documents.get(*id).and_then(|e| e.buffer.path.clone()))
+                .collect();
+
+            // Confirmed overwrite uses the disk state seen in the conflict dialog.
+            if let Some(approved) = self.overwrite.take() {
+                *expected = approved;
+            }
+        }
+
+        self.job_document = Some(match job {
+            io::Job::Open { document, .. }
+            | io::Job::Save { document, .. }
+            | io::Job::Search { document, .. } => *document,
+        });
+    }
+}

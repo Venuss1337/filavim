@@ -12,6 +12,7 @@ build = false
 default = ["native"]
 native = ["dep:gpui", "dep:image"]
 perf = []
+diagnostics = []
 gpui-tests = ["native", "gpui/test-support", "test-tools"]
 test-tools = []
 

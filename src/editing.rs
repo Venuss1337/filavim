@@ -1,66 +1,79 @@
 //! Predictable line editing. Edits use the existing Buffer history and scalar offsets.
 use crate::{buffer::Buffer, editor::Editor};
 use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indentation {
     pub tabs: bool,
     pub width: usize,
 }
+
 pub fn detect(text: &ropey::Rope) -> Option<Indentation> {
-    let mut tabs = 0;
-    let mut spaces = 0;
+    let mut tab_indented_lines = 0;
+    let mut space_indented_lines = 0;
     let mut width = 0;
+
     for line in text.lines().take(2000) {
-        let prefix: String = line
-            .chars()
-            .take_while(|c| matches!(c, ' ' | '\t'))
-            .collect();
         if line.chars().all(char::is_whitespace) {
             continue;
         }
-        if prefix.starts_with('\t') {
-            tabs += 1;
-        } else if !prefix.is_empty() {
-            spaces += 1;
-            let count = prefix.chars().take_while(|c| *c == ' ').count();
-            width = if width == 0 { count } else { gcd(width, count) };
+
+        let mut characters = line.chars();
+
+        match characters.next() {
+            Some('\t') => tab_indented_lines += 1,
+            Some(' ') => {
+                space_indented_lines += 1;
+                let count = 1 + characters.take_while(|&character| character == ' ').count();
+                width = if width == 0 { count } else { gcd(width, count) };
+            }
+            _ => {}
         }
     }
-    if tabs > spaces {
+
+    if tab_indented_lines > space_indented_lines {
         Some(Indentation {
             tabs: true,
             width: 4,
         })
-    } else if spaces > 0 && (2..=8).contains(&width) {
+    } else if space_indented_lines > 0 && (2..=8).contains(&width) {
         Some(Indentation { tabs: false, width })
     } else {
         None
     }
 }
+
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         (a, b) = (b, a % b);
     }
     a
 }
-fn rebase(position: usize, edits: &[(Range<usize>, String)]) -> usize {
+
+fn position_after_edits(position: usize, edits: &[(Range<usize>, String)]) -> usize {
     let mut delta: isize = 0;
+
     for (range, text) in edits {
         if position < range.start {
             break;
         }
+
         let length = text.chars().count();
         if position <= range.end {
             return range.start.saturating_add_signed(delta) + length;
         }
+
         delta += length as isize - (range.end - range.start) as isize;
     }
+
     position.saturating_add_signed(delta)
 }
-fn apply(buffer: &mut Buffer, edits: &[(Range<usize>, String)]) {
-    let cursor = rebase(buffer.cursor, edits);
+
+fn apply_line_edits(buffer: &mut Buffer, edits: &[(Range<usize>, String)]) {
+    let cursor = position_after_edits(buffer.cursor, edits);
     buffer.end_group();
     buffer.begin_group();
+    // The ranges address the original text. Editing from the end keeps earlier offsets valid.
     for (range, text) in edits.iter().rev() {
         buffer.replace(range.clone(), text);
     }
@@ -68,6 +81,7 @@ fn apply(buffer: &mut Buffer, edits: &[(Range<usize>, String)]) {
     buffer.cursor = cursor.min(buffer.text.len_chars());
     buffer.snap_cursor();
 }
+
 impl Editor {
     pub fn indentation(&self) -> Indentation {
         if self.config.detect_indentation
@@ -78,30 +92,34 @@ impl Editor {
             }
             return style;
         }
+
         Indentation {
             tabs: !self.config.expand_tabs,
             width: self.config.tab_width,
         }
     }
+
     pub fn indent_unit(&self) -> String {
         let style = self.indentation();
+
         if style.tabs {
             "\t".into()
         } else {
             " ".repeat(style.width)
         }
     }
+
     fn selected_rows(&self) -> Range<usize> {
         let range = self
             .selection()
             .unwrap_or(self.buffer.cursor..self.buffer.cursor);
-        self.buffer.text.char_to_line(range.start)
-            ..self
-                .buffer
-                .text
-                .char_to_line(range.end.saturating_sub(1).max(range.start))
-                + 1
+        // A selection ending at the start of a line excludes that line.
+        let last_character = range.end.saturating_sub(1).max(range.start);
+        let first_row = self.buffer.text.char_to_line(range.start);
+        let last_row = self.buffer.text.char_to_line(last_character);
+        first_row..last_row + 1
     }
+
     pub fn toggle_comment(&mut self) {
         let extension = self
             .buffer
@@ -121,19 +139,20 @@ impl Editor {
         };
         let rows = self.selected_rows();
         let mut lines = Vec::new();
+
         for row in rows {
             let start = self.buffer.text.line_to_char(row);
             let line = self.buffer.text.line(row).to_string();
-            let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
-            let byte = line
-                .char_indices()
-                .nth(indent)
-                .map_or(line.len(), |(i, _)| i);
-            if line[byte..].trim().is_empty() {
+            let content = line.trim_start_matches([' ', '\t']);
+            if content.trim().is_empty() {
                 continue;
             }
-            lines.push((start + indent, line[byte..].to_owned()));
+
+            // Spaces and tabs each occupy one byte and one scalar.
+            let indentation = line.len() - content.len();
+            lines.push((start + indentation, content.to_owned()));
         }
+
         let uncomment = !lines.is_empty() && lines.iter().all(|(_, line)| line.starts_with(marker));
         let edits: Vec<_> = lines
             .into_iter()
@@ -146,18 +165,22 @@ impl Editor {
                 }
             })
             .collect();
-        self.anchor = self.anchor.map(|a| rebase(a, &edits));
-        apply(&mut self.buffer, &edits);
+
+        self.anchor = self.anchor.map(|a| position_after_edits(a, &edits));
+        apply_line_edits(&mut self.buffer, &edits);
         if self.mode == crate::editor::Mode::Insert {
             self.buffer.begin_group();
         }
     }
+
     pub fn indent_lines(&mut self, backwards: bool) {
         let style = self.indentation();
         let unit = self.indent_unit();
         let mut edits = Vec::new();
+
         for row in self.selected_rows() {
             let start = self.buffer.text.line_to_char(row);
+
             if backwards {
                 let mut chars = self.buffer.text.line(row).chars();
                 let count = match chars.next() {
@@ -177,18 +200,21 @@ impl Editor {
                 edits.push((start..start, unit.clone()));
             }
         }
-        self.anchor = self.anchor.map(|a| rebase(a, &edits));
-        apply(&mut self.buffer, &edits);
+
+        self.anchor = self.anchor.map(|a| position_after_edits(a, &edits));
+        apply_line_edits(&mut self.buffer, &edits);
         if self.mode == crate::editor::Mode::Insert {
             self.buffer.begin_group();
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{config::Config, editor::Mode};
     use ropey::Rope;
+
     fn editor(text: &str, extension: &str) -> Editor {
         let mut e = Editor::new(Config::default());
         e.set_buffer(Buffer::new(
@@ -197,6 +223,7 @@ mod tests {
         ));
         e
     }
+
     #[test]
     fn comments_preserve_indent_crlf_and_group_undo() {
         for extension in ["rs", "js", "ts", "tsx", "c", "cpp"] {
@@ -212,6 +239,7 @@ mod tests {
             e.buffer.undo();
             assert!(e.buffer.text.to_string().contains("//"));
         }
+
         let mut e = editor("  x\n", "py");
         e.toggle_comment();
         assert_eq!(e.buffer.text.to_string(), "  # x\n");
@@ -220,6 +248,7 @@ mod tests {
         assert!(e.error);
         assert_eq!(e.buffer.text.to_string(), "{}");
     }
+
     #[test]
     fn detection_and_selected_unindent() {
         assert_eq!(
@@ -239,6 +268,7 @@ mod tests {
         e.buffer.undo();
         assert_eq!(e.buffer.text.to_string(), "    x\n    y");
     }
+
     #[test]
     fn comment_transaction_keeps_subsequent_insert_typing_grouped() {
         let mut e = editor("x", "rs");
@@ -252,6 +282,7 @@ mod tests {
         e.buffer.undo();
         assert_eq!(e.buffer.text.to_string(), "x");
     }
+
     #[test]
     fn mixed_comments_preserve_blank_lines_and_round_trip_as_one_transaction() {
         let text = "  // one\r\n  two\r\n\r\n";
@@ -267,6 +298,7 @@ mod tests {
         assert!(e.buffer.redo());
         assert_eq!(e.buffer.text.to_string(), text);
     }
+
     #[test]
     fn explicit_configuration_overrides_detected_indentation() {
         let mut e = editor("if ready:", "py");
@@ -284,6 +316,7 @@ mod tests {
         e.act(crate::input::Action::Newline);
         assert_eq!(e.buffer.text.to_string(), "if ready:\n\t");
     }
+
     #[test]
     fn python_comment_ending_in_colon_does_not_open_a_block() {
         let mut e = editor("    # explanation:", "py");

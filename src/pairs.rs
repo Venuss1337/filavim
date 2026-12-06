@@ -2,6 +2,7 @@
 use crate::buffer::Buffer;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -14,6 +15,7 @@ pub struct Config {
     /// Extension -> two-character strings; an empty list disables that language.
     pub languages: BTreeMap<String, Vec<String>>,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -27,6 +29,7 @@ impl Default for Config {
         }
     }
 }
+
 #[derive(Debug)]
 struct Pair {
     open: usize,
@@ -35,32 +38,39 @@ struct Pair {
     right: char,
     untouched: bool,
 }
+
 #[derive(Default)]
 pub struct Pairs {
     revision: u64,
     marks: Vec<Pair>,
 }
+
 impl Pairs {
-    pub fn sync(&mut self, b: &Buffer) {
-        if self.revision == b.revision {
+    pub fn sync(&mut self, buffer: &Buffer) {
+        if self.revision == buffer.revision {
             return;
         }
-        if let Some(changes) = b.changes_since(self.revision) {
-            for c in changes {
-                let n = c.text.chars().count();
-                let delta = n as isize - c.range.len() as isize;
-                self.marks.retain_mut(|p| {
-                    if c.range.contains(&p.open) || c.range.contains(&p.close) {
+
+        if let Some(changes) = buffer.changes_since(self.revision) {
+            for change in changes {
+                let inserted_chars = change.text.chars().count();
+                let delta = inserted_chars as isize - change.range.len() as isize;
+                self.marks.retain_mut(|pair| {
+                    if change.range.contains(&pair.open) || change.range.contains(&pair.close) {
                         return false;
                     }
-                    if c.range.start > p.open && c.range.start <= p.close && n > 0 {
-                        p.untouched = false;
+                    if change.range.start > pair.open
+                        && change.range.start <= pair.close
+                        && inserted_chars > 0
+                    {
+                        pair.untouched = false;
                     }
-                    if c.range.end <= p.open {
-                        p.open = p.open.saturating_add_signed(delta);
+
+                    if change.range.end <= pair.open {
+                        pair.open = pair.open.saturating_add_signed(delta);
                     }
-                    if c.range.end <= p.close {
-                        p.close = p.close.saturating_add_signed(delta);
+                    if change.range.end <= pair.close {
+                        pair.close = pair.close.saturating_add_signed(delta);
                     }
                     true
                 });
@@ -68,13 +78,15 @@ impl Pairs {
         } else {
             self.marks.clear();
         }
-        self.revision = b.revision;
-        self.marks.retain(|p| {
-            p.close < b.text.len_chars()
-                && b.text.char(p.open) == p.left
-                && b.text.char(p.close) == p.right
+
+        self.revision = buffer.revision;
+        self.marks.retain(|pair| {
+            pair.close < buffer.text.len_chars()
+                && buffer.text.char(pair.open) == pair.left
+                && buffer.text.char(pair.close) == pair.right
         });
     }
+
     pub fn record(&mut self, b: &Buffer, open: usize, close: usize, left: char, right: char) {
         self.sync(b);
         if self.marks.len() >= 256 {
@@ -89,6 +101,7 @@ impl Pairs {
         });
         self.revision = b.revision;
     }
+
     pub fn completion_range(
         &mut self,
         b: &Buffer,
@@ -96,6 +109,7 @@ impl Pairs {
         text: &str,
     ) -> std::ops::Range<usize> {
         self.sync(b);
+
         if let Some(p) = self
             .marks
             .iter()
@@ -106,10 +120,13 @@ impl Pairs {
                 range.end = p.close + 1;
             }
         }
+
         range
     }
+
     pub fn overtype(&mut self, b: &mut Buffer, c: char) -> bool {
         self.sync(b);
+
         if matches!(c, '"' | '\'' | '`') {
             let mut at = b.cursor;
             let mut escapes = 0;
@@ -117,10 +134,12 @@ impl Pairs {
                 at -= 1;
                 escapes += 1;
             }
+
             if escapes % 2 == 1 {
                 return false;
             }
         }
+
         if let Some(i) = self
             .marks
             .iter()
@@ -133,8 +152,10 @@ impl Pairs {
             false
         }
     }
+
     pub fn delete(&mut self, b: &mut Buffer) -> bool {
         self.sync(b);
+
         if let Some(i) = self
             .marks
             .iter()
@@ -148,8 +169,10 @@ impl Pairs {
             false
         }
     }
+
     pub fn newline(&mut self, b: &mut Buffer, indent: &str) -> bool {
         self.sync(b);
+
         if let Some(p) = self.marks.iter().find(|p| {
             p.open + 1 == b.cursor && p.close == b.cursor && matches!(p.left, '{' | '[' | '(')
         }) {
@@ -169,13 +192,16 @@ impl Pairs {
             self.sync(b);
             return true;
         }
+
         false
     }
 }
+
 pub fn surround_closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
     if !config.enabled {
         return None;
     }
+
     let ext = b.path.as_ref()?.extension()?.to_str()?.to_ascii_lowercase();
     let custom = config.languages.get(&ext);
     let allowed = matches!(
@@ -233,6 +259,7 @@ pub fn surround_closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
         })
     }
 }
+
 pub fn closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
     let right = surround_closer(b, c, config)?;
     let ext = b.path.as_ref()?.extension()?.to_str()?.to_ascii_lowercase();
@@ -247,30 +274,40 @@ pub fn closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
     {
         return None;
     }
+
     // Rust apostrophes also introduce lifetimes/labels, so default to conservative
     // literal pairing only after assignment or an opening delimiter.
     if c == '\'' && ext == "rs" && !prev.is_some_and(|p| matches!(p, '=' | '(' | '[' | ',')) {
         return None;
     }
-    let (comment, string) = context(b, &ext);
-    if comment && !config.in_comments || string && !config.in_strings {
-        return None;
+
+    match lexical_context(b, &ext) {
+        LexicalContext::Comment if !config.in_comments => None,
+        LexicalContext::String if !config.in_strings => None,
+        _ => Some(right),
     }
-    Some(right)
 }
-fn context(b: &Buffer, ext: &str) -> (bool, bool) {
+
+enum LexicalContext {
+    Code,
+    Comment,
+    String,
+}
+
+fn lexical_context(b: &Buffer, ext: &str) -> LexicalContext {
     let at = b.cursor;
     let mut start = b.text.line_to_char(b.row().saturating_sub(32));
     if at - start > 8192 {
         start = b.text.line_to_char(b.row());
     }
     if at - start > 8192 {
-        return (true, false);
+        return LexicalContext::Comment;
     }
     // Unknown truncated lexical state is handled conservatively.
     if start > 0 && b.text.char(start - 1) != '\n' {
-        return (true, false);
+        return LexicalContext::Comment;
     }
+
     let mut chars = b.text.slice(start..at).chars().peekable();
     let mut quote = None;
     let mut escaped = false;
@@ -278,21 +315,26 @@ fn context(b: &Buffer, ext: &str) -> (bool, bool) {
     let mut line = false;
     let mut previous = None;
     let hash = matches!(ext, "py" | "pyw" | "toml" | "yaml" | "yml" | "sh" | "bash");
+
     while let Some(c) = chars.next() {
         let prev = previous.replace(c);
+
         if line {
             if c == '\n' {
                 line = false;
             }
             continue;
         }
+
         if block {
             if c == '*' && chars.peek() == Some(&'/') {
                 chars.next();
                 block = false;
             }
+
             continue;
         }
+
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -301,8 +343,10 @@ fn context(b: &Buffer, ext: &str) -> (bool, bool) {
             } else if c == q {
                 quote = None;
             }
+
             continue;
         }
+
         if c == '/' && chars.peek() == Some(&'/') {
             line = true;
             chars.next();
@@ -325,8 +369,16 @@ fn context(b: &Buffer, ext: &str) -> (bool, bool) {
             quote = Some(c);
         }
     }
-    (line || block, quote.is_some())
+
+    if line || block {
+        LexicalContext::Comment
+    } else if quote.is_some() {
+        LexicalContext::String
+    } else {
+        LexicalContext::Code
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +388,7 @@ mod tests {
         gui::model::Model,
         input::Action,
     };
+
     fn editor(text: &str, ext: &str) -> Editor {
         let mut e = Editor::new(Config::default());
         e.set_buffer(Buffer::new(
@@ -346,6 +399,7 @@ mod tests {
         e.set_mode(Mode::Insert);
         e
     }
+
     #[test]
     fn nested_owned_closers_delete_overtype_and_undo() {
         let mut e = editor("", "js");
@@ -366,6 +420,7 @@ mod tests {
         e.type_character(')');
         assert_eq!(e.buffer.text, "())", "undo retires provenance");
     }
+
     #[test]
     fn escaped_quote_does_not_overtype_the_owned_string_terminator() {
         let mut e = editor("", "js");
@@ -378,6 +433,7 @@ mod tests {
         assert_eq!(e.buffer.text, "\"\\\"\"");
         assert_eq!(e.buffer.cursor, 4);
     }
+
     #[test]
     fn manual_closers_and_touched_pairs_are_not_deleted_or_skipped() {
         let mut e = editor(")", "js");
@@ -394,6 +450,7 @@ mod tests {
             "a touched pair is not an empty auto-pair"
         );
     }
+
     #[test]
     fn context_quotes_apostrophes_templates_plain_text_and_overrides() {
         for (text, ext, c, expected) in [
@@ -409,6 +466,7 @@ mod tests {
             e.type_character(c);
             assert_eq!(e.buffer.text, expected);
         }
+
         let mut e = editor("", "custom");
         e.config
             .pairs
@@ -423,6 +481,7 @@ mod tests {
         e.type_character('"');
         assert_eq!(e.buffer.text, "<Box title=\"\"");
     }
+
     #[test]
     fn multiline_indent_crlf_tabs_and_atomic_undo() {
         for tabs in [false, true] {
@@ -434,6 +493,7 @@ mod tests {
             e.buffer.begin_group();
             e.act(Action::Newline);
             let indent = if tabs { "\t" } else { "    " };
+
             assert_eq!(
                 e.buffer.text,
                 format!("    fn f() {{\r\n    {indent}\r\n    }}")
@@ -443,6 +503,7 @@ mod tests {
             assert_eq!(e.buffer.text, "    fn f() {}");
         }
     }
+
     #[test]
     fn reverse_unicode_visual_surround_is_one_transaction() {
         let mut e = editor("é😀x", "js");
@@ -457,6 +518,7 @@ mod tests {
         e.act(Action::Redo);
         assert_eq!(e.buffer.text, "(é😀)x");
     }
+
     #[test]
     fn paste_ime_and_programmatic_changes_bypass_pairing() {
         let mut m = Model::new(Config::default()).unwrap();
@@ -471,6 +533,7 @@ mod tests {
         m.editor.type_character(')');
         assert_eq!(m.editor.buffer.text, "([{\"😀)");
     }
+
     #[test]
     fn provenance_projects_intervening_edits_and_current_syntax_blocks_pairing() {
         let mut e = editor("", "js");

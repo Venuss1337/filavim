@@ -64,8 +64,8 @@ pub enum Done {
     },
 }
 impl Job {
-    pub fn from_request(r: Request, document: u64) -> Option<Self> {
-        match r {
+    pub fn from_request(request: Request, document: u64) -> Option<Self> {
+        match request {
             Request::Open { path, revision } => Some(Self::Open {
                 path,
                 revision,
@@ -217,15 +217,14 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
             editor.buffer.path = Some(path);
             editor.buffer.disk_state = Some(disk_state);
             editor.buffer.mark_saved(state);
-            editor.notify(
-                if editor.buffer.dirty() {
-                    "Snapshot saved; newer edits remain unsaved"
-                } else {
-                    "Saved"
-                },
-                false,
-            );
-            return quit && !editor.buffer.dirty();
+            let still_dirty = editor.buffer.dirty();
+            let message = if still_dirty {
+                "Snapshot saved; newer edits remain unsaved"
+            } else {
+                "Saved"
+            };
+            editor.notify(message, false);
+            return quit && !still_dirty;
         }
         Done::Search {
             results,

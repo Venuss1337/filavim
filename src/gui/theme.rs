@@ -89,64 +89,66 @@ impl Theme {
             _ => self.info,
         }
     }
-    pub fn new(c: &Config) -> Self {
-        let options = &c.appearance;
+    pub fn new(config: &Config) -> Self {
+        let options = &config.appearance;
         let color = |value: u32| -> Hsla {
             let mut color: Hsla = rgb(value).into();
             color.s *= options.saturation;
             color
         };
-        let moon = |role: Moon| color(role.resolve(&c.theme));
-        let cyber = options.name.map_or(c.theme_name == "cyberdream", |name| {
-            name == crate::appearance::ThemeName::Cyberdream
-        });
-        let p = Cyber::variant(options.variant);
+        let moon = |role: Moon| color(role.resolve(&config.theme));
+        let cyber = options
+            .name
+            .map_or(config.theme_name == "cyberdream", |name| {
+                name == crate::appearance::ThemeName::Cyberdream
+            });
+        let palette = Cyber::variant(options.variant);
         let mut t = if cyber {
             Self {
-                base: color(p.bg),
-                surface: color(p.bg_alt),
-                chrome: color(p.bg_alt),
-                active_tab: color(p.bg_highlight),
-                sidebar: color(p.bg_alt),
-                overlay: color(p.bg),
-                editor: color(p.bg),
-                muted: color(p.grey),
-                text: color(p.fg),
-                accent: color(p.cyan),
-                selection: color(p.bg_highlight),
-                popup_selection: color(p.bg_highlight),
-                error: color(p.red),
-                success: color(p.green),
-                secondary: color(p.grey),
-                border: color(p.bg_highlight),
-                popup_border: color(blend(p.bg_highlight, p.grey, 0.7)),
-                warning: color(p.yellow),
-                info: color(p.blue),
-                hint: color(p.cyan),
-                active_line: color(p.bg_highlight),
-                gutter: color(blend(p.bg_highlight, p.fg, 0.9)),
-                cursor: color(p.fg),
-                matched: color(p.cyan),
-                punctuation: color(p.fg),
-                search: color(p.fg),
-                search_text: color(p.bg_alt),
+                base: color(palette.bg),
+                surface: color(palette.bg_alt),
+                chrome: color(palette.bg_alt),
+                active_tab: color(palette.bg_highlight),
+                sidebar: color(palette.bg_alt),
+                overlay: color(palette.bg),
+                editor: color(palette.bg),
+                muted: color(palette.grey),
+                text: color(palette.fg),
+                accent: color(palette.cyan),
+                selection: color(palette.bg_highlight),
+                popup_selection: color(palette.bg_highlight),
+                error: color(palette.red),
+                success: color(palette.green),
+                secondary: color(palette.grey),
+                border: color(palette.bg_highlight),
+                popup_border: color(blend(palette.bg_highlight, palette.grey, 0.7)),
+                warning: color(palette.yellow),
+                info: color(palette.blue),
+                hint: color(palette.cyan),
+                active_line: color(palette.bg_highlight),
+                gutter: color(blend(palette.bg_highlight, palette.fg, 0.9)),
+                cursor: color(palette.fg),
+                matched: color(palette.cyan),
+                punctuation: color(palette.fg),
+                search: color(palette.fg),
+                search_text: color(palette.bg_alt),
                 italic_comments: options.italic_comments,
-                string: color(p.green),
-                number: color(p.orange),
-                function: color(p.blue),
-                keyword: color(p.orange),
-                type_color: color(p.purple),
-                constant: color(p.pink),
-                boolean: color(p.cyan),
-                operator: color(p.purple),
-                statement: color(p.magenta),
-                preprocessor: color(p.cyan),
-                kinds: [color(p.fg); 26],
+                string: color(palette.green),
+                number: color(palette.orange),
+                function: color(palette.blue),
+                keyword: color(palette.orange),
+                type_color: color(palette.purple),
+                constant: color(palette.pink),
+                boolean: color(palette.cyan),
+                operator: color(palette.purple),
+                statement: color(palette.magenta),
+                preprocessor: color(palette.cyan),
+                kinds: [color(palette.fg); 26],
                 modes: [
-                    color(p.blue),
-                    color(p.green),
-                    color(p.purple),
-                    color(p.cyan),
+                    color(palette.blue),
+                    color(palette.green),
+                    color(palette.purple),
+                    color(palette.cyan),
                 ],
             }
         } else {
@@ -200,31 +202,31 @@ impl Theme {
         };
         if cyber {
             for (kind, value) in [
-                (1, p.green),
-                (2, p.blue),
-                (3, p.blue),
-                (4, p.purple),
-                (5, p.green),
-                (6, p.orange),
-                (7, p.blue),
-                (8, p.blue),
-                (9, p.blue),
-                (10, p.red),
-                (11, p.orange),
-                (12, p.orange),
-                (13, p.orange),
-                (14, p.magenta),
-                (15, p.green),
-                (16, p.green),
-                (17, p.green),
-                (18, p.green),
-                (19, p.green),
-                (20, p.orange),
-                (21, p.pink),
-                (22, p.blue),
-                (23, p.green),
-                (24, p.magenta),
-                (25, p.pink),
+                (1, palette.green),
+                (2, palette.blue),
+                (3, palette.blue),
+                (4, palette.purple),
+                (5, palette.green),
+                (6, palette.orange),
+                (7, palette.blue),
+                (8, palette.blue),
+                (9, palette.blue),
+                (10, palette.red),
+                (11, palette.orange),
+                (12, palette.orange),
+                (13, palette.orange),
+                (14, palette.magenta),
+                (15, palette.green),
+                (16, palette.green),
+                (17, palette.green),
+                (18, palette.green),
+                (19, palette.green),
+                (20, palette.orange),
+                (21, palette.pink),
+                (22, palette.blue),
+                (23, palette.green),
+                (24, palette.magenta),
+                (25, palette.pink),
             ] {
                 t.kinds[kind] = color(value);
             }

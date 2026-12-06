@@ -11,19 +11,19 @@ pub fn detect(text: &ropey::Rope) -> Option<Indentation> {
     let mut spaces = 0;
     let mut width = 0;
     for line in text.lines().take(2000) {
-        let prefix: String = line
-            .chars()
-            .take_while(|c| matches!(c, ' ' | '\t'))
-            .collect();
         if line.chars().all(char::is_whitespace) {
             continue;
         }
-        if prefix.starts_with('\t') {
-            tabs += 1;
-        } else if !prefix.is_empty() {
-            spaces += 1;
-            let count = prefix.chars().take_while(|c| *c == ' ').count();
-            width = if width == 0 { count } else { gcd(width, count) };
+
+        let mut characters = line.chars();
+        match characters.next() {
+            Some('\t') => tabs += 1,
+            Some(' ') => {
+                spaces += 1;
+                let count = 1 + characters.take_while(|&character| character == ' ').count();
+                width = if width == 0 { count } else { gcd(width, count) };
+            }
+            _ => {}
         }
     }
     if tabs > spaces {
@@ -95,12 +95,11 @@ impl Editor {
         let range = self
             .selection()
             .unwrap_or(self.buffer.cursor..self.buffer.cursor);
-        self.buffer.text.char_to_line(range.start)
-            ..self
-                .buffer
-                .text
-                .char_to_line(range.end.saturating_sub(1).max(range.start))
-                + 1
+        // A selection ending at the start of a line excludes that line.
+        let last_character = range.end.saturating_sub(1).max(range.start);
+        let first_row = self.buffer.text.char_to_line(range.start);
+        let last_row = self.buffer.text.char_to_line(last_character);
+        first_row..last_row + 1
     }
     pub fn toggle_comment(&mut self) {
         let extension = self
@@ -124,15 +123,14 @@ impl Editor {
         for row in rows {
             let start = self.buffer.text.line_to_char(row);
             let line = self.buffer.text.line(row).to_string();
-            let indent = line.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
-            let byte = line
-                .char_indices()
-                .nth(indent)
-                .map_or(line.len(), |(i, _)| i);
-            if line[byte..].trim().is_empty() {
+            let content = line.trim_start_matches([' ', '\t']);
+            if content.trim().is_empty() {
                 continue;
             }
-            lines.push((start + indent, line[byte..].to_owned()));
+
+            // Spaces and tabs each occupy one byte and one scalar.
+            let indentation = line.len() - content.len();
+            lines.push((start + indentation, content.to_owned()));
         }
         let uncomment = !lines.is_empty() && lines.iter().all(|(_, line)| line.starts_with(marker));
         let edits: Vec<_> = lines

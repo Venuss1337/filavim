@@ -174,26 +174,16 @@ pub fn route(
     if control && key == "p" {
         return Route::Previous;
     }
+    let captures_input = matches!(
+        presentation,
+        Presentation::Picker | Presentation::ContextMenu
+    );
     if !modified {
         match key {
             "down" => return Route::Next,
             "up" => return Route::Previous,
-            "enter"
-                if enter
-                    || matches!(
-                        presentation,
-                        Presentation::Picker | Presentation::ContextMenu
-                    ) =>
-            {
-                return Route::Accept;
-            }
-            "tab"
-                if tab
-                    || matches!(
-                        presentation,
-                        Presentation::Picker | Presentation::ContextMenu
-                    ) =>
-            {
+            "enter" if enter || captures_input => return Route::Accept,
+            "tab" if tab || captures_input => {
                 return if shift {
                     Route::Previous
                 } else {
@@ -203,10 +193,8 @@ pub fn route(
             _ => {}
         }
     }
-    if matches!(
-        presentation,
-        Presentation::Picker | Presentation::ContextMenu
-    ) {
+
+    if captures_input {
         Route::Block
     } else {
         Route::Pass

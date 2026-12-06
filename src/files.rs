@@ -115,17 +115,20 @@ pub fn find(text: &Rope, query: &str, start: usize) -> Option<usize> {
     if pattern.is_empty() {
         return None;
     }
+
+    // KMP fallback lengths let the scan resume across Rope chunks without backing up.
     let mut failure = vec![0; pattern.len()];
     for i in 1..pattern.len() {
-        let mut j = failure[i - 1];
-        while j > 0 && pattern[i] != pattern[j] {
-            j = failure[j - 1];
+        let mut prefix_len = failure[i - 1];
+        while prefix_len > 0 && pattern[i] != pattern[prefix_len] {
+            prefix_len = failure[prefix_len - 1];
         }
-        if pattern[i] == pattern[j] {
-            j += 1;
+        if pattern[i] == pattern[prefix_len] {
+            prefix_len += 1;
         }
-        failure[i] = j;
+        failure[i] = prefix_len;
     }
+
     let scan = |from: usize, to: usize| {
         let mut matched = 0;
         for (offset, c) in text.slice(from..to).chars().enumerate() {
@@ -143,11 +146,9 @@ pub fn find(text: &Rope, query: &str, start: usize) -> Option<usize> {
     };
     let start = start.min(text.len_chars());
     scan(start, text.len_chars()).or_else(|| {
-        scan(
-            0,
-            (start + pattern.len().saturating_sub(1)).min(text.len_chars()),
-        )
-        .filter(|p| *p < start)
+        // Include matches that begin before the cursor and end after it.
+        let wrap_end = (start + pattern.len().saturating_sub(1)).min(text.len_chars());
+        scan(0, wrap_end).filter(|position| *position < start)
     })
 }
 

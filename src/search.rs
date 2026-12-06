@@ -137,9 +137,8 @@ pub fn project(ranges: &mut Vec<Range<usize>>, changes: &[crate::buffer::TextCha
         let inserted = change.text.chars().count();
         let removed = change.range.end - change.range.start;
         ranges.retain_mut(|range| {
-            if range.end <= change.range.start
-                && !(range.start == range.end && range.start == change.range.start)
-            {
+            let empty_at_edit = range.start == range.end && range.start == change.range.start;
+            if range.end <= change.range.start && !empty_at_edit {
                 return true;
             }
             if range.start >= change.range.end {

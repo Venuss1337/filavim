@@ -106,15 +106,17 @@ pub fn report() -> String {
         }
         let mut samples = samples.clone();
         samples.sort_unstable();
-        let p =
-            |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1] as f64 / 1000.;
+        let percentile_us = |percent: usize| {
+            let rank = (samples.len() * percent).div_ceil(100);
+            samples[rank - 1] as f64 / 1000.
+        };
         text.push_str(&format!(
             "{name}: n={} p50_us={:.2} p95_us={:.2} p99_us={:.2} max_us={:.2}\n",
             samples.len(),
-            p(50),
-            p(95),
-            p(99),
-            p(100)
+            percentile_us(50),
+            percentile_us(95),
+            percentile_us(99),
+            percentile_us(100)
         ));
     }
     text

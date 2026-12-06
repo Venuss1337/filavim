@@ -171,11 +171,13 @@ fn inspect_cached(
         } else if entry.len() > 3 {
             let status = entry[..2].to_owned();
             state.files.insert(repo.join(&entry[3..]), status.clone());
+            // With porcelain -z, the original name follows a rename/copy as a separate field.
             if status.contains('R') || status.contains('C') {
                 entries.next();
             }
         }
     }
+
     state.normalized_files = state
         .files
         .iter()

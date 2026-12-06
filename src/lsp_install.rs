@@ -70,6 +70,10 @@ fn relative(path: &Path) -> Result<()> {
     Ok(())
 }
 fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> Result<()> {
+    const MAX_ENTRIES: usize = 30_000;
+    const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+    const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
     let mut total = 0u64;
     let mut count = 0;
     if zip {
@@ -77,7 +81,7 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
         for index in 0..archive.len() {
             check(cancel)?;
             count += 1;
-            ensure!(count <= 30000, "Too many archive entries");
+            ensure!(count <= MAX_ENTRIES, "Too many archive entries");
             let mut member = archive.by_index(index)?;
             let path = member.enclosed_name().context("Archive path traversal")?;
             relative(&path)?;
@@ -94,7 +98,7 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
                 .checked_add(member.size())
                 .context("Archive size overflow")?;
             ensure!(
-                total <= 1024 * 1024 * 1024 && member.size() <= 256 * 1024 * 1024,
+                total <= MAX_EXTRACTED_BYTES && member.size() <= MAX_FILE_BYTES,
                 "Archive extraction limit exceeded"
             );
             std::fs::create_dir_all(destination.parent().unwrap())?;
@@ -113,7 +117,7 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
             check(cancel)?;
             let mut entry = entry?;
             count += 1;
-            ensure!(count <= 30000, "Too many archive entries");
+            ensure!(count <= MAX_ENTRIES, "Too many archive entries");
             let path = entry.path()?.into_owned();
             relative(&path)?;
             let kind = entry.header().entry_type();
@@ -132,7 +136,7 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
                 .checked_add(entry.size())
                 .context("Archive size overflow")?;
             ensure!(
-                total <= 1024 * 1024 * 1024 && entry.size() <= 256 * 1024 * 1024,
+                total <= MAX_EXTRACTED_BYTES && entry.size() <= MAX_FILE_BYTES,
                 "Archive extraction limit exceeded"
             );
             std::fs::create_dir_all(destination.parent().unwrap())?;

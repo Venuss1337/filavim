@@ -23,22 +23,18 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     } else {
         start
     };
-    for dir in start.ancestors() {
-        if [
-            ".git",
-            "Cargo.toml",
-            "package.json",
-            "pyproject.toml",
-            "go.mod",
-            ".filavim",
-        ]
-        .iter()
-        .any(|marker| dir.join(marker).exists())
-        {
-            return Some(dir.to_path_buf());
-        }
-    }
-    None
+    const MARKERS: &[&str] = &[
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        ".filavim",
+    ];
+    start
+        .ancestors()
+        .find(|directory| MARKERS.iter().any(|marker| directory.join(marker).exists()))
+        .map(Path::to_path_buf)
 }
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();

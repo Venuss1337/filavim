@@ -316,10 +316,13 @@ pub fn grep(
                 let prefix = format!("{}:{}:{}  ", item.label, line_number, column + 1);
                 let mut indices = Vec::new();
                 let prefix_len = prefix.graphemes(true).count() as u32;
-                for (i, (byte, g)) in excerpt.grapheme_indices(true).enumerate() {
-                    if ranges.iter().any(|r| {
-                        r.start < excerpt_start + byte + g.len() && r.end > excerpt_start + byte
-                    }) {
+                for (i, (byte, grapheme)) in excerpt.grapheme_indices(true).enumerate() {
+                    let start = excerpt_start + byte;
+                    let end = start + grapheme.len();
+                    if ranges
+                        .iter()
+                        .any(|range| range.start < end && range.end > start)
+                    {
                         indices.push(prefix_len + i as u32);
                     }
                 }

@@ -22,9 +22,11 @@ pub fn decode(path: &Path) -> anyhow::Result<Arc<RenderImage>> {
         metadata.is_file() && metadata.len() <= MAX_FILE,
         "Wallpaper must be a regular file no larger than 64 MiB"
     );
+
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_FILE, "Wallpaper exceeds 64 MiB");
+
     let header = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
     let format = header.format().context("Unrecognized wallpaper image")?;
     ensure!(
@@ -39,6 +41,7 @@ pub fn decode(path: &Path) -> anyhow::Result<Arc<RenderImage>> {
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_PIXELS,
         "Wallpaper exceeds 32 megapixels"
     );
+
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16384);
@@ -49,6 +52,8 @@ pub fn decode(path: &Path) -> anyhow::Result<Arc<RenderImage>> {
         .decode()
         .context("Cannot decode wallpaper")?
         .into_rgba8();
+
+    // GPUI consumes BGRA pixels; the image decoder yields RGBA.
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }

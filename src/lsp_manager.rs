@@ -779,6 +779,93 @@ fn safe_directory(data: &Path, id: &str, dir: &Path) -> Result<()> {
     );
     Ok(())
 }
+fn install_rust_analyzer(
+    release: &Value,
+    staging: &Path,
+    cancel: &AtomicBool,
+    report: &impl Fn(&str),
+) -> Result<()> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => bail!("rust-analyzer downloads support x86_64/aarch64 only"),
+    };
+    let target = match std::env::consts::OS {
+        "windows" => "pc-windows-msvc.zip",
+        "macos" => "apple-darwin.gz",
+        "linux" => "unknown-linux-gnu.gz",
+        _ => bail!("Unsupported rust-analyzer platform"),
+    };
+    let name = format!("rust-analyzer-{arch}-{target}");
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["name"] == name))
+        .context("Release has no executable for this OS/architecture")?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .context("Missing download URL")?;
+    ensure!(
+        url.starts_with("https://github.com/rust-lang/rust-analyzer/releases/download/"),
+        "Unexpected release download host/path"
+    );
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .context("No publisher asset SHA-256 available; refusing unverified executable")?;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid SHA-256 digest"
+    );
+    let archive = staging.join("download");
+    report("Downloading official executable and verifying SHA-256");
+    download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut downloaded_file = std::fs::File::open(&archive)?;
+    let mut chunk = [0; 65536];
+    loop {
+        check(cancel)?;
+        let bytes_read = downloaded_file.read(&mut chunk)?;
+        if bytes_read == 0 {
+            break;
+        }
+        hash.update(&chunk[..bytes_read]);
+    }
+    ensure!(
+        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest),
+        "Download SHA-256 mismatch"
+    );
+    let output = staging.join(if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    });
+    if cfg!(windows) {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)?;
+        let mut member = zip.by_name("rust-analyzer.exe")?;
+        ensure!(
+            member.size() <= 256 * 1024 * 1024,
+            "Uncompressed executable exceeds limit"
+        );
+        std::io::copy(&mut member, &mut std::fs::File::create(&output)?)?;
+    } else {
+        let mut gzip = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?)
+            .take(256 * 1024 * 1024 + 1);
+        let size = std::io::copy(&mut gzip, &mut std::fs::File::create(&output)?)?;
+        ensure!(
+            size <= 256 * 1024 * 1024,
+            "Uncompressed executable exceeds limit"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    std::fs::remove_file(archive)?;
+    Ok(())
+}
+
 fn install(
     data: &Path,
     entry: &Entry,
@@ -919,86 +1006,7 @@ fn install(
             })?;
         }
         Method::GithubClang => managed::install_clang(&release, staging.path(), cancel, report)?,
-        Method::GithubRust => {
-            let arch = match std::env::consts::ARCH {
-                "x86_64" => "x86_64",
-                "aarch64" => "aarch64",
-                _ => bail!("rust-analyzer downloads support x86_64/aarch64 only"),
-            };
-            let target = match std::env::consts::OS {
-                "windows" => "pc-windows-msvc.zip",
-                "macos" => "apple-darwin.gz",
-                "linux" => "unknown-linux-gnu.gz",
-                _ => bail!("Unsupported rust-analyzer platform"),
-            };
-            let name = format!("rust-analyzer-{arch}-{target}");
-            let asset = release["assets"]
-                .as_array()
-                .and_then(|a| a.iter().find(|v| v["name"] == name))
-                .context("Release has no executable for this OS/architecture")?;
-            let url = asset["browser_download_url"]
-                .as_str()
-                .context("Missing download URL")?;
-            ensure!(
-                url.starts_with("https://github.com/rust-lang/rust-analyzer/releases/download/"),
-                "Unexpected release download host/path"
-            );
-            let digest = asset["digest"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("sha256:"))
-                .context("No publisher asset SHA-256 available; refusing unverified executable")?;
-            ensure!(
-                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Invalid SHA-256 digest"
-            );
-            let archive = staging.path().join("download");
-            report("Downloading official executable and verifying SHA-256");
-            download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
-            use sha2::{Digest, Sha256};
-            let mut hash = Sha256::new();
-            let mut f = std::fs::File::open(&archive)?;
-            let mut buf = [0; 65536];
-            loop {
-                check(cancel)?;
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hash.update(&buf[..n]);
-            }
-            ensure!(
-                format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest),
-                "Download SHA-256 mismatch"
-            );
-            let output = staging.path().join(if cfg!(windows) {
-                "rust-analyzer.exe"
-            } else {
-                "rust-analyzer"
-            });
-            if cfg!(windows) {
-                let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)?;
-                let mut member = zip.by_name("rust-analyzer.exe")?;
-                ensure!(
-                    member.size() <= 256 * 1024 * 1024,
-                    "Uncompressed executable exceeds limit"
-                );
-                std::io::copy(&mut member, &mut std::fs::File::create(&output)?)?;
-            } else {
-                let mut gzip = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?)
-                    .take(256 * 1024 * 1024 + 1);
-                let size = std::io::copy(&mut gzip, &mut std::fs::File::create(&output)?)?;
-                ensure!(
-                    size <= 256 * 1024 * 1024,
-                    "Uncompressed executable exceeds limit"
-                );
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700))?;
-                }
-            }
-            std::fs::remove_file(archive)?;
-        }
+        Method::GithubRust => install_rust_analyzer(&release, staging.path(), cancel, report)?,
     }
     check(cancel)?;
     report("Validating executable and launch prerequisites");
@@ -1192,22 +1200,22 @@ pub fn selected_for(entry: &Entry, language: &str, prefs: &Preferences) -> bool 
     {
         return false;
     }
-    entry.complementary
-        || prefs.primary.get(language).map_or_else(
-            || {
-                lsp_catalog::CATALOG
-                    .iter()
-                    .find(|e| {
-                        !e.complementary
-                            && e.languages.contains(&language)
-                            && prefs.custom.contains_key(e.id)
-                            && !prefs.disabled.contains(e.id)
-                    })
-                    .or_else(|| lsp_catalog::primary(language))
-                    .is_some_and(|p| p.id == entry.id)
-            },
-            |id| id == entry.id,
-        )
+    if entry.complementary {
+        return true;
+    }
+    if let Some(selected) = prefs.primary.get(language) {
+        return selected == entry.id;
+    }
+
+    let configured_primary = lsp_catalog::CATALOG.iter().find(|candidate| {
+        !candidate.complementary
+            && candidate.languages.contains(&language)
+            && prefs.custom.contains_key(candidate.id)
+            && !prefs.disabled.contains(candidate.id)
+    });
+    configured_primary
+        .or_else(|| lsp_catalog::primary(language))
+        .is_some_and(|primary| primary.id == entry.id)
 }
 pub fn selected(entry: &Entry, prefs: &Preferences) -> bool {
     entry
@@ -1594,7 +1602,7 @@ fn execute(
             workspace: local,
             change,
         } => {
-            let p = if local {
+            let preferences = if local {
                 store
                     .workspaces
                     .entry(crate::paths::path_key(workspace))
@@ -1606,39 +1614,39 @@ fn execute(
                 Change::Enable(id, on) => {
                     ensure!(lsp_catalog::entry(&id).is_some(), "Unknown server");
                     if on {
-                        p.disabled.remove(&id);
-                        p.enabled.insert(id);
+                        preferences.disabled.remove(&id);
+                        preferences.enabled.insert(id);
                     } else {
-                        p.enabled.remove(&id);
-                        p.disabled.insert(id);
+                        preferences.enabled.remove(&id);
+                        preferences.disabled.insert(id);
                     }
                 }
                 Change::Select(id) => {
-                    let e = lsp_catalog::entry(&id).context("Unknown server")?;
+                    let entry = lsp_catalog::entry(&id).context("Unknown server")?;
                     ensure!(
-                        !e.complementary,
+                        !entry.complementary,
                         "Complementary tools do not replace primary servers"
                     );
-                    for l in e.languages {
-                        p.primary.insert((*l).into(), id.clone());
+                    for language in entry.languages {
+                        preferences.primary.insert((*language).into(), id.clone());
                     }
-                    p.disabled.remove(&id);
-                    p.enabled.insert(id);
+                    preferences.disabled.remove(&id);
+                    preferences.enabled.insert(id);
                 }
                 Change::Custom(id, launch) => {
                     ensure!(lsp_catalog::entry(&id).is_some(), "Unknown server");
                     validate_launch(&launch)?;
-                    p.custom.insert(id, launch);
+                    preferences.custom.insert(id, launch);
                 }
                 Change::Settings(id, settings) => {
                     ensure!(lsp_catalog::entry(&id).is_some(), "Unknown server");
                     ensure!(settings.is_object(), "Server settings must be an object");
-                    p.settings.insert(id, settings);
+                    preferences.settings.insert(id, settings);
                 }
                 Change::Dismiss(ids) => {
-                    p.dismissed.extend(ids);
+                    preferences.dismissed.extend(ids);
                 }
-                Change::All(disabled) => p.all_disabled = Some(disabled),
+                Change::All(disabled) => preferences.all_disabled = Some(disabled),
             }
             save(data, &store)?;
         }

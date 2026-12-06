@@ -627,16 +627,18 @@ impl Keymap {
             self.pending = candidate;
             return Some(Action::Noop);
         }
-        let had_pending = !self.pending.is_empty();
+        if self.pending.is_empty() {
+            return None;
+        }
+
+        // A failed chord still gives its final key a chance as a standalone binding.
         self.clear();
-        if had_pending {
+        Some(
             self.bindings
                 .get(&(mode, key))
                 .copied()
-                .or(Some(Action::Noop))
-        } else {
-            None
-        }
+                .unwrap_or(Action::Noop),
+        )
     }
 }
 fn validate_key(key: &str) -> Result<()> {

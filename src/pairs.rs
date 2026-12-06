@@ -41,26 +41,30 @@ pub struct Pairs {
     marks: Vec<Pair>,
 }
 impl Pairs {
-    pub fn sync(&mut self, b: &Buffer) {
-        if self.revision == b.revision {
+    pub fn sync(&mut self, buffer: &Buffer) {
+        if self.revision == buffer.revision {
             return;
         }
-        if let Some(changes) = b.changes_since(self.revision) {
-            for c in changes {
-                let n = c.text.chars().count();
-                let delta = n as isize - c.range.len() as isize;
-                self.marks.retain_mut(|p| {
-                    if c.range.contains(&p.open) || c.range.contains(&p.close) {
+
+        if let Some(changes) = buffer.changes_since(self.revision) {
+            for change in changes {
+                let inserted_chars = change.text.chars().count();
+                let delta = inserted_chars as isize - change.range.len() as isize;
+                self.marks.retain_mut(|pair| {
+                    if change.range.contains(&pair.open) || change.range.contains(&pair.close) {
                         return false;
                     }
-                    if c.range.start > p.open && c.range.start <= p.close && n > 0 {
-                        p.untouched = false;
+                    if change.range.start > pair.open
+                        && change.range.start <= pair.close
+                        && inserted_chars > 0
+                    {
+                        pair.untouched = false;
                     }
-                    if c.range.end <= p.open {
-                        p.open = p.open.saturating_add_signed(delta);
+                    if change.range.end <= pair.open {
+                        pair.open = pair.open.saturating_add_signed(delta);
                     }
-                    if c.range.end <= p.close {
-                        p.close = p.close.saturating_add_signed(delta);
+                    if change.range.end <= pair.close {
+                        pair.close = pair.close.saturating_add_signed(delta);
                     }
                     true
                 });
@@ -68,11 +72,12 @@ impl Pairs {
         } else {
             self.marks.clear();
         }
-        self.revision = b.revision;
-        self.marks.retain(|p| {
-            p.close < b.text.len_chars()
-                && b.text.char(p.open) == p.left
-                && b.text.char(p.close) == p.right
+
+        self.revision = buffer.revision;
+        self.marks.retain(|pair| {
+            pair.close < buffer.text.len_chars()
+                && buffer.text.char(pair.open) == pair.left
+                && buffer.text.char(pair.close) == pair.right
         });
     }
     pub fn record(&mut self, b: &Buffer, open: usize, close: usize, left: char, right: char) {

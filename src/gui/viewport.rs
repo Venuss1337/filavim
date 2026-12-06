@@ -28,24 +28,26 @@ impl VisibleLine {
             text: String::new(),
             boundaries: vec![(origin + offset, 0)],
         };
-        let mut at = origin + offset;
-        for g in rope_graphemes(line.slice(offset..)) {
-            if column >= left.saturating_add(columns).saturating_add(2) {
+        let mut document_offset = origin + offset;
+        let clip_end = left.saturating_add(columns).saturating_add(2);
+
+        for grapheme in rope_graphemes(line.slice(offset..)) {
+            if column >= clip_end {
                 break;
             }
-            let w = grapheme_width(&g, column, tabs);
-            if g == "\t" {
-                result.text.extend(std::iter::repeat_n(' ', w));
+            let width = grapheme_width(&grapheme, column, tabs);
+            if grapheme == "\t" {
+                result.text.extend(std::iter::repeat_n(' ', width));
             } else {
-                for c in g.chars() {
+                for c in grapheme.chars() {
                     result.text.push(if c.is_control() { '�' } else { c });
                 }
             }
-            at += g.chars().count();
-            result.boundaries.push((at, result.text.len()));
-            column += w;
+            document_offset += grapheme.chars().count();
+            result.boundaries.push((document_offset, result.text.len()));
+            column += width;
         }
-        result.end = at;
+        result.end = document_offset;
         result
     }
     pub fn byte_for_char(&self, at: usize) -> usize {

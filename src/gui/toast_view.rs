@@ -100,6 +100,45 @@ impl Render for ToastView {
                 Category::Warning => self.theme.warning,
                 Category::Error => self.theme.error,
             };
+            let header = div()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .h(px(21.))
+                .child(
+                    div()
+                        .text_color(color)
+                        .child(toast.notification.category.icon()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .child(SharedString::new(toast.notification.title.clone())),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(self.theme.secondary)
+                        .child(SharedString::new(toast.timestamp.clone())),
+                )
+                .child(
+                    div()
+                        .id(("toast-dismiss", id))
+                        .cursor_pointer()
+                        .px(px(3.))
+                        .text_color(self.theme.secondary)
+                        .child("×")
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            v.dismiss(id, cx);
+                        })),
+                );
+
             stack = stack.child(
                 div()
                     .id(("toast", id))
@@ -123,46 +162,7 @@ impl Render for ToastView {
                         v.schedule(cx);
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .h(px(21.))
-                            .child(
-                                div()
-                                    .text_color(color)
-                                    .child(toast.notification.category.icon()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_color(color)
-                                    .child(SharedString::new(toast.notification.title.clone())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(self.theme.secondary)
-                                    .child(SharedString::new(toast.timestamp.clone())),
-                            )
-                            .child(
-                                div()
-                                    .id(("toast-dismiss", id))
-                                    .cursor_pointer()
-                                    .px(px(3.))
-                                    .text_color(self.theme.secondary)
-                                    .child("×")
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        cx.stop_propagation();
-                                        v.dismiss(id, cx);
-                                    })),
-                            ),
-                    )
+                    .child(header)
                     .child(
                         div()
                             .h(px(1.))

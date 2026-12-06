@@ -153,10 +153,8 @@ impl Buffer {
         {
             return column;
         }
-        let start = self.text.line_to_char(self.row());
-        let column = self
-            .display_position(self.row(), self.cursor - start, usize::MAX, tab_width)
-            .1;
+
+        let column = self.column_at(self.cursor, tab_width);
         self.column_cache
             .set(Some((self.revision, self.cursor, tab_width, column)));
         column
@@ -288,7 +286,8 @@ impl Buffer {
         self.checkpoint();
         let start = range.start;
         let row = self.text.char_to_line(start);
-        let safe = self
+        // Editing can join adjacent graphemes, invalidating even the previous boundary.
+        let first_uncertain_offset = self
             .previous(start)
             .saturating_sub(self.text.line_to_char(row));
         self.display_lines.borrow_mut().retain_mut(|line| {
@@ -296,10 +295,12 @@ impl Buffer {
                 return false;
             }
             if line.row == row {
-                line.points.retain(|&(ch, _)| ch == 0 || ch < safe);
+                line.points
+                    .retain(|&(ch, _)| ch == 0 || ch < first_uncertain_offset);
             }
             true
         });
+
         let start_byte = self.text.char_to_byte(start);
         let old_end_byte = self.text.char_to_byte(range.end);
         let start_position = tree_sitter::Point::new(row, start_byte - self.text.line_to_byte(row));
@@ -309,6 +310,7 @@ impl Buffer {
         let ranges = crate::coordinates::journal_ranges(&self.text, &range);
         let inserted_end = start + text.chars().count();
         self.last_change = Some((start, range.end, inserted_end));
+
         self.text.remove(range.clone());
         self.text.insert(start, text);
         self.cursor = inserted_end;

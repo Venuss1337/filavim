@@ -82,7 +82,11 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
 pub fn smoke_lsp(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
     let mut config = crate::config::Config::default();
     config.lsp.servers.retain(|s| s.name == "rust");
-    config.lsp.servers[0].initialization_options = serde_json::json!({"checkOnSave":false,"cargo":{"buildScripts":{"enable":false}},"procMacro":{"enable":false}});
+    config.lsp.servers[0].initialization_options = serde_json::json!({
+        "checkOnSave": false,
+        "cargo": {"buildScripts": {"enable": false}},
+        "procMacro": {"enable": false}
+    });
     let tools = tempfile::tempdir()?;
     run_inner(
         Some(path),
@@ -102,7 +106,7 @@ fn run_inner(
 ) -> anyhow::Result<()> {
     let model = model::Model::new(config)?;
     let failure = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let result = failure.clone();
+    let startup_error = failure.clone();
     Application::new().run(move |cx: &mut App| {
         if let Some(p) = &report {
             let _ = std::fs::write(p, "application callback\n");
@@ -171,7 +175,7 @@ fn run_inner(
         }
         cx.activate(true);
     });
-    let error = result.borrow_mut().take();
+    let error = startup_error.borrow_mut().take();
     if let Some(error) = error {
         return Err(error);
     }

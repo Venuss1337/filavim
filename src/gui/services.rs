@@ -123,6 +123,48 @@ struct Server {
     retries: usize,
     retry_at: Option<std::time::Instant>,
 }
+impl Server {
+    fn sync_document(&mut self, id: u64, path: &std::path::Path, language: &str, buffer: &Buffer) {
+        if self.stopped {
+            return;
+        }
+        let Ok(uri) = lsp::uri(path) else { return };
+        let previous = self.documents.get(&id);
+        if previous
+            .is_some_and(|(old_uri, revision)| *old_uri == uri && *revision == buffer.revision)
+        {
+            return;
+        }
+
+        // A path change closes the old URI before opening the same buffer under its new name.
+        let previous_revision = match previous {
+            Some((old_uri, revision)) if old_uri == &uri => Some(*revision),
+            Some((old_uri, _)) => {
+                self.client.notify(
+                    "textDocument/didClose",
+                    json!({"textDocument": {"uri": old_uri}}),
+                );
+                None
+            }
+            None => None,
+        };
+        let changes = previous_revision.and_then(|revision| {
+            buffer
+                .changes_since(revision)
+                .map(|edits| (revision, edits))
+        });
+        self.client.document_changes(
+            uri.clone(),
+            language.into(),
+            buffer.revision,
+            buffer.text.clone(),
+            previous_revision.is_none(),
+            changes,
+        );
+        self.documents.insert(id, (uri, buffer.revision));
+    }
+}
+
 const LSP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 #[derive(Clone)]
 struct Pending {
@@ -742,73 +784,55 @@ impl Services {
         self.notifications
             .push_back(super::toast::Notification::new(category, title, message));
     }
-    pub fn update(&mut self, docs: &Documents) {
-        if self.shutting_down || self.workspace_executing {
-            return;
-        }
-        let live: BTreeSet<_> = docs.order.iter().copied().collect();
-        self.syntax_spans.retain(|id, _| live.contains(id));
-        self.syntax_sent.retain(|id, _| live.contains(id));
-        self.diagnostic_epochs.retain(|id, _| live.contains(id));
-        let closed: Vec<_> = self
-            .diagnostics
-            .keys()
-            .filter(|(_, id)| !live.contains(id))
-            .cloned()
-            .collect();
-        for key in closed {
-            if let Some(old) = self.diagnostics.remove(&key) {
-                self.retire(old);
-            }
-        }
-        if let Some(s) = &self.syntax {
-            s.retain_documents(&live);
-        }
-        let e = &docs.editor;
-        let id = e.document_id;
-        if e.config.syntax && e.buffer.text.len_bytes() <= e.config.syntax_max_bytes {
-            let old = self.syntax_sent.get(&id);
-            if old.is_none_or(|(rev, _, path)| *rev != e.buffer.revision || *path != e.buffer.path)
-            {
-                let changes = old
-                    .and_then(|(rev, _, _)| e.buffer.changes_since(*rev))
-                    .unwrap_or_default();
-                let generation = self
-                    .syntax
-                    .get_or_insert_with(SyntaxService::new)
-                    .request_changes(
-                        id,
-                        e.buffer.revision,
-                        e.buffer.text.clone(),
-                        e.buffer.path.as_deref(),
-                        changes,
-                    );
-                self.syntax_sent
-                    .insert(id, (e.buffer.revision, generation, e.buffer.path.clone()));
-            }
-        } else {
+    fn schedule_syntax(&mut self, editor: &crate::editor::Editor) {
+        let id = editor.document_id;
+        let buffer = &editor.buffer;
+        if !editor.config.syntax || buffer.text.len_bytes() > editor.config.syntax_max_bytes {
             self.syntax_spans.remove(&id);
             self.syntax_sent.remove(&id);
+            return;
         }
+
+        let previous = self.syntax_sent.get(&id);
+        if previous
+            .is_some_and(|(revision, _, path)| *revision == buffer.revision && *path == buffer.path)
+        {
+            return;
+        }
+        let changes = previous
+            .and_then(|(revision, _, _)| buffer.changes_since(*revision))
+            .unwrap_or_default();
+        let syntax = self.syntax.get_or_insert_with(SyntaxService::new);
+        let generation = syntax.request_changes(
+            id,
+            buffer.revision,
+            buffer.text.clone(),
+            buffer.path.as_deref(),
+            changes,
+        );
+        self.syntax_sent
+            .insert(id, (buffer.revision, generation, buffer.path.clone()));
+    }
+
+    fn reconcile_language_ui(&mut self, docs: &Documents) {
+        let editor = &docs.editor;
         let compatible = self.completion.as_ref().is_some_and(|session| {
-            e.mode == session.mode && session.compatible(docs.id(), &e.buffer)
+            editor.mode == session.mode && session.compatible(docs.id(), &editor.buffer)
         });
         if compatible {
             if self
                 .completion
                 .as_ref()
-                .is_some_and(|c| c.revision != e.buffer.revision)
+                .is_some_and(|c| c.revision != editor.buffer.revision)
             {
                 self.accept_when_ready = None;
             }
             if let Some(session) = &mut self.completion {
-                session.advance(&e.buffer);
+                session.advance(&editor.buffer);
             }
-            if self
-                .panel
-                .as_ref()
-                .is_none_or(|p| p.revision != e.buffer.revision || p.cursor != e.buffer.cursor)
-            {
+            if self.panel.as_ref().is_none_or(|p| {
+                p.revision != editor.buffer.revision || p.cursor != editor.buffer.cursor
+            }) {
                 self.publish_completion(docs);
             }
         } else if let Some(old) = self.completion.take() {
@@ -838,11 +862,9 @@ impl Services {
                     return true;
                 }
                 docs.id() != p.document
-                    || docs.get(p.document).is_none_or(|e| {
-                        e.buffer.revision != p.revision
-                            || e.buffer.cursor != p.cursor
-                            || e.mode != p.mode
-                    })
+                    || editor.buffer.revision != p.revision
+                    || editor.buffer.cursor != p.cursor
+                    || editor.mode != p.mode
             })
             .map(|(id, _)| *id)
             .collect();
@@ -854,20 +876,49 @@ impl Services {
             }
         }
         if self.panel.as_ref().is_some_and(|p| {
-            docs.get(p.document).is_none_or(|e| {
-                e.buffer.revision != p.revision || e.mode != p.mode || e.buffer.cursor != p.cursor
-            }) || docs.id() != p.document
+            docs.id() != p.document
+                || editor.buffer.revision != p.revision
+                || editor.mode != p.mode
+                || editor.buffer.cursor != p.cursor
         }) {
             self.panel = None;
         }
         if self.signature.as_ref().is_some_and(|p| {
             p.document != docs.id()
-                || p.revision != e.buffer.revision
-                || p.cursor != e.buffer.cursor
-                || p.mode != e.mode
+                || p.revision != editor.buffer.revision
+                || p.cursor != editor.buffer.cursor
+                || p.mode != editor.mode
         }) {
             self.signature = None;
         }
+    }
+
+    pub fn update(&mut self, docs: &Documents) {
+        if self.shutting_down || self.workspace_executing {
+            return;
+        }
+        let live: BTreeSet<_> = docs.order.iter().copied().collect();
+        self.syntax_spans.retain(|id, _| live.contains(id));
+        self.syntax_sent.retain(|id, _| live.contains(id));
+        self.diagnostic_epochs.retain(|id, _| live.contains(id));
+        let closed: Vec<_> = self
+            .diagnostics
+            .keys()
+            .filter(|(_, id)| !live.contains(id))
+            .cloned()
+            .collect();
+        for key in closed {
+            if let Some(old) = self.diagnostics.remove(&key) {
+                self.retire(old);
+            }
+        }
+        if let Some(s) = &self.syntax {
+            s.retain_documents(&live);
+        }
+        let e = &docs.editor;
+        self.schedule_syntax(e);
+        self.reconcile_language_ui(docs);
+
         for server in self.servers.values_mut() {
             let closed: Vec<_> = server
                 .documents
@@ -1022,39 +1073,7 @@ impl Services {
                     retries,
                     retry_at: None,
                 });
-                if server.stopped {
-                    continue;
-                }
-                let Ok(uri) = lsp::uri(path) else {
-                    continue;
-                };
-                let old = server.documents.get(id);
-                if old.is_some_and(|(u, rev)| *u == uri && *rev == e.buffer.revision) {
-                    continue;
-                }
-                let old = old.cloned();
-                if let Some((old_uri, _)) = &old
-                    && *old_uri != uri
-                {
-                    server.client.notify(
-                        "textDocument/didClose",
-                        json!({"textDocument":{"uri":old_uri}}),
-                    );
-                }
-                let open = old.as_ref().is_none_or(|(u, _)| *u != uri);
-                let changes = old
-                    .as_ref()
-                    .filter(|(u, _)| *u == uri)
-                    .and_then(|(_, rev)| e.buffer.changes_since(*rev).map(|c| (*rev, c)));
-                server.client.document_changes(
-                    uri.clone(),
-                    language.into(),
-                    e.buffer.revision,
-                    e.buffer.text.clone(),
-                    open,
-                    changes,
-                );
-                server.documents.insert(*id, (uri, e.buffer.revision));
+                server.sync_document(*id, path, language, &e.buffer);
             }
         }
         // A path-resolution refresh must not retire a compatible process between
@@ -1326,7 +1345,11 @@ impl Services {
         for (key, encoding, context) in requests {
             self.serial += 1;
             let id = self.serial;
-            let params = json!({"textDocument":{"uri":lsp::uri(path).unwrap_or_default()},"position":lsp::position(&e.buffer.text,e.buffer.cursor,encoding),"context":context});
+            let params = json!({
+                "textDocument": {"uri": lsp::uri(path).unwrap_or_default()},
+                "position": lsp::position(&e.buffer.text, e.buffer.cursor, encoding),
+                "context": context
+            });
             self.servers[&key]
                 .client
                 .request(id, Kind::Completion.method(), params);
@@ -1409,29 +1432,24 @@ impl Services {
             self.message = Some("Save this document before requesting language services".into());
             return;
         }
+        // Ruff takes precedence for actions and whole-document formatting.
+        let prefer_ruff = matches!(
+            kind,
+            Kind::Actions | Kind::ActionResolve | Kind::Execute | Kind::Formatting
+        );
+        let executing_on_preferred_server = kind == Kind::Execute && preferred.is_some();
         let Some((key, server)) = self
             .servers
             .iter()
-            .filter(|(key, s)| {
-                preferred.as_ref().is_none_or(|p| p == *key)
-                    && s.ready
-                    && !s.stopped
-                    && (kind == Kind::Execute && preferred.is_some()
-                        || s.documents.contains_key(&e.document_id))
-                    && supports(&s.capabilities, kind)
+            .filter(|(key, server)| {
+                preferred.as_ref().is_none_or(|preferred| preferred == *key)
+                    && server.ready
+                    && !server.stopped
+                    && (executing_on_preferred_server
+                        || server.documents.contains_key(&e.document_id))
+                    && supports(&server.capabilities, kind)
             })
-            .min_by_key(|(_, s)| {
-                if matches!(
-                    kind,
-                    Kind::Actions | Kind::ActionResolve | Kind::Execute | Kind::Formatting
-                ) {
-                    if s.id == "ruff" { 0 } else { 1 }
-                } else if s.id == "ruff" {
-                    1
-                } else {
-                    0
-                }
-            })
+            .min_by_key(|(_, server)| (server.id == "ruff") != prefer_ruff)
         else {
             let message = if self.manager.has_snapshot && !self.manager.snapshot.trusted {
                 "Trust this project in :LspManager to start language servers"
@@ -1443,27 +1461,38 @@ impl Services {
         };
         let uri = path.and_then(|p| lsp::uri(p).ok()).unwrap_or_default();
         let position = lsp::position(&e.buffer.text, e.buffer.cursor, server.encoding);
-        let mut params = json!({"textDocument":{"uri":uri},"position":position});
-        if kind == Kind::References {
-            params["context"] = json!({"includeDeclaration":true});
-        }
-        if matches!(kind, Kind::Formatting | Kind::RangeFormatting) {
-            params = json!({"textDocument":{"uri":uri},"options":{"tabSize":e.config.tab_width,"insertSpaces":e.config.expand_tabs}});
-        }
-        if kind == Kind::RangeFormatting {
-            let range = e.selection().unwrap_or(e.buffer.cursor..e.buffer.cursor);
-            params["range"] = json!({"start":lsp::position(&e.buffer.text,range.start,server.encoding),"end":lsp::position(&e.buffer.text,range.end,server.encoding)});
-        }
-        if kind == Kind::WorkspaceSymbols {
-            params = json!({"query":""});
-        }
-        if kind == Kind::Actions {
-            params["range"] = json!({"start":position,"end":position});
-            params["context"] = json!({"diagnostics":[]});
-        }
-        if matches!(kind, Kind::ActionResolve | Kind::Execute) {
-            params = json!({});
-        }
+        let mut params = match kind {
+            Kind::References => json!({
+                "textDocument": {"uri": uri},
+                "position": position,
+                "context": {"includeDeclaration": true}
+            }),
+            Kind::Formatting | Kind::RangeFormatting => {
+                let mut formatting = json!({
+                    "textDocument": {"uri": uri},
+                    "options": {"tabSize": e.config.tab_width, "insertSpaces": e.config.expand_tabs}
+                });
+                if kind == Kind::RangeFormatting {
+                    let selection = e.selection().unwrap_or(e.buffer.cursor..e.buffer.cursor);
+                    formatting["range"] = json!(lsp::selection_range(
+                        &e.buffer.text,
+                        selection,
+                        server.encoding
+                    ));
+                }
+                formatting
+            }
+            Kind::WorkspaceSymbols => json!({"query": ""}),
+            Kind::Actions => json!({
+                "textDocument": {"uri": uri},
+                "position": position,
+                "range": {"start": position, "end": position},
+                "context": {"diagnostics": []}
+            }),
+            Kind::ActionResolve | Kind::Execute => json!({}),
+            _ => json!({"textDocument": {"uri": uri}, "position": position}),
+        };
+
         if let Some(extra) = extra
             && let Some(object) = extra.as_object()
         {
@@ -1495,20 +1524,6 @@ impl Services {
         let (key, encoding) = (key.clone(), server.encoding);
         self.serial += 1;
         let id = self.serial;
-        let mut start = e.buffer.cursor;
-        if kind == Kind::Completion {
-            while start > 0 {
-                let ch = e.buffer.text.char(start - 1);
-                if !ch.is_alphanumeric() && ch != '_' {
-                    break;
-                }
-                if e.buffer.cursor - start >= 256 {
-                    self.message = Some("Completion prefix exceeds 256 characters".into());
-                    return;
-                }
-                start -= 1;
-            }
-        }
         self.servers[&key].client.request(id, kind.method(), params);
         self.pending.insert(
             id,
@@ -1823,24 +1838,22 @@ impl Services {
                                 params["unregisterations"].as_array().into_iter().flatten()
                             {
                                 if registration["method"] == "textDocument/completion" {
-                                    self.servers
-                                        .get_mut(&key)
-                                        .expect("live server")
-                                        .capabilities["completionProvider"] = Value::Null;
-                                    self.servers.get_mut(&key).expect("live server").resolve =
-                                        false;
+                                    let server = self.servers.get_mut(&key).expect("live server");
+                                    server.capabilities["completionProvider"] = Value::Null;
+                                    server.resolve = false;
                                 }
                             }
                             Value::Null
-                        }
-                        "workspace/applyEdit" => {
-                            json!({"applied":false,"failureReason":"Use an explicit native code action or rename"})
                         }
                         "workspace/configuration" => {
                             lsp::configuration_values(&self.servers[&key].config.settings, &params)
                         }
                         "workspace/workspaceFolders" => {
-                            json!([{"uri":lsp::uri(&self.servers[&key].root).unwrap_or_default(),"name":self.servers[&key].root.file_name().unwrap_or_default().to_string_lossy()}])
+                            let root = &self.servers[&key].root;
+                            json!([{
+                                "uri": lsp::uri(root).unwrap_or_default(),
+                                "name": root.file_name().unwrap_or_default().to_string_lossy()
+                            }])
                         }
                         "window/showMessageRequest" => Value::Null,
                         _ => {
@@ -1925,6 +1938,72 @@ impl Services {
         (changed, refresh_completion)
     }
 
+    fn finish_workspace_commit(
+        &mut self,
+        docs: &mut Documents,
+        context: WorkspaceContext,
+        mut outcome: lsp::workspace::Outcome,
+        notifications: Vec<FileNotifications>,
+    ) {
+        self.workspace_executing = false;
+        if let Err(error) = reconcile_workspace(docs, &outcome) {
+            if let Some(failure) = &mut outcome.failure {
+                failure
+                    .reason
+                    .push_str(&format!("; editor reconciliation: {error}"));
+            } else {
+                outcome.failure = Some(error);
+            }
+        }
+
+        // Keep the initiating server alive through its reply and optional follow-up command.
+        if let Some((key, _, _)) = &context.reply {
+            self.workspace_keep.insert(key.clone());
+        }
+        if let Some((key, _)) = &context.command {
+            self.workspace_keep.insert(key.clone());
+        }
+        self.workspace_invalidate(docs, &outcome, &context.documents);
+        for FileNotifications {
+            key,
+            started,
+            messages,
+        } in notifications
+        {
+            if let Some(server) = self.servers.get(&key)
+                && server.started == started
+            {
+                for (method, params) in messages {
+                    server.client.notify(&method, params);
+                }
+            }
+        }
+
+        self.update(docs);
+        self.workspace_reply(&context, outcome.response());
+        self.workspace_changed = outcome.applied.iter().any(|a| a.changed_disk());
+        let message = outcome.summary();
+        self.notification(
+            if outcome.failure.is_some() {
+                super::toast::Category::Error
+            } else {
+                super::toast::Category::Success
+            },
+            "Workspace edit",
+            &message,
+        );
+        self.message = Some(message);
+        if outcome.failure.is_none()
+            && let Some((server, mut command)) = context.command
+        {
+            command["filavimServer"] = Value::String(server);
+            self.request(docs, Kind::Execute, Some(command));
+        }
+
+        self.workspace_keep.clear();
+        self.update(docs);
+    }
+
     fn publish_prepared(&mut self, docs: &mut Documents) -> bool {
         let mut changed = false;
         let mut ready = Vec::new();
@@ -1951,12 +2030,19 @@ impl Services {
                     self.workspace_planning = false;
                     match result {
                         Err(error) => {
-                            self.workspace_reply(&context, json!({"applied":false,"failureReason":error.to_string(),"failedChange":error.index}));
-                            self.message = Some(error.to_string());
+                            let reason = error.to_string();
+                            self.workspace_reply(&context, json!({
+                                "applied": false, "failureReason": reason, "failedChange": error.index
+                            }));
+                            self.message = Some(reason);
                         }
                         Ok(_) if self.workspace_cancel.load(Ordering::Relaxed) => {
-                            self.workspace_reply(&context,json!({"applied":false,"failureReason":"Workspace edit cancelled before execution"}));
-                            self.message = Some("Workspace edit cancelled before execution".into());
+                            let reason = "Workspace edit cancelled before execution";
+                            self.workspace_reply(
+                                &context,
+                                json!({"applied": false, "failureReason": reason}),
+                            );
+                            self.message = Some(reason.into());
                         }
                         Ok(plan) => {
                             let token = context.token;
@@ -1975,60 +2061,8 @@ impl Services {
                     }
                     changed = true;
                 }
-                Prepared::Committed(context, mut outcome, notifications) => {
-                    self.workspace_executing = false;
-                    if let Err(error) = reconcile_workspace(docs, &outcome) {
-                        if let Some(failure) = &mut outcome.failure {
-                            failure
-                                .reason
-                                .push_str(&format!("; editor reconciliation: {error}"));
-                        } else {
-                            outcome.failure = Some(error);
-                        }
-                    }
-                    if let Some((key, _, _)) = &context.reply {
-                        self.workspace_keep.insert(key.clone());
-                    }
-                    if let Some((key, _)) = &context.command {
-                        self.workspace_keep.insert(key.clone());
-                    }
-                    self.workspace_invalidate(docs, &outcome, &context.documents);
-                    for FileNotifications {
-                        key,
-                        started,
-                        messages,
-                    } in notifications
-                    {
-                        if let Some(server) = self.servers.get(&key)
-                            && server.started == started
-                        {
-                            for (method, params) in messages {
-                                server.client.notify(&method, params);
-                            }
-                        }
-                    }
-                    self.update(docs);
-                    self.workspace_reply(&context, outcome.response());
-                    self.workspace_changed = outcome.applied.iter().any(|a| a.changed_disk());
-                    let message = outcome.summary();
-                    self.notification(
-                        if outcome.failure.is_some() {
-                            super::toast::Category::Error
-                        } else {
-                            super::toast::Category::Success
-                        },
-                        "Workspace edit",
-                        &message,
-                    );
-                    self.message = Some(message);
-                    if outcome.failure.is_none()
-                        && let Some((server, mut command)) = context.command
-                    {
-                        command["filavimServer"] = Value::String(server);
-                        self.request(docs, Kind::Execute, Some(command));
-                    }
-                    self.workspace_keep.clear();
-                    self.update(docs);
+                Prepared::Committed(context, outcome, notifications) => {
+                    self.finish_workspace_commit(docs, context, outcome, notifications);
                     changed = true;
                 }
                 Prepared::Diagnostics {
@@ -3220,9 +3254,9 @@ pub fn git_rows(event: crate::git::Event) -> (String, Vec<Row>) {
         _ => ("Git operation completed".into(), Vec::new()),
     }
 }
-/// Preflight every planned document against live text/revisions before editing.
-/// Applies one undo group per document, opening missing unversioned documents in
-/// inactive tabs. This changes buffers only; it does not save files to disk.
+/// Replay the committed prefix into the editor. Each text step must still match its
+/// planned snapshot. Preserve newer edits and record the first reconciliation failure.
+/// Text edits share one undo group per document and remain unsaved.
 pub fn reconcile_workspace(
     docs: &mut Documents,
     outcome: &lsp::workspace::Outcome,
@@ -3271,7 +3305,10 @@ pub fn reconcile_workspace(
                 };
                 let editor = docs.get_mut(id).unwrap();
                 if editor.buffer.text != *before {
-                    failure.get_or_insert(lsp::workspace::Failure{index:applied.step.index,reason:"Document changed during workspace execution; disk prefix retained, new editor text preserved".into()});
+                    failure.get_or_insert_with(|| lsp::workspace::Failure {
+                        index: applied.step.index,
+                        reason: "Document changed during workspace execution; disk prefix retained, new editor text preserved".into(),
+                    });
                     continue;
                 }
                 if grouped.insert(id) {

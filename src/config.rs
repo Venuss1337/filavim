@@ -205,11 +205,16 @@ impl Config {
             }
         }
         let appearance: crate::appearance::ThemeConfig = toml::Value::Table(options).try_into()?;
-        let mut c: Self = document.try_into()?;
-        c.appearance = appearance;
-        if c.completion.minimum_prefix > 256
+        let mut config: Self = document.try_into()?;
+        config.appearance = appearance;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.completion.minimum_prefix > 256
             || !matches!(
-                c.completion.matching.as_str(),
+                self.completion.matching.as_str(),
                 "prefix" | "substring" | "fuzzy"
             )
         {
@@ -217,7 +222,7 @@ impl Config {
                 "completion.minimum_prefix must be 0..256 and matching prefix, substring or fuzzy"
             );
         }
-        if c.pairs.languages.values().any(|pairs| {
+        if self.pairs.languages.values().any(|pairs| {
             pairs.len() > 32
                 || pairs
                     .iter()
@@ -225,40 +230,40 @@ impl Config {
         }) {
             bail!("pairs.languages entries must contain at most 32 two-character pairs");
         }
-        if !(1..=16).contains(&c.tab_width)
-            || !c.font_size.is_finite()
-            || !(8.0..=48.0).contains(&c.font_size)
+        if !(1..=16).contains(&self.tab_width)
+            || !self.font_size.is_finite()
+            || !(8.0..=48.0).contains(&self.font_size)
         {
             bail!("tab_width must be 1..16 and font_size 8..48");
         }
-        if !(16..=250).contains(&c.cursor.duration_ms)
-            || !(16..=250).contains(&c.cursor.short_duration_ms)
-            || !c.cursor.trail_size.is_finite()
-            || !(0.0..=1.0).contains(&c.cursor.trail_size)
-            || !(24..=120).contains(&c.cursor.fps)
+        if !(16..=250).contains(&self.cursor.duration_ms)
+            || !(16..=250).contains(&self.cursor.short_duration_ms)
+            || !self.cursor.trail_size.is_finite()
+            || !(0.0..=1.0).contains(&self.cursor.trail_size)
+            || !(24..=120).contains(&self.cursor.fps)
         {
             bail!(
                 "cursor duration_ms/short_duration_ms must be 16..250, trail_size 0..1 and fps 24..120"
             );
         }
-        if !matches!(c.theme_name.as_str(), "rose-pine-moon" | "cyberdream") {
+        if !matches!(self.theme_name.as_str(), "rose-pine-moon" | "cyberdream") {
             bail!("Theme must be cyberdream or rose-pine-moon");
         }
-        let surface = &c.appearance.surfaces;
+        let surface = &self.appearance.surfaces;
         if ![
-            c.appearance.saturation,
+            self.appearance.saturation,
             surface.editor_opacity,
             surface.popup_opacity,
             surface.sidebar_opacity,
-            c.background.opacity,
-            c.background.overlay_opacity,
+            self.background.opacity,
+            self.background.overlay_opacity,
         ]
         .into_iter()
         .all(crate::appearance::unit)
         {
             bail!("Saturation and theme/background opacity values must be finite and within 0..1");
         }
-        for (key, value) in &c.theme {
+        for (key, value) in &self.theme {
             if !crate::palette::MOON
                 .iter()
                 .any(|(name, _)| *name == key.as_str())
@@ -269,31 +274,31 @@ impl Config {
                 bail!("Invalid theme color {key}");
             }
         }
-        if c.lsp.timeout_ms < 100
-            || c.lsp.timeout_ms > 120000
-            || c.lsp.debounce_ms > 2000
-            || c.navigation.max_files == 0
-            || c.navigation.max_files > 2_000_000
-            || c.navigation.max_results == 0
-            || c.navigation.max_results > 2000
-            || c.navigation.grep_max_bytes == 0
-            || c.navigation.preview_max_bytes == 0
-            || c.lsp.servers.iter().any(|s| {
+        if self.lsp.timeout_ms < 100
+            || self.lsp.timeout_ms > 120000
+            || self.lsp.debounce_ms > 2000
+            || self.navigation.max_files == 0
+            || self.navigation.max_files > 2_000_000
+            || self.navigation.max_results == 0
+            || self.navigation.max_results > 2000
+            || self.navigation.grep_max_bytes == 0
+            || self.navigation.preview_max_bytes == 0
+            || self.lsp.servers.iter().any(|s| {
                 s.name.trim().is_empty() || s.command.trim().is_empty() || s.languages.is_empty()
             })
         {
             bail!("Invalid language server/navigation limits");
         }
-        let names = c
+        let names = self
             .lsp
             .servers
             .iter()
             .map(|s| &s.name)
             .collect::<std::collections::BTreeSet<_>>();
-        if names.len() != c.lsp.servers.len() {
+        if names.len() != self.lsp.servers.len() {
             bail!("Duplicate server names");
         }
-        crate::input::Keymap::new(&c)?;
-        Ok(c)
+        crate::input::Keymap::new(self)?;
+        Ok(())
     }
 }

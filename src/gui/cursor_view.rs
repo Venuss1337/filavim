@@ -140,12 +140,13 @@ impl CursorView {
             .replace(started)
             .map_or(0., |last| started.duration_since(last).as_secs_f32());
         let suspended = self.suspended_until.is_some_and(|until| started < until);
-        let mut c = self.config.clone();
-        if suspended
-            || self.scene.as_ref().is_some_and(|s| s.mode == Mode::Insert)
-                && !c.animate_in_insert_mode
-        {
-            c.enabled = false;
+        let mut config = self.config.clone();
+        let inserting = self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.mode == Mode::Insert);
+        if suspended || (inserting && !config.animate_in_insert_mode) {
+            config.enabled = false;
         }
         let cell_width = self.scene.as_ref().map_or(target.width, |s| s.cell_width);
         let input = self
@@ -153,9 +154,10 @@ impl CursorView {
             .as_ref()
             .is_some_and(|s| matches!(s.mode, Mode::Insert | Mode::Command));
         if input && !self.surface_transition {
-            self.simulation.track(target, dt, self.snap, &c);
+            self.simulation.track(target, dt, self.snap, &config);
         } else {
-            self.simulation.step(target, dt, self.snap, &c, cell_width);
+            self.simulation
+                .step(target, dt, self.snap, &config, cell_width);
         }
         self.snap = false;
         window.with_content_mask(

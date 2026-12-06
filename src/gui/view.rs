@@ -16,7 +16,6 @@ use super::{FONT_FAMILY, input, io, model::Model, theme::Theme, viewport::Visibl
 use crate::{
     editor::{Mode, Request},
     input::Action,
-    key::KeyCode,
 };
 use gpui::{prelude::*, *};
 use manager_ui::ManagerUi;
@@ -36,12 +35,14 @@ enum Decision {
         overwrite: bool,
     },
 }
+
 struct Confirmation {
     decision: Decision,
     document: u64,
     revision: u64,
     selected: usize,
 }
+
 const GUTTER: f32 = 68.0;
 const PADDING: f32 = 12.0;
 #[derive(Clone)]
@@ -53,6 +54,7 @@ struct Row {
     origin: Point<Pixels>,
     search: Vec<(usize, usize)>,
 }
+
 struct Cache {
     document: u64,
     revision: u64,
@@ -65,6 +67,7 @@ struct Cache {
     end_marker: ShapedLine,
     search: String,
 }
+
 struct CommandLine {
     line: ShapedLine,
     font_size: f32,
@@ -72,6 +75,7 @@ struct CommandLine {
     origin: Point<Pixels>,
     bounds: Bounds<Pixels>,
 }
+
 /// UI-thread owner of documents, focus, popups, viewport cache and service adapters.
 /// Keep blocking work behind executor jobs or the existing service workers.
 pub struct EditorView {
@@ -132,6 +136,7 @@ pub struct EditorView {
     title_drag: Option<Point<Pixels>>,
     explorer_scroll: UniformListScrollHandle,
 }
+
 impl EditorView {
     pub fn new(model: Model, cx: &mut Context<Self>) -> Self {
         let theme = Theme::new(&model.editor.config);
@@ -152,24 +157,7 @@ impl EditorView {
         }));
         cx.spawn(async move |view, cx| {
             while rx.recv().await.is_ok() {
-                if view
-                    .update(cx, |view, cx| {
-                        view.services.file_busy = view.workspace_file_busy();
-                        let changed = view.services.poll(&mut view.model) | view.explorer.poll();
-                        if view.services.workspace_changed {
-                            view.services.workspace_changed = false;
-                            view.explorer
-                                .refresh(view.model.editor.config.navigation.clone());
-                        }
-                        view.workspace_confirmation(cx);
-                        view.service_notifications(cx);
-                        view.poll_recovery(cx);
-                        if changed {
-                            view.changed(cx);
-                        }
-                    })
-                    .is_err()
-                {
+                if view.update(cx, Self::poll_workers).is_err() {
                     break;
                 }
             }
@@ -241,6 +229,24 @@ impl EditorView {
             popup_list_scroll: UniformListScrollHandle::new(),
         }
     }
+
+    fn poll_workers(&mut self, cx: &mut Context<Self>) {
+        self.services.file_busy = self.workspace_file_busy();
+        let services_changed = self.services.poll(&mut self.model);
+        let explorer_changed = self.explorer.poll();
+        if self.services.workspace_changed {
+            self.services.workspace_changed = false;
+            self.explorer
+                .refresh(self.model.editor.config.navigation.clone());
+        }
+        self.workspace_confirmation(cx);
+        self.service_notifications(cx);
+        self.poll_recovery(cx);
+        if services_changed || explorer_changed {
+            self.changed(cx);
+        }
+    }
+
     fn workspace_file_busy(&self) -> bool {
         self.busy
             || self.prompt
@@ -250,6 +256,7 @@ impl EditorView {
                 .as_ref()
                 .is_some_and(|c| !matches!(c.decision, Decision::Workspace { .. }))
     }
+
     fn input_enabled(&self) -> bool {
         !self.services.workspace_executing
             && !self.explorer.focused
@@ -265,6 +272,7 @@ impl EditorView {
             })
             && self.model.input_enabled()
     }
+
     fn toast(
         &mut self,
         category: super::toast::Category,
@@ -279,6 +287,7 @@ impl EditorView {
             );
         });
     }
+
     fn service_notifications(&mut self, cx: &mut Context<Self>) {
         while let Some(notification) = self.services.notifications.pop_front() {
             self.toasts.update(cx, |toasts, cx| {
@@ -286,11 +295,13 @@ impl EditorView {
             });
         }
     }
+
     fn dismiss_popup(&mut self) {
         self.documentation_only = false;
         self.services.dismiss();
         self.popup_bounds.clear();
     }
+
     fn accept_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .services
@@ -340,18 +351,19 @@ impl EditorView {
         }
         self.changed(cx);
     }
+
     fn line_height(&self) -> f32 {
         (self.model.editor.config.font_size * 1.45).ceil()
     }
+
     pub fn focus(&self, window: &mut Window, _cx: &mut App) {
         window.focus(&self.focus);
     }
+
     pub fn open_initial(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let task = cx.background_executor().spawn(async move {
-            {
-                let path = std::fs::canonicalize(&path).unwrap_or(path);
-                (path.is_dir(), crate::paths::project_root(&path), path)
-            }
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            (path.is_dir(), crate::paths::project_root(&path), path)
         });
         cx.spawn(async move |view, cx| {
             let (directory, root, path) = task.await;
@@ -378,7 +390,6 @@ impl EditorView {
         .detach();
     }
 
-    /// Reconcile after input or an applied result; completion follows logical identity.
     fn poll_recovery(&mut self, cx: &mut Context<Self>) {
         if self.confirmation.is_some() {
             return;
@@ -406,6 +417,8 @@ impl EditorView {
             }
         }
     }
+
+    /// Reconcile after input or an applied result; completion follows logical identity.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.services.file_busy = self.workspace_file_busy();
         self.workspace_confirmation(cx);
@@ -461,6 +474,7 @@ impl EditorView {
         }
         cx.notify();
     }
+
     /// Dispatch search independently of the serialized file jobs.
     /// Results return to their owning document; reload/search also validate revision.
     fn request(&mut self, mut request: Request, cx: &mut Context<Self>) {
@@ -523,34 +537,25 @@ impl EditorView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
             Request::Quit => {
-                if self.busy {
-                    self.model
-                        .editor
-                        .notify("Wait for the file operation before closing", true);
-                    cx.notify();
-                } else {
-                    if self.model.order.len() == 1 {
-                        self.finish_quit(cx);
-                        return;
-                    }
-                    let id = self.model.id();
-                    let _ = self.model.close_document(id, false);
-                    self.changed(cx);
-                }
-            }
-            r => {
-                if self.busy {
-                    self.model.editor.notify(
-                        "A file/search operation is already in progress; retry when it completes",
-                        true,
-                    );
-                    cx.notify();
+                if self.model.order.len() == 1 {
+                    self.finish_quit(cx);
                     return;
                 }
+                let id = self.model.id();
+                let _ = self.model.close_document(id, false);
+                self.changed(cx);
+            }
+            r => {
                 let Some(mut job) = io::Job::from_request(r, self.model.editor.document_id) else {
                     return;
                 };
-                if let io::Job::Save { path, expected, .. } = &mut job {
+                if let io::Job::Save {
+                    path,
+                    expected,
+                    protected,
+                    ..
+                } = &mut job
+                {
                     let buffer = &self.model.editor.buffer;
                     if buffer
                         .path
@@ -562,8 +567,7 @@ impl EditorView {
                             .clone()
                             .unwrap_or(crate::files::DiskState::Missing);
                     }
-                }
-                if let io::Job::Save { protected, .. } = &mut job {
+
                     *protected = self
                         .model
                         .order
@@ -571,108 +575,106 @@ impl EditorView {
                         .filter(|id| **id != self.model.id())
                         .filter_map(|id| self.model.get(*id).and_then(|e| e.buffer.path.clone()))
                         .collect();
-                }
-                if let io::Job::Save { expected, .. } = &mut job
-                    && let Some(approved) = self.overwrite.take()
-                {
-                    *expected = approved;
+
+                    // Confirmed overwrite uses the disk state seen in the conflict dialog.
+                    if let Some(approved) = self.overwrite.take() {
+                        *expected = approved;
+                    }
                 }
                 self.busy = true;
                 let task = cx.background_executor().spawn(async move { job.run() });
                 cx.spawn(async move |view, cx| {
                     let result = task.await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.busy = false;
-                        match result {
-                            Ok(done) => match done {
-                                io::Done::Conflict {
-                                    path,
-                                    actual,
-                                    document,
-                                } => {
-                                    view.quit_when_clean = false;
-                                    view.closing = None;
-                                    if let Some(editor) = view.model.get(document) {
-                                        let revision = editor.buffer.revision;
-                                        view.confirmation = Some(Confirmation {
-                                            document,
-                                            revision,
-                                            selected: 1,
-                                            decision: Decision::Conflict {
-                                                path,
-                                                actual,
-                                                overwrite: false,
-                                            },
-                                        });
-                                        view.dismiss_popup();
-                                    }
-                                }
-                                io::Done::Open {
-                                    path,
-                                    text,
-                                    disk_state,
-                                    indentation,
-                                    ..
-                                } => {
-                                    let mut buffer = crate::buffer::Buffer::new(text, Some(path));
-                                    buffer.disk_state = Some(disk_state);
-                                    buffer.indentation = indentation;
-                                    if let Some((id, revision)) = view.reload.take() {
-                                        if let Err(error) = view.model.reload(id, revision, buffer)
-                                        {
-                                            view.model.editor.notify(error.to_string(), true);
-                                        }
-                                    } else if let Err(error) = view.model.add(buffer, true) {
-                                        view.model.editor.notify(error.to_string(), true);
-                                    }
-                                    view.cache = None;
-                                }
-                                done => {
-                                    let id = match &done {
-                                        io::Done::Save { document, .. }
-                                        | io::Done::Search { document, .. } => *document,
-                                        _ => unreachable!(),
-                                    };
-                                    let saved = matches!(&done, io::Done::Save { .. });
-                                    if matches!(&done, io::Done::Search { .. }) {
-                                        view.cache = None;
-                                    }
-                                    if let Some(editor) = view.model.get_mut(id) {
-                                        io::apply(editor, done);
-                                    }
-                                    if saved {
-                                        view.services.saved(&view.model, id);
-                                    }
-                                    if view.closing == Some(id) {
-                                        view.closing = None;
-                                        if view.model.get(id).is_some_and(|e| !e.buffer.dirty()) {
-                                            let _ = view.model.close_document(id, false);
-                                        }
-                                    }
-                                }
-                            },
-                            Err(error) => {
-                                view.quit_when_clean = false;
-                                view.reload = None;
-                                view.destination = None;
-                                view.closing = None;
-                                view.toast(
-                                    super::toast::Category::Error,
-                                    "File operation failed",
-                                    &format!("{error:#}"),
-                                    cx,
-                                );
-                                view.model.editor.notify(format!("{error:#}"), true);
-                            }
-                        }
-                        view.continue_quit(cx);
-                        view.changed(cx);
-                    });
+                    let _ = view.update(cx, |view, cx| view.finish_file_job(result, cx));
                 })
                 .detach();
             }
         }
     }
+
+    fn finish_file_job(&mut self, result: anyhow::Result<io::Done>, cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(io::Done::Conflict {
+                path,
+                actual,
+                document,
+            }) => {
+                self.quit_when_clean = false;
+                self.closing = None;
+                if let Some(editor) = self.model.get(document) {
+                    let revision = editor.buffer.revision;
+                    self.confirmation = Some(Confirmation {
+                        document,
+                        revision,
+                        selected: 1,
+                        decision: Decision::Conflict {
+                            path,
+                            actual,
+                            overwrite: false,
+                        },
+                    });
+                    self.dismiss_popup();
+                }
+            }
+            Ok(io::Done::Open {
+                path,
+                text,
+                disk_state,
+                indentation,
+                ..
+            }) => {
+                let mut buffer = crate::buffer::Buffer::new(text, Some(path));
+                buffer.disk_state = Some(disk_state);
+                buffer.indentation = indentation;
+                if let Some((id, revision)) = self.reload.take() {
+                    if let Err(error) = self.model.reload(id, revision, buffer) {
+                        self.model.editor.notify(error.to_string(), true);
+                    }
+                } else if let Err(error) = self.model.add(buffer, true) {
+                    self.model.editor.notify(error.to_string(), true);
+                }
+                self.cache = None;
+            }
+            Ok(
+                done
+                @ (io::Done::Save { document: id, .. } | io::Done::Search { document: id, .. }),
+            ) => {
+                let saved = matches!(&done, io::Done::Save { .. });
+                if matches!(&done, io::Done::Search { .. }) {
+                    self.cache = None;
+                }
+                if let Some(editor) = self.model.get_mut(id) {
+                    io::apply(editor, done);
+                }
+                if saved {
+                    self.services.saved(&self.model, id);
+                }
+                if self.closing == Some(id) {
+                    self.closing = None;
+                    if self.model.get(id).is_some_and(|e| !e.buffer.dirty()) {
+                        let _ = self.model.close_document(id, false);
+                    }
+                }
+            }
+            Err(error) => {
+                self.quit_when_clean = false;
+                self.reload = None;
+                self.destination = None;
+                self.closing = None;
+                self.toast(
+                    super::toast::Category::Error,
+                    "File operation failed",
+                    &format!("{error:#}"),
+                    cx,
+                );
+                self.model.editor.notify(format!("{error:#}"), true);
+            }
+        }
+        self.continue_quit(cx);
+        self.changed(cx);
+    }
+
     fn save(&mut self, quit: bool, force_path: bool, cx: &mut Context<Self>) {
         if self.model.editor.buffer.path.is_some() && !force_path {
             if let Some(r) = self.model.editor.save(None, quit) {
@@ -708,6 +710,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn open_picker(&mut self, cx: &mut Context<Self>) {
         if self.prompt || self.busy {
             return;
@@ -742,6 +745,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn finish_quit(&mut self, cx: &mut Context<Self>) {
         if self.services.workspace_active() {
             self.model
@@ -779,6 +783,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn continue_quit(&mut self, cx: &mut Context<Self>) {
         if !self.quit_when_clean || self.prompt || self.busy {
             return;
@@ -796,20 +801,23 @@ impl EditorView {
             .detach();
         }
     }
+
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.manager_ui.open = false;
         self.quit_when_clean = true;
         self.quit_window = window.window_handle().downcast();
-        if self.model.dirty_ids().is_empty() && !self.busy {
+        let dirty_documents = self.model.dirty_ids();
+        if dirty_documents.is_empty() && !self.busy {
             self.finish_quit(cx);
             return false;
         }
-        if let Some(id) = self.model.dirty_ids().first().copied() {
+        if let Some(id) = dirty_documents.first().copied() {
             self.model.switch(id);
             self.close_document(id, window, cx);
         }
         false
     }
+
     fn close_document(&mut self, id: u64, _window: &mut Window, cx: &mut Context<Self>) {
         if self.busy
             || self.services.workspace_active()
@@ -836,6 +844,7 @@ impl EditorView {
         });
         cx.notify();
     }
+
     fn workspace_confirmation(&mut self, cx: &mut Context<Self>) {
         if self.confirmation.is_none()
             && !self.busy
@@ -857,6 +866,31 @@ impl EditorView {
             cx.notify();
         }
     }
+
+    fn restore_documents(&mut self, entries: Vec<crate::recovery::Entry>) {
+        for entry in entries {
+            let path = entry.path.filter(|p| self.model.find(p).is_none());
+            let mut buffer = crate::buffer::Buffer::new(ropey::Rope::new(), path);
+            buffer.disk_state = entry.baseline;
+            buffer.insert(&entry.text);
+            buffer.mark_recovered();
+            buffer.cursor = entry.cursor.min(buffer.text.len_chars());
+            buffer.snap_cursor();
+            match self.model.add(buffer, true) {
+                Ok(id) => {
+                    if let Some(recovery) = &mut self.recovery {
+                        recovery.adopt(id, entry.source.clone());
+                    }
+                    self.recovered_sources.insert(id, entry.source);
+                }
+                Err(error) => self
+                    .model
+                    .editor
+                    .notify(format!("Recovery failed: {error:#}"), true),
+            }
+        }
+    }
+
     fn answer_close(&mut self, answer: usize, cx: &mut Context<Self>) {
         let Some(confirm) = self.confirmation.take() else {
             return;
@@ -870,34 +904,14 @@ impl EditorView {
         }
         if let Decision::Recovery(entries) = confirm.decision {
             if answer == 0 {
-                for entry in entries {
-                    let path = entry.path.filter(|p| self.model.find(p).is_none());
-                    let mut buffer = crate::buffer::Buffer::new(ropey::Rope::new(), path);
-                    buffer.disk_state = entry.baseline;
-                    buffer.insert(&entry.text);
-                    buffer.mark_recovered();
-                    buffer.cursor = entry.cursor.min(buffer.text.len_chars());
-                    buffer.snap_cursor();
-                    match self.model.add(buffer, true) {
-                        Ok(id) => {
-                            if let Some(recovery) = &mut self.recovery {
-                                recovery.adopt(id, entry.source.clone());
-                            }
-                            self.recovered_sources.insert(id, entry.source);
-                        }
-                        Err(error) => self
-                            .model
-                            .editor
-                            .notify(format!("Recovery failed: {error:#}"), true),
-                    }
-                }
+                self.restore_documents(entries);
                 self.changed(cx);
-            } else if answer == 1 {
-                if let Some(recovery) = &self.recovery {
+            } else {
+                if answer == 1
+                    && let Some(recovery) = &self.recovery
+                {
                     recovery.discard(&entries);
                 }
-                cx.notify();
-            } else {
                 cx.notify();
             }
             return;
@@ -976,6 +990,7 @@ impl EditorView {
             }
         }
     }
+
     fn project_picker(&mut self, cx: &mut Context<Self>) {
         if self.prompt {
             return;
@@ -1004,6 +1019,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn setting(&mut self, key: String, value: String, cx: &mut Context<Self>) {
         if self.tool_busy {
             return;
@@ -1063,6 +1079,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn project_search(&mut self, query: String, grep: bool, cx: &mut Context<Self>) {
         if self.tool_busy {
             return;
@@ -1126,6 +1143,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn git(&mut self, name: &str, arg: &str, cx: &mut Context<Self>) {
         if self.tool_busy {
             return;
@@ -1209,6 +1227,7 @@ impl EditorView {
         })
         .detach();
     }
+
     fn document_search(
         &mut self,
         backwards: bool,
@@ -1235,21 +1254,11 @@ impl EditorView {
             cx,
         );
     }
+
     fn command(&mut self, command: String, window: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
-        let (name, arg) = command
-            .trim()
-            .split_once(char::is_whitespace)
-            .unwrap_or((command.trim(), ""));
-        let arg = arg.trim();
-        let arg = if arg.len() >= 2
-            && ((arg.starts_with('"') && arg.ends_with('"'))
-                || (arg.starts_with('\'') && arg.ends_with('\'')))
-        {
-            &arg[1..arg.len() - 1]
-        } else {
-            arg
-        };
+        let (name, arg) = crate::editor::command_parts(command.trim());
+
         if self.busy && matches!(name, "q!" | "bd!") {
             self.model.editor.notify(
                 "Wait for the pending file operation before discarding this document",
@@ -1600,6 +1609,161 @@ impl EditorView {
         }
         self.changed(cx);
     }
+
+    fn route_confirmation_key(
+        &mut self,
+        k: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(confirmation) = &mut self.confirmation else {
+            return false;
+        };
+        let (choices, cancel_choice) = match &confirmation.decision {
+            Decision::Close | Decision::Recovery(_) | Decision::Workspace { .. } => (3, 2),
+            Decision::Conflict {
+                overwrite: true, ..
+            } => (2, 1),
+            Decision::Conflict {
+                overwrite: false, ..
+            } => (4, 1),
+        };
+
+        if matches!(k.key.as_str(), "space" | "d")
+            && let Decision::Workspace { expanded, .. } = &mut confirmation.decision
+        {
+            *expanded = !*expanded;
+            cx.notify();
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        if let Decision::Workspace {
+            token,
+            expanded: true,
+            position,
+        } = &mut confirmation.decision
+            && matches!(
+                k.key.as_str(),
+                "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+            )
+        {
+            let count = self
+                .services
+                .workspace_approval
+                .as_ref()
+                .filter(|a| a.token == *token)
+                .map_or(0, |a| a.summaries.len() + a.reasons.len());
+            *position = match k.key.as_str() {
+                "home" => 0,
+                "end" => count.saturating_sub(1),
+                "up" => position.saturating_sub(1),
+                "down" => (*position + 1).min(count.saturating_sub(1)),
+                "pageup" => position.saturating_sub(8),
+                _ => (*position + 8).min(count.saturating_sub(1)),
+            };
+            self.workspace_scroll
+                .scroll_to_item(*position, ScrollStrategy::Top);
+            cx.notify();
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        match k.key.as_str() {
+            "escape" => self.answer_close(cancel_choice, cx),
+            "enter" => {
+                let selected = confirmation.selected;
+                self.answer_close(selected, cx);
+            }
+            "left" | "up" => {
+                confirmation.selected = (confirmation.selected + choices - 1) % choices
+            }
+            "right" | "down" | "tab" => {
+                let step = if k.modifiers.shift { choices - 1 } else { 1 };
+                confirmation.selected = (confirmation.selected + step) % choices
+            }
+            _ => {}
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        cx.notify();
+        true
+    }
+
+    fn route_popup_key(
+        &mut self,
+        k: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = &mut self.services.panel else {
+            return false;
+        };
+
+        if panel.presentation == super::popup::Presentation::Completion {
+            if k.key == "f1" || self.documentation_only && k.key == "escape" {
+                self.documentation_only = !self.documentation_only;
+                self.popup_scroll.set_offset(point(px(0.), px(0.)));
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+                return true;
+            }
+            if self.documentation_only && matches!(k.key.as_str(), "pagedown" | "pageup") {
+                let offset = self.popup_scroll.offset();
+                self.popup_scroll.set_offset(point(
+                    offset.x,
+                    offset.y + px(if k.key == "pagedown" { -120. } else { 120. }),
+                ));
+                cx.stop_propagation();
+                window.prevent_default();
+                cx.notify();
+                return true;
+            }
+        }
+        use super::popup::Route;
+        let config = &self.model.editor.config.completion;
+        let route = super::popup::route(
+            panel.presentation,
+            &k.key,
+            k.modifiers.control,
+            k.modifiers.control || k.modifiers.alt || k.modifiers.platform,
+            k.modifiers.shift,
+            config.accept_enter,
+            config.accept_tab,
+        );
+        match route {
+            Route::Dismiss => self.dismiss_popup(),
+            Route::Next => {
+                panel.selected = (panel.selected + 1).min(panel.rows.len().saturating_sub(1))
+            }
+            Route::Previous => panel.selected = panel.selected.saturating_sub(1),
+            Route::Accept => self.accept_popup(window, cx),
+            Route::Scroll(direction) => {
+                let offset = self.popup_scroll.offset();
+                self.popup_scroll
+                    .set_offset(point(offset.x, offset.y - px(direction as f32 * 120.)));
+            }
+            Route::Block => {}
+            Route::Pass => {}
+        }
+        if matches!(route, Route::Next | Route::Previous) {
+            if let Some(p) = &self.services.panel {
+                self.popup_list_scroll
+                    .scroll_to_item(p.selected, ScrollStrategy::Top);
+            }
+            self.documentation_scroll.set_offset(point(px(0.), px(0.)));
+            self.services.selection_changed(&self.model);
+        }
+        if route != Route::Pass {
+            cx.stop_propagation();
+            window.prevent_default();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.services.file_busy = self.workspace_file_busy();
         if self.services.workspace_executing
@@ -1626,74 +1790,7 @@ impl EditorView {
         if self.prompt {
             return;
         }
-        if let Some(confirm) = &mut self.confirmation {
-            let count = match &confirm.decision {
-                Decision::Close | Decision::Recovery(_) | Decision::Workspace { .. } => 3,
-                Decision::Conflict {
-                    overwrite: true, ..
-                } => 2,
-                _ => 4,
-            };
-            let cancel = match &confirm.decision {
-                Decision::Close | Decision::Recovery(_) | Decision::Workspace { .. } => 2,
-                _ => 1,
-            };
-            if matches!(k.key.as_str(), "space" | "d")
-                && let Decision::Workspace { expanded, .. } = &mut confirm.decision
-            {
-                *expanded = !*expanded;
-                cx.notify();
-                window.prevent_default();
-                cx.stop_propagation();
-                return;
-            }
-            if let Decision::Workspace {
-                token,
-                expanded: true,
-                position,
-            } = &mut confirm.decision
-                && matches!(
-                    k.key.as_str(),
-                    "up" | "down" | "pageup" | "pagedown" | "home" | "end"
-                )
-            {
-                let count = self
-                    .services
-                    .workspace_approval
-                    .as_ref()
-                    .filter(|a| a.token == *token)
-                    .map_or(0, |a| a.summaries.len() + a.reasons.len());
-                *position = match k.key.as_str() {
-                    "home" => 0,
-                    "end" => count.saturating_sub(1),
-                    "up" => position.saturating_sub(1),
-                    "down" => (*position + 1).min(count.saturating_sub(1)),
-                    "pageup" => position.saturating_sub(8),
-                    _ => (*position + 8).min(count.saturating_sub(1)),
-                };
-                self.workspace_scroll
-                    .scroll_to_item(*position, ScrollStrategy::Top);
-                cx.notify();
-                window.prevent_default();
-                cx.stop_propagation();
-                return;
-            }
-            match k.key.as_str() {
-                "escape" => self.answer_close(cancel, cx),
-                "enter" => {
-                    let selected = confirm.selected;
-                    self.answer_close(selected, cx);
-                }
-                "left" | "up" => confirm.selected = (confirm.selected + count - 1) % count,
-                "right" | "down" | "tab" => {
-                    confirm.selected =
-                        (confirm.selected + if k.modifiers.shift { count - 1 } else { 1 }) % count
-                }
-                _ => {}
-            }
-            cx.stop_propagation();
-            window.prevent_default();
-            cx.notify();
+        if self.route_confirmation_key(k, window, cx) {
             return;
         }
         if k.modifiers.control && self.model.marked.is_none() && matches!(k.key.as_str(), "f" | "h")
@@ -1726,69 +1823,10 @@ impl EditorView {
             window.prevent_default();
             return;
         }
-        if let Some(panel) = &mut self.services.panel {
-            if panel.presentation == super::popup::Presentation::Completion {
-                if k.key == "f1" || self.documentation_only && k.key == "escape" {
-                    self.documentation_only = !self.documentation_only;
-                    self.popup_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    cx.notify();
-                    return;
-                }
-                if self.documentation_only && matches!(k.key.as_str(), "pagedown" | "pageup") {
-                    let offset = self.popup_scroll.offset();
-                    self.popup_scroll.set_offset(point(
-                        offset.x,
-                        offset.y + px(if k.key == "pagedown" { -120. } else { 120. }),
-                    ));
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    cx.notify();
-                    return;
-                }
-            }
-            use super::popup::Route;
-            let config = &self.model.editor.config.completion;
-            let route = super::popup::route(
-                panel.presentation,
-                &k.key,
-                k.modifiers.control,
-                k.modifiers.control || k.modifiers.alt || k.modifiers.platform,
-                k.modifiers.shift,
-                config.accept_enter,
-                config.accept_tab,
-            );
-            match route {
-                Route::Dismiss => self.dismiss_popup(),
-                Route::Next => {
-                    panel.selected = (panel.selected + 1).min(panel.rows.len().saturating_sub(1))
-                }
-                Route::Previous => panel.selected = panel.selected.saturating_sub(1),
-                Route::Accept => self.accept_popup(window, cx),
-                Route::Scroll(direction) => {
-                    let offset = self.popup_scroll.offset();
-                    self.popup_scroll
-                        .set_offset(point(offset.x, offset.y - px(direction as f32 * 120.)));
-                }
-                Route::Block => {}
-                Route::Pass => {}
-            }
-            if matches!(route, Route::Next | Route::Previous) {
-                if let Some(p) = &self.services.panel {
-                    self.popup_list_scroll
-                        .scroll_to_item(p.selected, ScrollStrategy::Top);
-                }
-                self.documentation_scroll.set_offset(point(px(0.), px(0.)));
-                self.services.selection_changed(&self.model);
-            }
-            if route != Route::Pass {
-                cx.stop_propagation();
-                window.prevent_default();
-                cx.notify();
-                return;
-            }
+        if self.route_popup_key(k, window, cx) {
+            return;
         }
+
         if self.explorer.focused {
             match k.key.as_str() {
                 "escape" => self.explorer.focused = false,
@@ -1915,9 +1953,6 @@ impl EditorView {
         };
         // TSF/IME owns printable Insert/Command text, including AltGr. Modal
         // shortcuts must not also be inserted by the platform's text callback.
-        if self.model.marked.is_some() && key.code != KeyCode::Esc {
-            return;
-        }
         if self.model.editor.mode == Mode::Visual
             && self.model.editor.config.pairs.surround
             && let Some(c) = crate::input::text_character(key)
@@ -1995,6 +2030,7 @@ impl EditorView {
             self.changed(cx);
         }
     }
+
     fn mouse(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_popup();
         self.explorer.focused = false;
@@ -2020,6 +2056,7 @@ impl EditorView {
             cx.notify();
         }
     }
+
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.dragging
             && let Some(at) = self.char_at(event.position)
@@ -2038,6 +2075,7 @@ impl EditorView {
             }
         }
     }
+
     fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_popup();
         let delta = event.delta.pixel_delta(px(self.line_height()));
@@ -2053,16 +2091,17 @@ impl EditorView {
         self.scroll_y -= dy as f32;
         self.scroll_x -= dx as f32;
         if dx != 0 || dy != 0 {
-            let e = &mut self.model.editor;
-            e.top = e
+            let editor = &mut self.model.editor;
+            editor.top = editor
                 .top
                 .saturating_add_signed(dy)
-                .min(e.buffer.text.len_lines().saturating_sub(1));
-            e.left = e.left.saturating_add_signed(dx).min(10_000_000);
+                .min(editor.buffer.text.len_lines().saturating_sub(1));
+            editor.left = editor.left.saturating_add_signed(dx).min(10_000_000);
             self.follow_cursor = false;
             cx.notify();
         }
     }
+
     fn char_at(&self, position: Point<Pixels>) -> Option<usize> {
         let bounds = self.bounds?;
         if !bounds.contains(&position) {
@@ -2073,17 +2112,19 @@ impl EditorView {
         let byte = row.shape.closest_index_for_x(position.x - row.origin.x);
         Some(row.source.char_for_byte(byte))
     }
+
     fn prepare(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let line_height = self.line_height();
-        let e = &mut self.model.editor;
+        let editor = &mut self.model.editor;
         let font = font(FONT_FAMILY);
-        let id = window.text_system().resolve_font(&font);
+        let font_id = window.text_system().resolve_font(&font);
         self.cell = window
             .text_system()
-            .advance(id, px(e.config.font_size), 'm')
+            .advance(font_id, px(editor.config.font_size), 'm')
             .map_or(px(10.), |s| s.width);
-        let gutter = if e.config.line_numbers {
-            let digits = e.buffer.text.len_lines().max(1).ilog10() + 1;
+
+        let gutter = if editor.config.line_numbers {
+            let digits = editor.buffer.text.len_lines().max(1).ilog10() + 1;
             GUTTER.max((digits as f32 + 2.0) * f32::from(self.cell))
         } else {
             PADDING
@@ -2093,45 +2134,44 @@ impl EditorView {
         let columns = ((bounds.size.width - px(gutter + PADDING)) / self.cell)
             .floor()
             .max(1.) as usize;
-        e.page_height = rows.saturating_sub(1).max(1);
+        editor.page_height = rows.saturating_sub(1).max(1);
+
         if self.follow_cursor {
-            let row = e.buffer.row();
-            if row < e.top {
-                e.top = row;
-            } else if row >= e.top + e.page_height {
-                e.top = row + 1 - e.page_height;
+            let row = editor.buffer.row();
+            if row < editor.top {
+                editor.top = row;
+            } else if row >= editor.top + editor.page_height {
+                editor.top = row + 1 - editor.page_height;
             }
-            let column = e.buffer.column(e.config.tab_width);
-            if column < e.left {
-                e.left = column;
-            } else if column >= e.left + columns.saturating_sub(2).max(1) {
-                e.left = column.saturating_sub(columns.saturating_sub(3));
+            let column = editor.buffer.column(editor.config.tab_width);
+            if column < editor.left {
+                editor.left = column;
+            } else if column >= editor.left + columns.saturating_sub(2).max(1) {
+                editor.left = column.saturating_sub(columns.saturating_sub(3));
             }
             self.follow_cursor = false;
         }
-        let valid = self.cache.as_ref().is_some_and(|c| {
-            c.document == e.document_id
-                && c.epoch == self.services.epoch
-                && c.revision == e.buffer.revision
-                && c.top == e.top
-                && c.left == e.left
-                && c.columns == columns
-                && c.rows == rows
-                && c.search == e.last_search
+
+        // Vertical scrolling can reuse overlapping rows if their contents and widths still match.
+        let reusable_rows = self.cache.as_ref().is_some_and(|cache| {
+            cache.document == editor.document_id
+                && cache.epoch == self.services.epoch
+                && cache.revision == editor.buffer.revision
+                && cache.left == editor.left
+                && cache.columns == columns
+                && cache.search == editor.last_search
         });
-        if !valid {
-            // Keep at most a viewport of shapes; revision/style changes rebuild safely.
-            let reusable = self.cache.take().filter(|c| {
-                c.document == e.document_id
-                    && c.revision == e.buffer.revision
-                    && c.epoch == self.services.epoch
-                    && c.left == e.left
-                    && c.columns == columns
-                    && c.search == e.last_search
-            });
+        let same_viewport = reusable_rows
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.top == editor.top && cache.rows == rows);
+
+        if !same_viewport {
+            let reusable = self.cache.take().filter(|_| reusable_rows);
             let mut previous = reusable.into_iter().flat_map(|c| c.lines).peekable();
             let mut lines = Vec::with_capacity(rows);
-            for row in e.top..(e.top + rows).min(e.buffer.text.len_lines()) {
+            for row in editor.top..(editor.top + rows).min(editor.buffer.text.len_lines()) {
                 while previous.peek().is_some_and(|r| r.source.row < row) {
                     previous.next();
                 }
@@ -2142,14 +2182,23 @@ impl EditorView {
                     self.reused_rows += 1;
                     continue;
                 }
+
                 self.shaped_rows += 1;
-                let source = VisibleLine::new(&e.buffer, row, e.left, columns, e.config.tab_width);
-                let byte_range = e.buffer.text.char_to_byte(source.start)
-                    ..e.buffer.text.char_to_byte(source.end);
-                let spans = self.services.highlights(e, byte_range);
-                let search = if e.search_projected_revision == e.buffer.revision {
-                    let first = e.search_ranges.partition_point(|r| r.end < source.start);
-                    e.search_ranges[first..]
+                let source = VisibleLine::new(
+                    &editor.buffer,
+                    row,
+                    editor.left,
+                    columns,
+                    editor.config.tab_width,
+                );
+                let byte_range = editor.buffer.text.char_to_byte(source.start)
+                    ..editor.buffer.text.char_to_byte(source.end);
+                let spans = self.services.highlights(editor, byte_range);
+                let search = if editor.search_projected_revision == editor.buffer.revision {
+                    let first = editor
+                        .search_ranges
+                        .partition_point(|r| r.end < source.start);
+                    editor.search_ranges[first..]
                         .iter()
                         .take_while(|r| r.start <= source.end)
                         .map(|r| {
@@ -2162,23 +2211,24 @@ impl EditorView {
                 } else {
                     Vec::new()
                 };
-                let runs = syntax_runs(&source, &e.buffer, &spans, &search, &self.theme);
+                let runs = syntax_runs(&source, &editor.buffer, &spans, &search, &self.theme);
                 let shaped = window.text_system().shape_line(
                     source.text.clone().into(),
-                    px(e.config.font_size),
+                    px(editor.config.font_size),
                     &runs,
                     None,
                 );
+                let line_number = (row + 1).to_string();
                 let number = shape(
                     window,
-                    &(row + 1).to_string(),
-                    e.config.font_size - 2.,
+                    &line_number,
+                    editor.config.font_size - 2.,
                     self.theme.gutter,
                 );
                 let active_number = shape(
                     window,
-                    &(row + 1).to_string(),
-                    e.config.font_size - 2.,
+                    &line_number,
+                    editor.config.font_size - 2.,
                     self.theme.accent,
                 );
                 lines.push(Row {
@@ -2190,33 +2240,45 @@ impl EditorView {
                     origin: point(px(0.), px(0.)),
                 });
             }
+
             self.cache = Some(Cache {
-                document: e.document_id,
-                revision: e.buffer.revision,
+                document: editor.document_id,
+                revision: editor.buffer.revision,
                 epoch: self.services.epoch,
-                top: e.top,
-                left: e.left,
+                top: editor.top,
+                left: editor.left,
                 columns,
                 rows,
                 lines,
-                end_marker: shape(window, "~", e.config.font_size - 2., self.theme.muted),
-                search: e.last_search.clone(),
+                end_marker: shape(window, "~", editor.config.font_size - 2., self.theme.muted),
+                search: editor.last_search.clone(),
             });
         }
+
         if let Some(cache) = &mut self.cache {
             for (i, row) in cache.lines.iter_mut().enumerate() {
                 row.origin = point(
                     bounds.left()
                         + px(gutter)
-                        + (row.source.column as f32 - e.left as f32) * self.cell,
+                        + (row.source.column as f32 - editor.left as f32) * self.cell,
                     bounds.top() + i as f32 * px(line_height),
                 );
             }
         }
         self.bounds = Some(bounds);
-        let e = &self.model.editor;
+
+        self.prepare_editor_cursor(bounds, window, cx);
+    }
+
+    fn prepare_editor_cursor(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = &self.model.editor;
         // Command input publishes its destination later in this same prepaint.
-        if e.mode == Mode::Command {
+        if editor.mode == Mode::Command {
             return;
         }
         let target = if !self.explorer.focused
@@ -2224,7 +2286,7 @@ impl EditorView {
             && !self.prompt
             && self.confirmation.is_none()
             && self.model.marked.is_none()
-            && matches!(e.mode, Mode::Normal | Mode::Insert | Mode::Visual)
+            && matches!(editor.mode, Mode::Normal | Mode::Insert | Mode::Visual)
         {
             self.caret_bounds().and_then(|caret| {
                 let row = self
@@ -2232,17 +2294,17 @@ impl EditorView {
                     .as_ref()?
                     .lines
                     .iter()
-                    .find(|r| r.source.row == e.buffer.row())?;
+                    .find(|r| r.source.row == editor.buffer.row())?;
                 let x = row
                     .shape
-                    .x_for_index(row.source.byte_for_char(e.buffer.cursor));
-                let width = if e.mode == Mode::Insert {
+                    .x_for_index(row.source.byte_for_char(editor.buffer.cursor));
+                let width = if editor.mode == Mode::Insert {
                     px(2.)
                 } else {
                     row.source
                         .boundaries
                         .iter()
-                        .find(|p| p.0 > e.buffer.cursor)
+                        .find(|p| p.0 > editor.buffer.cursor)
                         .map_or(self.cell, |p| {
                             (row.shape.x_for_index(p.1) - x).max(self.cell)
                         })
@@ -2257,27 +2319,36 @@ impl EditorView {
         } else {
             None
         };
+
         let scene = super::cursor_view::Scene {
-            document: e.document_id,
-            top: e.top,
-            left: e.left,
+            document: editor.document_id,
+            top: editor.top,
+            left: editor.left,
             bounds,
-            mode: e.mode,
+            mode: editor.mode,
             scale: window.scale_factor(),
-            font_size: e.config.font_size,
+            font_size: editor.config.font_size,
             cell_width: f32::from(self.cell),
         };
         let clip = Bounds::new(
-            point(bounds.left() + px(gutter), bounds.top()),
+            point(bounds.left() + px(self.gutter), bounds.top()),
             size(
-                (bounds.size.width - px(gutter)).max(px(0.)),
+                (bounds.size.width - px(self.gutter)).max(px(0.)),
                 bounds.size.height,
             ),
         );
         self.cursor.update(cx, |cursor, cx| {
-            cursor.update_target(target, scene, &e.config.cursor, self.theme.cursor, clip, cx)
+            cursor.update_target(
+                target,
+                scene,
+                &editor.config.cursor,
+                self.theme.cursor,
+                clip,
+                cx,
+            )
         });
     }
+
     fn prepare_command(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -2285,20 +2356,20 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let e = &self.model.editor;
-        let color = if e.error {
+        let editor = &self.model.editor;
+        let color = if editor.error {
             self.theme.error
         } else {
             self.theme.secondary
         };
         if self.command_line.as_ref().is_none_or(|c| {
             c.line.text.as_ref() != text.as_str()
-                || c.font_size != e.config.font_size
+                || c.font_size != editor.config.font_size
                 || c.color != color
         }) {
             self.command_line = Some(CommandLine {
-                line: shape(window, &text, e.config.font_size, color),
-                font_size: e.config.font_size,
+                line: shape(window, &text, editor.config.font_size, color),
+                font_size: editor.config.font_size,
                 color,
                 origin: bounds.origin,
                 bounds,
@@ -2324,26 +2395,27 @@ impl EditorView {
             return;
         };
         let scene = super::cursor_view::Scene {
-            document: e.document_id,
-            top: e.top,
-            left: e.left,
+            document: editor.document_id,
+            top: editor.top,
+            left: editor.left,
             bounds: editor_bounds,
-            mode: e.mode,
+            mode: editor.mode,
             scale: window.scale_factor(),
-            font_size: e.config.font_size,
+            font_size: editor.config.font_size,
             cell_width: f32::from(self.cell),
         };
         self.cursor.update(cx, |cursor, cx| {
             cursor.update_target(
                 target,
                 scene,
-                &e.config.cursor,
+                &editor.config.cursor,
                 self.theme.cursor,
                 bounds,
                 cx,
             )
         });
     }
+
     fn paint_command(&self, window: &mut Window, cx: &mut App) {
         if let Some(line) = &self.command_line {
             window.with_content_mask(
@@ -2361,19 +2433,20 @@ impl EditorView {
             );
         }
     }
+
     fn caret_bounds(&self) -> Option<Bounds<Pixels>> {
-        let e = &self.model.editor;
+        let editor = &self.model.editor;
         let bounds = self.bounds?;
         let row = self.cache.as_ref()?.lines.iter().find(|r| {
-            r.source.row == e.buffer.row()
-                && e.buffer.cursor >= r.source.start
-                && e.buffer.cursor <= r.source.end
+            r.source.row == editor.buffer.row()
+                && editor.buffer.cursor >= r.source.start
+                && editor.buffer.cursor <= r.source.end
         })?;
         let origin = point(
             row.origin.x
                 + row
                     .shape
-                    .x_for_index(row.source.byte_for_char(e.buffer.cursor)),
+                    .x_for_index(row.source.byte_for_char(editor.buffer.cursor)),
             row.origin.y,
         );
         let caret = Bounds::new(origin, size(self.cell, px(self.line_height())));
@@ -2382,6 +2455,7 @@ impl EditorView {
             && caret.top() < bounds.bottom())
         .then_some(caret)
     }
+
     fn popup_row(
         &self,
         i: usize,
@@ -2478,6 +2552,244 @@ impl EditorView {
                 .into_any_element(),
         )
     }
+
+    fn workspace_details(&self, decision: &Decision) -> Option<AnyElement> {
+        let Decision::Workspace {
+            token,
+            expanded,
+            position,
+        } = *decision
+        else {
+            return None;
+        };
+        let approval = self
+            .services
+            .workspace_approval
+            .as_ref()
+            .filter(|approval| approval.token == token)?;
+
+        if !expanded {
+            return Some(
+                div()
+                    .text_size(px(12.))
+                    .child(
+                        approval
+                            .reasons
+                            .iter()
+                            .take(3)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let entries: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
+            approval
+                .reasons
+                .iter()
+                .map(|s| format!("Approval: {s}"))
+                .chain(approval.summaries.iter().cloned())
+                .collect(),
+        );
+        let selected = entries.get(position).cloned().unwrap_or_default();
+        let background = self.theme.selection;
+        let list = uniform_list("workspace-operations", entries.len(), move |range, _, _| {
+            range
+                .map(|i| {
+                    div()
+                        .h(px(28.))
+                        .text_size(px(12.))
+                        .when(i == position, |d| d.bg(background))
+                        .overflow_hidden()
+                        .child(entries[i].clone())
+                        .into_any_element()
+                })
+                .collect()
+        })
+        .track_scroll(self.workspace_scroll.clone())
+        .flex_1()
+        .min_h(px(0.));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .gap(px(8.))
+                .child(list)
+                .child(
+                    div()
+                        .id("workspace-operation-details")
+                        .max_h(px(88.))
+                        .overflow_y_scroll()
+                        .text_size(px(12.))
+                        .child(selected),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn confirmation_overlay(
+        &self,
+        confirm: &Confirmation,
+        viewport: Size<Pixels>,
+        full: super::popup::Rect,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let selected = confirm.selected;
+        let name = self
+            .model
+            .get(confirm.document)
+            .and_then(|e| e.buffer.path.as_ref())
+            .map_or_else(|| "Untitled".into(), |p| p.display().to_string());
+        let (title, detail, labels): (&str, &str, &[&str]) = match &confirm.decision {
+            Decision::Workspace { .. } => (
+                "Apply workspace edit?",
+                "Approval can change files on disk. Text edits stay unsaved and undoable. Reject or Escape leaves both unchanged. D shows the ordered changes.",
+                &["Approve", "Reject", "Cancel"],
+            ),
+            Decision::Recovery(_) => (
+                "Recover unsaved documents?",
+                "Recovery opens local snapshots without overwriting disk. Later keeps the stored copies.",
+                &["Recover", "Discard", "Later"],
+            ),
+            Decision::Close => (
+                "Save changes before closing?",
+                "Discard loses unsaved changes. Escape cancels.",
+                &["Save", "Discard", "Cancel"],
+            ),
+            Decision::Conflict {
+                overwrite: false, ..
+            } => (
+                "File changed outside FilaVim",
+                "Reload discards editor changes. Keep preserves both versions. Saving a copy leaves the original intact.",
+                &["Reload", "Keep", "Save copy", "Overwrite…"],
+            ),
+            Decision::Conflict {
+                overwrite: true, ..
+            } => (
+                "Overwrite external changes?",
+                "This replaces the disk version with your editor contents. Further disk changes will stop the save.",
+                &["Overwrite", "Cancel"],
+            ),
+        };
+        let name = match &confirm.decision {
+            Decision::Conflict { path, actual, .. } => {
+                let disk = match actual {
+                    crate::files::DiskState::Missing => "disk file is missing".into(),
+                    crate::files::DiskState::Present { bytes, .. } => {
+                        format!("disk: {bytes} bytes")
+                    }
+                };
+                let editor = self
+                    .model
+                    .get(confirm.document)
+                    .map_or(0, |e| e.buffer.text.len_bytes());
+                format!("{} · {disk} · editor: {editor} bytes", path.display())
+            }
+            Decision::Recovery(entries) => format!(
+                "{} documents: {}",
+                entries.len(),
+                entries
+                    .iter()
+                    .take(4)
+                    .map(|e| e
+                        .path
+                        .as_ref()
+                        .map_or_else(|| "Untitled".into(), |p| p.display().to_string()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Decision::Workspace { token, .. } => self
+                .services
+                .workspace_approval
+                .as_ref()
+                .filter(|a| a.token == *token)
+                .map_or_else(
+                    || "Expired workspace plan".into(),
+                    |a| {
+                        format!(
+                            "{} ordered changes · {} approval reasons",
+                            a.summaries.len(),
+                            a.reasons.len()
+                        )
+                    },
+                ),
+            Decision::Close => name,
+        };
+        let expanded = matches!(confirm.decision, Decision::Workspace { expanded: true, .. });
+        let area = super::popup::place(
+            full,
+            None,
+            (720., if expanded { 460. } else { 280. }),
+            false,
+        )
+        .menu;
+        let buttons = labels
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, label)| {
+                div()
+                    .id(("confirm-choice", i))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .bg(if i == selected {
+                        self.theme.selection
+                    } else {
+                        self.theme.overlay
+                    })
+                    .cursor_pointer()
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            v.answer_close(i, cx);
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let panel = div()
+            .absolute()
+            .left(px(area.x))
+            .top(px(area.y))
+            .w(px(area.width))
+            .h(px(area.height))
+            .bg(self.theme.overlay)
+            .border_1()
+            .border_color(self.theme.border)
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(title)
+            .child(
+                div()
+                    .text_color(self.theme.secondary)
+                    .overflow_hidden()
+                    .child(name),
+            )
+            .child(div().child(detail))
+            .children(self.workspace_details(&confirm.decision))
+            .child(div().flex().gap(px(10.)).children(buttons));
+        div()
+            .w(viewport.width)
+            .h(viewport.height)
+            .font_family(FONT_FAMILY)
+            .text_size(px(self.model.editor.config.font_size))
+            .text_color(self.theme.text)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(panel)
+            .into_any_element()
+    }
+
     fn popups(
         &mut self,
         window: &mut Window,
@@ -2495,233 +2807,12 @@ impl EditorView {
             height: f32::from(viewport.height),
         };
         self.popup_bounds.clear();
-        if let Some(confirm) = &self.confirmation {
-            let selected = confirm.selected;
-            let name = self
-                .model
-                .get(confirm.document)
-                .and_then(|e| e.buffer.path.as_ref())
-                .map_or_else(|| "Untitled".into(), |p| p.display().to_string());
-            let (title, detail, labels): (&str, &str, &[&str]) = match &confirm.decision {
-                Decision::Workspace { .. } => (
-                    "Apply workspace edit?",
-                    "Approval can change files on disk. Text edits stay unsaved and undoable. Reject or Escape leaves both unchanged. D shows the ordered changes.",
-                    &["Approve", "Reject", "Cancel"],
-                ),
-                Decision::Recovery(_) => (
-                    "Recover unsaved documents?",
-                    "Recovery opens local snapshots without overwriting disk. Later keeps the stored copies.",
-                    &["Recover", "Discard", "Later"],
-                ),
-                Decision::Close => (
-                    "Save changes before closing?",
-                    "Discard loses unsaved changes. Escape cancels.",
-                    &["Save", "Discard", "Cancel"],
-                ),
-                Decision::Conflict {
-                    overwrite: false, ..
-                } => (
-                    "File changed outside FilaVim",
-                    "Reload discards editor changes. Keep preserves both versions. Saving a copy leaves the original intact.",
-                    &["Reload", "Keep", "Save copy", "Overwrite…"],
-                ),
-                Decision::Conflict {
-                    overwrite: true, ..
-                } => (
-                    "Overwrite external changes?",
-                    "This replaces the disk version with your editor contents. Further disk changes will stop the save.",
-                    &["Overwrite", "Cancel"],
-                ),
-            };
-            let name = match &confirm.decision {
-                Decision::Conflict { path, actual, .. } => {
-                    let disk = match actual {
-                        crate::files::DiskState::Missing => "disk file is missing".into(),
-                        crate::files::DiskState::Present { bytes, .. } => {
-                            format!("disk: {bytes} bytes")
-                        }
-                    };
-                    let editor = self
-                        .model
-                        .get(confirm.document)
-                        .map_or(0, |e| e.buffer.text.len_bytes());
-                    format!("{} · {disk} · editor: {editor} bytes", path.display())
-                }
-                Decision::Recovery(entries) => format!(
-                    "{} documents: {}",
-                    entries.len(),
-                    entries
-                        .iter()
-                        .take(4)
-                        .map(|e| e
-                            .path
-                            .as_ref()
-                            .map_or_else(|| "Untitled".into(), |p| p.display().to_string()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                Decision::Workspace { token, .. } => self
-                    .services
-                    .workspace_approval
-                    .as_ref()
-                    .filter(|a| a.token == *token)
-                    .map_or_else(
-                        || "Expired workspace plan".into(),
-                        |a| {
-                            format!(
-                                "{} ordered changes · {} approval reasons",
-                                a.summaries.len(),
-                                a.reasons.len()
-                            )
-                        },
-                    ),
-                Decision::Close => name,
-            };
-            let expanded = matches!(confirm.decision, Decision::Workspace { expanded: true, .. });
-            let area = place(
-                full,
-                None,
-                (720., if expanded { 460. } else { 280. }),
-                false,
-            )
-            .menu;
-            let workspace_details: Option<AnyElement> =
-                if let Decision::Workspace {
-                    token, position, ..
-                } = confirm.decision
-                {
-                    self.services
-                        .workspace_approval
-                        .as_ref()
-                        .filter(|a| a.token == token)
-                        .map(|a| {
-                            let entries: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
-                                a.reasons
-                                    .iter()
-                                    .map(|s| format!("Approval: {s}"))
-                                    .chain(a.summaries.iter().cloned())
-                                    .collect(),
-                            );
-                            if expanded {
-                                let selected = entries.get(position).cloned().unwrap_or_default();
-                                let background = self.theme.selection;
-                                let list = uniform_list(
-                                    "workspace-operations",
-                                    entries.len(),
-                                    move |range, _, _| {
-                                        range
-                                            .map(|i| {
-                                                div()
-                                                    .h(px(28.))
-                                                    .text_size(px(12.))
-                                                    .when(i == position, |d| d.bg(background))
-                                                    .overflow_hidden()
-                                                    .child(entries[i].clone())
-                                                    .into_any_element()
-                                            })
-                                            .collect()
-                                    },
-                                )
-                                .track_scroll(self.workspace_scroll.clone())
-                                .flex_1()
-                                .min_h(px(0.));
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_h(px(0.))
-                                    .gap(px(8.))
-                                    .child(list)
-                                    .child(
-                                        div()
-                                            .id("workspace-operation-details")
-                                            .max_h(px(88.))
-                                            .overflow_y_scroll()
-                                            .text_size(px(12.))
-                                            .child(selected),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_size(px(12.))
-                                    .child(
-                                        a.reasons
-                                            .iter()
-                                            .take(3)
-                                            .cloned()
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
-                                    )
-                                    .into_any_element()
-                            }
-                        })
-                } else {
-                    None
-                };
-            let buttons = labels
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(i, label)| {
-                    div()
-                        .id(("confirm-choice", i))
-                        .px(px(16.))
-                        .py(px(8.))
-                        .border_1()
-                        .border_color(self.theme.border)
-                        .bg(if i == selected {
-                            self.theme.selection
-                        } else {
-                            self.theme.overlay
-                        })
-                        .cursor_pointer()
-                        .child(label)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |v, _, _, cx| {
-                                cx.stop_propagation();
-                                v.answer_close(i, cx);
-                            }),
-                        )
-                        .into_any_element()
-                })
-                .collect::<Vec<_>>();
-            let panel = div()
-                .absolute()
-                .left(px(area.x))
-                .top(px(area.y))
-                .w(px(area.width))
-                .h(px(area.height))
-                .bg(self.theme.overlay)
-                .border_1()
-                .border_color(self.theme.border)
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(title)
-                .child(
-                    div()
-                        .text_color(self.theme.secondary)
-                        .overflow_hidden()
-                        .child(name),
-                )
-                .child(div().child(detail))
-                .children(workspace_details)
-                .child(div().flex().gap(px(10.)).children(buttons));
-            let backdrop = div()
-                .w(viewport.width)
-                .h(viewport.height)
-                .font_family(FONT_FAMILY)
-                .text_size(px(self.model.editor.config.font_size))
-                .text_color(self.theme.text)
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(panel)
-                .into_any_element();
+        if let Some(confirmation) = &self.confirmation {
+            let backdrop = self.confirmation_overlay(confirmation, viewport, full, cx);
             self.popup_frames += 1;
             return vec![(backdrop, point(px(0.), px(0.)))];
         }
+
         let popup_timer = crate::perf::Timer::start();
         let Some(panel) = &self.services.panel else {
             self.popup_request = None;
@@ -2794,33 +2885,23 @@ impl EditorView {
             .get(selected)
             .map(|r| r.detail.clone())
             .filter(|s| !s.is_empty());
-        let placement = place(
-            bounds,
-            caret,
-            (
-                if contextual { 450. } else { 720. },
-                if information {
-                    if panel.kind == super::services::Kind::Signature {
-                        panel
-                            .rows
-                            .iter()
-                            .map(|r| r.label.lines().count())
-                            .sum::<usize>()
-                            .clamp(1, 6) as f32
-                            * font_size
-                            * 1.5
-                            + 36.
-                    } else {
-                        260.
-                    }
-                } else if presentation == Presentation::Completion {
-                    8. * row_height + 14.
-                } else {
-                    panel.rows.len().clamp(1, 8) as f32 * row_height + 64.
-                },
-            ),
-            detail.is_some() && !self.documentation_only,
-        );
+        let width = if contextual { 450. } else { 720. };
+        let height = if information && panel.kind == super::services::Kind::Signature {
+            let lines = panel
+                .rows
+                .iter()
+                .map(|row| row.label.lines().count())
+                .sum::<usize>();
+            lines.clamp(1, 6) as f32 * font_size * 1.5 + 36.
+        } else if information {
+            260.
+        } else if presentation == Presentation::Completion {
+            8. * row_height + 14.
+        } else {
+            panel.rows.len().clamp(1, 8) as f32 * row_height + 64.
+        };
+        let show_documentation = detail.is_some() && !self.documentation_only;
+        let placement = place(bounds, caret, (width, height), show_documentation);
         let title = if self.documentation_only {
             "Documentation · F1/Esc returns to suggestions".into()
         } else {
@@ -2941,6 +3022,31 @@ impl EditorView {
             .when(
                 !information && presentation != Presentation::Completion,
                 |d| {
+                    let completion = &self.model.editor.config.completion;
+                    let accept_hint = if matches!(
+                        presentation,
+                        Presentation::Picker | Presentation::ContextMenu
+                    ) || completion.accept_enter && completion.accept_tab
+                    {
+                        "Enter/Tab accept"
+                    } else if completion.accept_enter {
+                        "Enter accepts"
+                    } else if completion.accept_tab {
+                        "Tab accepts"
+                    } else {
+                        "click accepts"
+                    };
+                    let resolve_hint = if self.services.resolving_selected() {
+                        " · resolving…"
+                    } else {
+                        ""
+                    };
+                    let footer = format!(
+                        "{} / {} · ↑↓ select · {accept_hint} · Esc close{resolve_hint}",
+                        selected + 1,
+                        panel.rows.len()
+                    );
+
                     d.child(
                         div()
                             .h(px(24.))
@@ -2950,35 +3056,7 @@ impl EditorView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_color(self.theme.secondary)
-                            .child(format!(
-                                "{} / {} · ↑↓ select · {} · Esc close{}{}",
-                                selected + 1,
-                                panel.rows.len(),
-                                if matches!(
-                                    presentation,
-                                    Presentation::Picker | Presentation::ContextMenu
-                                ) || self.model.editor.config.completion.accept_enter
-                                    && self.model.editor.config.completion.accept_tab
-                                {
-                                    "Enter/Tab accept"
-                                } else if self.model.editor.config.completion.accept_enter {
-                                    "Enter accepts"
-                                } else if self.model.editor.config.completion.accept_tab {
-                                    "Tab accepts"
-                                } else {
-                                    "click accepts"
-                                },
-                                if presentation == Presentation::Completion {
-                                    " · F1 docs"
-                                } else {
-                                    ""
-                                },
-                                if self.services.resolving_selected() {
-                                    " · resolving…"
-                                } else {
-                                    ""
-                                }
-                            )),
+                            .child(footer),
                     )
                 },
             )
@@ -3057,9 +3135,10 @@ impl EditorView {
         popup_timer.finish("completion.popup_build");
         draws
     }
+
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.painted_frames += 1;
-        let e = &self.model.editor;
+        let editor = &self.model.editor;
         let Some(cache) = &self.cache else {
             return;
         };
@@ -3074,9 +3153,16 @@ impl EditorView {
             ),
         };
         let selection = self.model.selection();
+        let cursor = editor.buffer.cursor;
+        let active_match = editor.search_revision == editor.buffer.revision
+            && editor
+                .search_ranges
+                .binary_search_by_key(&cursor, |range| range.start)
+                .is_ok();
+
         window.with_content_mask(Some(mask), |window| {
             for row in &cache.lines {
-                if e.buffer.row() == row.source.row {
+                if editor.buffer.row() == row.source.row {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left(), row.origin.y),
@@ -3085,6 +3171,9 @@ impl EditorView {
                         self.theme.active_line,
                     ));
                 }
+                let active_match_byte = (active_match
+                    && (row.source.start..=row.source.end).contains(&cursor))
+                .then(|| row.source.byte_for_char(cursor));
                 for &(start, end) in &row.search {
                     let left = row.shape.x_for_index(start);
                     let right = row.shape.x_for_index(end);
@@ -3093,18 +3182,7 @@ impl EditorView {
                             point(row.origin.x + left, row.origin.y),
                             size((right - left).max(px(1.)), px(self.line_height())),
                         ),
-                        if e.search_revision == e.buffer.revision
-                            && e.search_ranges
-                                .binary_search_by_key(&e.buffer.cursor, |r| r.start)
-                                .ok()
-                                .is_some_and(|i| {
-                                    let r = &e.search_ranges[i];
-                                    r.start == e.buffer.cursor
-                                        && r.start >= row.source.start
-                                        && r.start <= row.source.end
-                                        && row.source.byte_for_char(r.start) == start
-                                })
-                        {
+                        if active_match_byte == Some(start) {
                             self.theme.selection
                         } else {
                             self.theme.search
@@ -3160,14 +3238,14 @@ impl EditorView {
                 }
             }
         });
-        if e.config.line_numbers {
+        if editor.config.line_numbers {
             for row in &cache.lines {
                 let diagnostic = self
                     .services
                     .diagnostics
                     .iter()
                     .filter(|((_, id), (revision, _, _))| {
-                        *id == e.document_id && *revision == e.buffer.revision
+                        *id == editor.document_id && *revision == editor.buffer.revision
                     })
                     .find_map(|(_, (_, _, items))| {
                         let i =
@@ -3185,7 +3263,7 @@ impl EditorView {
                         self.theme.diagnostic(diagnostic.severity),
                     ));
                 }
-                let active = e.buffer.row() == row.source.row;
+                let active = editor.buffer.row() == row.source.row;
                 let number = if active {
                     &row.active_number
                 } else {
@@ -3219,6 +3297,7 @@ impl EditorView {
         }
     }
 }
+
 fn syntax_runs(
     source: &VisibleLine,
     buffer: &crate::buffer::Buffer,
@@ -3228,15 +3307,15 @@ fn syntax_runs(
 ) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = Vec::new();
     for pair in source.boundaries.windows(2) {
-        let (at, start) = pair[0];
+        let (document_char, start) = pair[0];
         let end = pair[1].1;
         if end <= start {
             continue;
         }
-        let byte = buffer.text.char_to_byte(at);
+        let document_byte = buffer.text.char_to_byte(document_char);
         let token = spans
             .iter()
-            .find(|s| s.range.contains(&byte))
+            .find(|s| s.range.contains(&document_byte))
             .map(|s| s.token);
         let mut color = token.map_or_else(
             || {
@@ -3287,6 +3366,7 @@ fn syntax_runs(
     }
     runs
 }
+
 fn shape(window: &Window, text: &str, font_size: f32, color: Hsla) -> ShapedLine {
     window.text_system().shape_line(
         text.to_owned().into(),
@@ -3302,20 +3382,156 @@ fn shape(window: &Window, text: &str, font_size: f32, color: Hsla) -> ShapedLine
         None,
     )
 }
-impl Render for EditorView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar_width = self
-            .explorer
-            .width
-            .min((f32::from(window.viewport_size().width) - 240.).max(100.));
+
+impl EditorView {
+    fn explorer_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let row = &self.explorer.rows[index];
+        let marker = match (row.entry.directory, row.expanded) {
+            (false, _) => "  ",
+            (true, false) => "▸ ",
+            (true, true) => "▾ ",
+        };
+        let name = row.entry.path.file_name().map_or_else(
+            || row.entry.label.clone(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let label = format!("{marker}{name}");
+        let active = self.model.editor.buffer.path.as_ref() == Some(&row.entry.path);
+        let selected = self.explorer.focused && self.explorer.selected == index;
+        div()
+            .id(("file", index))
+            .h(px(29.))
+            .py(px(3.))
+            .pr(px(8.))
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_color(if row.entry.directory {
+                self.theme.secondary
+            } else {
+                self.theme.text
+            })
+            .hover(|d| d.bg(self.theme.selection))
+            .pl(px(10. + row.depth as f32 * 14.))
+            .overflow_hidden()
+            .bg(if active || selected {
+                self.theme.selection
+            } else {
+                self.theme.sidebar.opacity(0.)
+            })
+            .cursor_pointer()
+            .child(label)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, _, w, cx| {
+                    v.explorer.focused = true;
+                    v.focus(w, cx);
+                    if let Some(path) = v.explorer.activate(index) {
+                        v.explorer.focused = false;
+                        v.request(
+                            Request::Open {
+                                path,
+                                revision: v.model.editor.buffer.revision,
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+    }
+
+    fn editor_pane(&self, cx: &Context<Self>) -> Div {
         let pre = cx.entity();
         let paint = cx.entity();
-        let overlay = cx.entity();
-        let command_pre = cx.entity();
-        let command_paint = cx.entity();
-        let title_height = self.line_height();
-        let tabs = self
-            .model
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.dragging = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|view, _, _, _| view.dragging = false),
+            )
+            .on_scroll_wheel(cx.listener(Self::wheel))
+            .child(
+                canvas(
+                    move |b, w, cx| {
+                        pre.update(cx, |view, cx| view.prepare(b, w, cx));
+                    },
+                    move |b, (), w, cx| {
+                        let focus = paint.read(cx).focus.clone();
+                        w.handle_input(&focus, ElementInputHandler::new(b, paint.clone()), cx);
+                        paint.update(cx, |view, cx| view.paint(b, w, cx));
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    fn title_bar(&self, title_height: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let tabs = self.document_tabs(title_height, cx);
+        div()
+            .id("title-bar")
+            .flex()
+            .h(px(title_height))
+            .flex_shrink_0()
+            .bg(self.theme.chrome)
+            .text_size(px(self.model.editor.config.font_size))
+            .line_height(px(title_height))
+            .child(
+                div()
+                    .id("document-tabs")
+                    .flex()
+                    .flex_shrink()
+                    .min_w(px(0.))
+                    .max_w_full()
+                    .overflow_x_scroll()
+                    .children(tabs),
+            )
+            .child(
+                div()
+                    .id("title-bar-drag")
+                    .flex_1()
+                    .min_w(px(32.))
+                    .h_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, event: &MouseDownEvent, _, cx| {
+                            v.title_drag = Some(event.position);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("close-application")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(title_height))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_color(self.theme.secondary)
+                    .hover(|d| d.bg(self.theme.selection).text_color(self.theme.text))
+                    .child("×")
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.close(w, cx);
+                    })),
+            )
+    }
+
+    fn document_tabs(&self, title_height: f32, cx: &Context<Self>) -> Vec<AnyElement> {
+        self.model
             .order
             .iter()
             .map(|id| {
@@ -3401,7 +3617,20 @@ impl Render for EditorView {
                     )
                     .into_any_element()
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar_width = self
+            .explorer
+            .width
+            .min((f32::from(window.viewport_size().width) - 240.).max(100.));
+        let overlay = cx.entity();
+        let command_pre = cx.entity();
+        let command_paint = cx.entity();
+        let title_height = self.line_height();
         let explorer = if self.explorer.visible {
             let count = self.explorer.rows.len();
             let entity = cx.entity();
@@ -3429,75 +3658,7 @@ impl Render for EditorView {
                     .child(
                         uniform_list("explorer", count, move |range, _, cx| {
                             entity.update(cx, |v, cx| {
-                                range
-                                    .map(|i| {
-                                        let row = &v.explorer.rows[i];
-                                        let label = format!(
-                                            "{}{}",
-                                            if row.entry.directory {
-                                                if row.expanded { "▾ " } else { "▸ " }
-                                            } else {
-                                                "  "
-                                            },
-                                            row.entry.path.file_name().map_or_else(
-                                                || row.entry.label.clone(),
-                                                |n| n.to_string_lossy().into_owned()
-                                            )
-                                        );
-                                        let active = v.model.editor.buffer.path.as_ref()
-                                            == Some(&row.entry.path);
-                                        div()
-                                            .id(("file", i))
-                                            .h(px(29.))
-                                            .py(px(3.))
-                                            .pr(px(8.))
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_color(if row.entry.directory {
-                                                v.theme.secondary
-                                            } else {
-                                                v.theme.text
-                                            })
-                                            .hover(|d| d.bg(v.theme.selection))
-                                            .pl(px(10. + row.depth as f32 * 14.))
-                                            .overflow_hidden()
-                                            .bg(
-                                                if active
-                                                    || v.explorer.focused
-                                                        && v.explorer.selected == i
-                                                {
-                                                    v.theme.selection
-                                                } else {
-                                                    v.theme.sidebar.opacity(0.)
-                                                },
-                                            )
-                                            .cursor_pointer()
-                                            .child(label)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |v, _, w, cx| {
-                                                    v.explorer.focused = true;
-                                                    v.focus(w, cx);
-                                                    if let Some(path) = v.explorer.activate(i) {
-                                                        v.explorer.focused = false;
-                                                        v.request(
-                                                            Request::Open {
-                                                                path,
-                                                                revision: v
-                                                                    .model
-                                                                    .editor
-                                                                    .buffer
-                                                                    .revision,
-                                                            },
-                                                            cx,
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .into_any_element()
-                                    })
-                                    .collect()
+                                range.map(|index| v.explorer_row(index, cx)).collect()
                             })
                         })
                         .track_scroll(self.explorer_scroll.clone())
@@ -3508,8 +3669,8 @@ impl Render for EditorView {
         } else {
             None
         };
-        let e = &self.model.editor;
-        let path = e
+        let editor = &self.model.editor;
+        let path = editor
             .buffer
             .path
             .as_ref()
@@ -3519,35 +3680,35 @@ impl Render for EditorView {
             .diagnostics
             .iter()
             .filter(|((_, id), (revision, _, _))| {
-                *id == e.document_id && *revision == e.buffer.revision
+                *id == editor.document_id && *revision == editor.buffer.revision
             })
             .map(|(_, (_, _, d))| d.len())
             .sum();
-        let search_status = if e.last_search.is_empty() {
+        let search_status = if editor.last_search.is_empty() {
             String::new()
-        } else if e.search_error {
+        } else if editor.search_error {
             " · invalid search".into()
-        } else if e.search_revision != e.buffer.revision {
+        } else if editor.search_revision != editor.buffer.revision {
             " · updating search…".into()
         } else {
-            let position = e
+            let position = editor
                 .search_ranges
-                .binary_search_by_key(&e.buffer.cursor, |r| r.start)
+                .binary_search_by_key(&editor.buffer.cursor, |r| r.start)
                 .ok()
                 .map_or(0, |i| i + 1);
-            format!(" · {position}/{} matches", e.search_ranges.len())
+            format!(" · {position}/{} matches", editor.search_ranges.len())
         };
         let location = format!(
             "{}:{}  ·  {} diagnostics{}",
-            e.buffer.row() + 1,
-            e.buffer.column(e.config.tab_width) + 1,
+            editor.buffer.row() + 1,
+            editor.buffer.column(editor.config.tab_width) + 1,
             diagnostic_count,
             search_status
         );
         let status = format!(
             "{}{}{}",
             path,
-            if e.buffer.dirty() { "  [+]" } else { "" },
+            if editor.buffer.dirty() { "  [+]" } else { "" },
             if let Some(status) = self.services.workspace_status() {
                 format!("  ·  {status}")
             } else if self.busy || self.tool_busy {
@@ -3556,12 +3717,16 @@ impl Render for EditorView {
                 String::new()
             }
         );
-        let command = if e.mode == Mode::Command {
-            format!("{}{}", if e.searching { "/" } else { ":" }, e.command)
-        } else if e.help {
+        let command = if editor.mode == Mode::Command {
+            format!(
+                "{}{}",
+                if editor.searching { "/" } else { ":" },
+                editor.command
+            )
+        } else if editor.help {
             "W/A/S/D move · I insert · V visual · U undo · Ctrl-R redo · :e path · :w · :q · Esc close help".into()
         } else {
-            e.message.clone()
+            editor.message.clone()
         };
         div()
             .relative()
@@ -3621,58 +3786,7 @@ impl Render for EditorView {
                     v.title_drag = None;
                 }),
             )
-            .child(
-                div()
-                    .id("title-bar")
-                    .flex()
-                    .h(px(title_height))
-                    .flex_shrink_0()
-                    .bg(self.theme.chrome)
-                    .text_size(px(e.config.font_size))
-                    .line_height(px(title_height))
-                    .child(
-                        div()
-                            .id("document-tabs")
-                            .flex()
-                            .flex_shrink()
-                            .min_w(px(0.))
-                            .max_w_full()
-                            .overflow_x_scroll()
-                            .children(tabs),
-                    )
-                    .child(
-                        div()
-                            .id("title-bar-drag")
-                            .flex_1()
-                            .min_w(px(32.))
-                            .h_full()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|v, event: &MouseDownEvent, _, cx| {
-                                    v.title_drag = Some(event.position);
-                                    cx.stop_propagation();
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("close-application")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(title_height))
-                            .h_full()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .text_color(self.theme.secondary)
-                            .hover(|d| d.bg(self.theme.selection).text_color(self.theme.text))
-                            .child("×")
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                cx.stop_propagation();
-                                v.close(w, cx);
-                            })),
-                    ),
-            )
+            .child(self.title_bar(title_height, cx))
             .child(
                 div()
                     .flex()
@@ -3685,42 +3799,7 @@ impl Render for EditorView {
                             cx.listener(|v, _, _, _| v.resizing = true),
                         ))
                     })
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_hidden()
-                            .cursor(CursorStyle::IBeam)
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse))
-                            .on_mouse_move(cx.listener(Self::mouse_move))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|view, _, _, _| view.dragging = false),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(|view, _, _, _| view.dragging = false),
-                            )
-                            .on_scroll_wheel(cx.listener(Self::wheel))
-                            .child(
-                                canvas(
-                                    move |b, w, cx| {
-                                        pre.update(cx, |view, cx| view.prepare(b, w, cx));
-                                    },
-                                    move |b, (), w, cx| {
-                                        let focus = paint.read(cx).focus.clone();
-                                        w.handle_input(
-                                            &focus,
-                                            ElementInputHandler::new(b, paint.clone()),
-                                            cx,
-                                        );
-                                        paint.update(cx, |view, cx| view.paint(b, w, cx));
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                    ),
+                    .child(self.editor_pane(cx)),
             )
             .children(self.manager_notice(cx))
             .child(
@@ -3730,7 +3809,7 @@ impl Render for EditorView {
                     .flex_shrink_0()
                     .px(px(12.))
                     .bg(self.theme.chrome)
-                    .text_size(px(e.config.font_size))
+                    .text_size(px(editor.config.font_size))
                     .line_height(px(self.line_height()))
                     .flex()
                     .items_center()
@@ -3739,8 +3818,8 @@ impl Render for EditorView {
                         div()
                             .flex_shrink_0()
                             .px(px(8.))
-                            .text_color(self.theme.mode(e.mode))
-                            .child(format!("-- {} --", e.mode.label())),
+                            .text_color(self.theme.mode(editor.mode))
+                            .child(format!("-- {} --", editor.mode.label())),
                     )
                     .child(
                         div()
@@ -3768,15 +3847,15 @@ impl Render for EditorView {
                     .overflow_hidden()
                     .flex_shrink_0()
                     .px(px(12.))
-                    .text_size(px(e.config.font_size))
+                    .text_size(px(editor.config.font_size))
                     .line_height(px(self.line_height()))
                     .bg(self.theme.chrome)
-                    .text_color(if e.error {
+                    .text_color(if editor.error {
                         self.theme.error
                     } else {
                         self.theme.secondary
                     })
-                    .when(e.mode == Mode::Command, |d| {
+                    .when(editor.mode == Mode::Command, |d| {
                         let text = command.clone();
                         d.child(
                             canvas(
@@ -3793,7 +3872,7 @@ impl Render for EditorView {
                             .size_full(),
                         )
                     })
-                    .when(e.mode != Mode::Command, |d| d.child(command)),
+                    .when(editor.mode != Mode::Command, |d| d.child(command)),
             )
             .child(
                 canvas(
@@ -3821,6 +3900,7 @@ impl Render for EditorView {
             )
     }
 }
+
 impl EntityInputHandler for EditorView {
     fn text_for_range(
         &mut self,
@@ -3832,10 +3912,11 @@ impl EntityInputHandler for EditorView {
         if !self.input_enabled() {
             return None;
         }
-        let (r, text) = self.model.text_utf16(r);
-        *adjusted = Some(r);
+        let (adjusted_range, text) = self.model.text_utf16(r);
+        *adjusted = Some(adjusted_range);
         Some(text)
     }
+
     fn selected_text_range(
         &mut self,
         _: bool,
@@ -3847,16 +3928,19 @@ impl EntityInputHandler for EditorView {
             reversed: false,
         })
     }
+
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         self.model
             .marked
             .as_ref()
             .map(|r| self.model.to_utf16(r.start)..self.model.to_utf16(r.end))
     }
+
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.model.unmark();
         self.changed(cx);
     }
+
     fn replace_text_in_range(
         &mut self,
         r: Option<Range<usize>>,
@@ -3864,36 +3948,40 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.input_enabled() {
-            let typed = self.typed_character.take();
-            if r.as_ref().is_none_or(|r| {
-                r.start == r.end
-                    && self.model.from_utf16(r.start) == self.model.editor.buffer.cursor
-            }) && self.model.marked.is_none()
-                && self.model.editor.mode == Mode::Insert
-                && text.chars().count() == 1
-                && typed == text.chars().next()
-            {
-                let c = typed.expect("single typed character");
-                #[cfg(feature = "perf")]
-                self.services.note_completion_input(
-                    self.input_started
-                        .take()
-                        .unwrap_or_else(std::time::Instant::now),
-                );
-                if !self.services.commit_character(&mut self.model, c) {
-                    let token = self.services.pairing_token(&self.model);
-                    self.model.editor.type_character_with_context(c, token);
-                }
-                self.services.update(&self.model);
-                self.services.typed_trigger(&self.model, c);
-            } else {
-                self.model.replace_input(r, text, false, None);
-            }
-
-            self.changed(cx);
+        if !self.input_enabled() {
+            return;
         }
+
+        let typed = self.typed_character.take();
+        let inserts_at_cursor = r.as_ref().is_none_or(|r| {
+            r.start == r.end && self.model.from_utf16(r.start) == self.model.editor.buffer.cursor
+        });
+        if inserts_at_cursor
+            && self.model.marked.is_none()
+            && self.model.editor.mode == Mode::Insert
+            && let Some(c) = typed
+            && text.len() == c.len_utf8()
+            && text.starts_with(c)
+        {
+            #[cfg(feature = "perf")]
+            self.services.note_completion_input(
+                self.input_started
+                    .take()
+                    .unwrap_or_else(std::time::Instant::now),
+            );
+            if !self.services.commit_character(&mut self.model, c) {
+                let token = self.services.pairing_token(&self.model);
+                self.model.editor.type_character_with_context(c, token);
+            }
+            self.services.update(&self.model);
+            self.services.typed_trigger(&self.model, c);
+        } else {
+            self.model.replace_input(r, text, false, None);
+        }
+
+        self.changed(cx);
     }
+
     fn replace_and_mark_text_in_range(
         &mut self,
         r: Option<Range<usize>>,
@@ -3909,6 +3997,7 @@ impl EntityInputHandler for EditorView {
             self.changed(cx);
         }
     }
+
     fn bounds_for_range(
         &mut self,
         r: Range<usize>,
@@ -3918,6 +4007,7 @@ impl EntityInputHandler for EditorView {
     ) -> Option<Bounds<Pixels>> {
         if self.model.editor.mode == Mode::Command {
             let line = self.command_line.as_ref()?;
+            // The shaped command line starts with a one-byte prompt (colon or slash).
             let byte = 1 + self
                 .model
                 .editor
@@ -3946,6 +4036,7 @@ impl EntityInputHandler for EditorView {
             size(self.cell, px(self.line_height())),
         ))
     }
+
     fn character_index_for_point(
         &mut self,
         p: Point<Pixels>,

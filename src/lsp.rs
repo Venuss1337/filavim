@@ -415,6 +415,7 @@ impl Client {
         changes: Option<(u64, Vec<crate::buffer::TextChange>)>,
     ) {
         let mut slots = self.documents.lock().unwrap();
+        // Reuse a queued edit only within its admitted byte budget. An open is a barrier.
         if let Some(slot) = slots.get(&uri).and_then(std::sync::Weak::upgrade)
             && let Some(previous) = slot.lock().unwrap().as_mut()
             && !previous.open
@@ -440,9 +441,9 @@ impl Client {
             };
             previous.version = version;
             previous.text = text;
-            previous.open |= open;
             return;
         }
+
         slots.retain(|_, slot| slot.strong_count() > 0);
         let text_capacity = text.len_bytes().max(4096).next_power_of_two();
         let change_capacity = changes
@@ -535,6 +536,122 @@ impl Drop for Process {
         }
     }
 }
+fn initialize_request(root: &std::path::Path, root_uri: &str, config: &ServerConfig) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "processId": std::process::id(),
+            "clientInfo": {"name": "Filavim", "version": env!("CARGO_PKG_VERSION")},
+            "rootUri": root_uri,
+            "workspaceFolders": [{
+                "uri": root_uri,
+                "name": root.file_name().unwrap_or_default().to_string_lossy()
+            }],
+            "capabilities": {
+                "general": {
+                    "positionEncodings": ["utf-16", "utf-8", "utf-32"]
+                },
+                "workspace": {
+                    "configuration": true,
+                    "applyEdit": true,
+                    "fileOperations": {
+                        "dynamicRegistration": false,
+                        "didCreate": true,
+                        "didRename": true,
+                        "didDelete": true
+                    },
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"],
+                        "failureHandling": "abort",
+                        "changeAnnotationSupport": {
+                            "groupsOnLabel": false
+                        }
+                    }
+                },
+                "textDocument": {
+                    "completion": {
+                        "contextSupport": true,
+                        "completionList": {
+                            "itemDefaults": ["commitCharacters", "editRange", "insertTextFormat", "data"]
+                        },
+                        "completionItem": {
+                            "snippetSupport": true,
+                            "commitCharactersSupport": true,
+                            "preselectSupport": true,
+                            "insertReplaceSupport": true,
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "resolveSupport": {
+                                "properties": ["detail", "documentation", "additionalTextEdits"]
+                            }
+                        }
+                    },
+                    "signatureHelp": {
+                        "contextSupport": true,
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "activeParameterSupport": true,
+                            "parameterInformation": {
+                                "labelOffsetSupport": true
+                            }
+                        }
+                    },
+                    "hover": {
+                        "contentFormat": ["markdown", "plaintext"]
+                    },
+                    "publishDiagnostics": {
+                        "versionSupport": true
+                    },
+                    "codeAction": {
+                        "dataSupport": true,
+                        "resolveSupport": {
+                            "properties": ["edit", "command"]
+                        },
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["quickfix", "refactor", "source.organizeImports"]
+                            }
+                        }
+                    }
+                }
+            },
+            "initializationOptions": config.initialization_options
+        }
+    })
+}
+
+/// Give the server time to acknowledge shutdown and exit before Process drops the child.
+fn shutdown_server(
+    writer: &mut impl Write,
+    rx: &crate::queue::Receiver<Input>,
+    child: &Process,
+) -> Result<()> {
+    const SHUTDOWN_ID: u64 = 9_007_199_254_740_991;
+    write_message(
+        writer,
+        &json!({"jsonrpc":"2.0","id":SHUTDOWN_ID,"method":"shutdown","params":null}),
+    )?;
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        if let Ok(Input::Wire(Ok(v))) = rx.recv_timeout(Duration::from_millis(20))
+            && v["id"].as_u64() == Some(SHUTDOWN_ID)
+        {
+            break;
+        }
+    }
+    write_message(writer, &json!({"jsonrpc":"2.0","method":"exit"}))?;
+    let until = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < until {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 fn serve(
     config: ServerConfig,
     root: PathBuf,
@@ -601,10 +718,7 @@ fn serve(
         }
     });
     let root_uri = uri(&root)?;
-    write_message(
-        &mut stdin,
-        &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"processId":std::process::id(),"clientInfo":{"name":"Filavim","version":env!("CARGO_PKG_VERSION")},"rootUri":root_uri,"workspaceFolders":[{"uri":root_uri,"name":root.file_name().unwrap_or_default().to_string_lossy()}],"capabilities":{"general":{"positionEncodings":["utf-16","utf-8","utf-32"]},"workspace":{"configuration":true,"applyEdit":true,"fileOperations":{"dynamicRegistration":false,"didCreate":true,"didRename":true,"didDelete":true},"workspaceEdit":{"documentChanges":true,"resourceOperations":["create","rename","delete"],"failureHandling":"abort","changeAnnotationSupport":{"groupsOnLabel":false}}},"textDocument":{"completion":{"contextSupport":true,"completionList":{"itemDefaults":["commitCharacters","editRange","insertTextFormat","data"]},"completionItem":{"snippetSupport":true,"commitCharactersSupport":true,"preselectSupport":true,"insertReplaceSupport":true,"documentationFormat":["markdown","plaintext"],"resolveSupport":{"properties":["detail","documentation","additionalTextEdits"]}}},"signatureHelp":{"contextSupport":true,"signatureInformation":{"documentationFormat":["markdown","plaintext"],"activeParameterSupport":true,"parameterInformation":{"labelOffsetSupport":true}}},"hover":{"contentFormat":["markdown","plaintext"]},"publishDiagnostics":{"versionSupport":true},"codeAction":{"dataSupport":true,"resolveSupport":{"properties":["edit","command"]},"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor","source.organizeImports"]}}}}},"initializationOptions":config.initialization_options}}),
-    )?;
+    write_message(&mut stdin, &initialize_request(&root, &root_uri, &config))?;
     let mut initialized = false;
     let mut sync = DocumentSync::default();
     let init_deadline = Instant::now() + timeout;
@@ -637,18 +751,14 @@ fn serve(
             bail!("Language server initialization timed out")
         }
         if !initialized
-            && matches!(
-                input,
-                Some(
-                    Input::Send(_)
-                        | Input::Saved(..)
-                        | Input::Document(_)
-                        | Input::Request(..)
-                        | Input::Cancel(_)
-                )
-            )
+            && let Some(
+                input @ (Input::Send(_)
+                | Input::Saved(..)
+                | Input::Document(_)
+                | Input::Request(..)
+                | Input::Cancel(_)),
+            ) = input
         {
-            let input = input.unwrap();
             queued_bytes = queued_bytes.saturating_add(input.queued_bytes());
             anyhow::ensure!(
                 queued.len() < QUEUE_DEPTH && queued_bytes <= QUEUE_BYTES,
@@ -661,26 +771,7 @@ fn serve(
             Some(Input::Overloaded) => bail!("Language server input queue overloaded"),
             Some(Input::Stop) => {
                 if initialized {
-                    write_message(
-                        &mut stdin,
-                        &json!({"jsonrpc":"2.0","id":9_007_199_254_740_991_u64,"method":"shutdown","params":null}),
-                    )?;
-                    let until = Instant::now() + Duration::from_millis(500);
-                    while Instant::now() < until {
-                        if let Ok(Input::Wire(Ok(v))) = rx.recv_timeout(Duration::from_millis(20))
-                            && v["id"].as_u64() == Some(9_007_199_254_740_991)
-                        {
-                            break;
-                        }
-                    }
-                    write_message(&mut stdin, &json!({"jsonrpc":"2.0","method":"exit"}))?;
-                    let until = Instant::now() + Duration::from_millis(200);
-                    while Instant::now() < until {
-                        if child.try_wait()?.is_some() {
-                            return Ok(());
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
+                    shutdown_server(&mut stdin, &rx, &child)?;
                 }
                 return Ok(());
             }
@@ -965,29 +1056,10 @@ pub fn plan_edit(
     encoding: Encoding,
 ) -> Result<Vec<PlannedDocument>> {
     validate_workspace_edit(edit)?;
-    let mut groups: BTreeMap<String, (Option<u64>, Vec<TextEdit>)> = BTreeMap::new();
-    if let Some(changes) = edit["changes"].as_object() {
-        for (uri, edits) in changes {
-            groups.insert(
-                uri.clone(),
-                (
-                    None,
-                    unannotated_text_edits(edits, &edit["changeAnnotations"])?,
-                ),
-            );
-        }
-    }
     if let Some(changes) = edit["documentChanges"].as_array() {
         // Each TextDocumentEdit is evaluated against the result of earlier edits.
         // Collapse only after evaluating the protocol-defined sequence.
-        type WorkingText = (
-            PathBuf,
-            Rope,
-            Rope,
-            Option<u64>,
-            Option<crate::files::DiskState>,
-        );
-        let mut working: BTreeMap<String, WorkingText> = BTreeMap::new();
+        let mut working: BTreeMap<String, (PlannedDocument, Rope)> = BTreeMap::new();
         for change in changes {
             anyhow::ensure!(
                 change.get("kind").is_none(),
@@ -998,29 +1070,20 @@ pub fn plan_edit(
                 .context("Missing document URI")?;
             let target = path(uri)?;
             let key = path_key(&target);
-            if !working.contains_key(&key) {
-                let (before, revision, baseline) = if let Some(snapshot) = snapshots.get(&key) {
-                    (snapshot.text.clone(), Some(snapshot.revision), None)
-                } else {
-                    let (text, baseline) = crate::files::open_tracked(&target)?;
-                    anyhow::ensure!(
-                        baseline != crate::files::DiskState::Missing,
-                        "Workspace edit target does not exist"
-                    );
-                    (text, None, Some(baseline))
-                };
-                working.insert(
-                    key.clone(),
-                    (target, before.clone(), before, revision, baseline),
-                );
-            }
-            let (_, _, text, revision, _) = working.get_mut(&key).unwrap();
+            let (document, text) = match working.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let document = snapshot_for_edit(target, snapshots.get(entry.key()))?;
+                    let text = document.before.clone();
+                    entry.insert((document, text))
+                }
+            };
             if !change["textDocument"]["version"].is_null() {
                 let version = change["textDocument"]["version"]
                     .as_u64()
                     .context("Invalid document version")?;
                 anyhow::ensure!(
-                    *revision == Some(version),
+                    document.revision == Some(version),
                     "Stale or unopened document version"
                 );
             }
@@ -1032,56 +1095,58 @@ pub fn plan_edit(
         }
         return Ok(working
             .into_values()
-            .map(|(path, before, text, revision, disk_state)| {
-                let edits = if text == before {
-                    Vec::new()
-                } else {
-                    vec![(0..before.len_chars(), text.to_string())]
-                };
-                PlannedDocument {
-                    path,
-                    before,
-                    revision,
-                    disk_state,
-                    edits,
+            .map(|(mut document, text)| {
+                if text != document.before {
+                    document
+                        .edits
+                        .push((0..document.before.len_chars(), text.to_string()));
                 }
+                document
             })
             .collect());
     }
+    // Decode all changes before opening any files so malformed edits fail first.
+    let mut groups = BTreeMap::new();
+    if let Some(changes) = edit["changes"].as_object() {
+        for (uri, edits) in changes {
+            groups.insert(
+                uri,
+                unannotated_text_edits(edits, &edit["changeAnnotations"])?,
+            );
+        }
+    }
+
     let mut plan = Vec::new();
-    for (uri, (version, edits)) in groups {
-        let path = path(&uri)?;
+    for (uri, edits) in groups {
+        let path = path(uri)?;
         let snapshot = snapshots.get(&path_key(&path));
-        if let (Some(expected), Some(snapshot)) = (version, snapshot)
-            && expected != snapshot.revision
-        {
-            bail!("Stale document version")
-        }
-        if version.is_some() && snapshot.is_none() {
-            bail!("Versioned edit for unopened document")
-        }
-        let (before, disk_state) = match snapshot {
-            Some(s) => (s.text.clone(), None),
-            None => {
-                let (text, state) = crate::files::open_tracked(&path)?;
-                anyhow::ensure!(
-                    state != crate::files::DiskState::Missing,
-                    "Workspace edit target does not exist"
-                );
-                (text, Some(state))
-            }
-        };
-        let edits = ranges(&before, &edits, encoding)?;
-        plan.push(PlannedDocument {
-            path,
-            disk_state,
-            before,
-            revision: snapshot.map(|s| s.revision),
-            edits,
-        });
+        let mut document = snapshot_for_edit(path, snapshot)?;
+        document.edits = ranges(&document.before, &edits, encoding)?;
+        plan.push(document);
     }
     Ok(plan)
 }
+
+fn snapshot_for_edit(path: PathBuf, open: Option<&Snapshot>) -> Result<PlannedDocument> {
+    let (before, revision, disk_state) = if let Some(snapshot) = open {
+        (snapshot.text.clone(), Some(snapshot.revision), None)
+    } else {
+        let (text, baseline) = crate::files::open_tracked(&path)?;
+        anyhow::ensure!(
+            baseline != crate::files::DiskState::Missing,
+            "Workspace edit target does not exist"
+        );
+        (text, None, Some(baseline))
+    };
+    Ok(PlannedDocument {
+        path,
+        before,
+        revision,
+        disk_state,
+        edits: Vec::new(),
+    })
+}
+
 /// Return requested configuration sections in order. Unknown sections are null.
 pub fn configuration_values(settings: &Value, params: &Value) -> Value {
     Value::Array(

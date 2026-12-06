@@ -88,6 +88,7 @@ impl Model {
     fn range_from_utf16(&self, r: Range<usize>) -> Range<usize> {
         let start = self.from_utf16(r.start);
         let mut end = self.from_utf16(r.end.max(r.start));
+        // A nonempty platform range may end between the two units of a surrogate pair.
         if r.end > r.start && self.to_utf16(end) < r.end.min(self.text_len_utf16()) {
             end += 1;
         }
@@ -137,20 +138,16 @@ impl Model {
                     let n = self.editor.command.chars().count();
                     n..n
                 });
-            let start = self
-                .editor
-                .command
-                .char_indices()
-                .nth(r.start)
-                .map_or(self.editor.command.len(), |p| p.0);
-            let end = self
-                .editor
-                .command
-                .char_indices()
-                .nth(r.end)
-                .map_or(self.editor.command.len(), |p| p.0);
+            let command_byte = |scalar| {
+                self.editor
+                    .command
+                    .char_indices()
+                    .nth(scalar)
+                    .map_or(self.editor.command.len(), |(byte, _)| byte)
+            };
+            let bytes = command_byte(r.start)..command_byte(r.end);
             let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-            self.editor.command.replace_range(start..end, &clean);
+            self.editor.command.replace_range(bytes, &clean);
             self.marked = (composing && !clean.is_empty())
                 .then_some(r.start..r.start + clean.chars().count());
             return;

@@ -58,20 +58,25 @@ fn same_object(expected: &State, actual: &State) -> bool {
         // File identity, content, length and modification time must still match.
         (
             State::File(DiskState::Present {
-                identity: a,
-                bytes: ab,
-                digest: ad,
-                modified: am,
+                identity: expected_id,
+                bytes: expected_bytes,
+                digest: expected_digest,
+                modified: expected_modified,
                 ..
             }),
             State::File(DiskState::Present {
-                identity: b,
-                bytes: bb,
-                digest: bd,
-                modified: bm,
+                identity: actual_id,
+                bytes: actual_bytes,
+                digest: actual_digest,
+                modified: actual_modified,
                 ..
             }),
-        ) => a == b && ab == bb && ad == bd && am == bm,
+        ) => {
+            expected_id == actual_id
+                && expected_bytes == actual_bytes
+                && expected_digest == actual_digest
+                && expected_modified == actual_modified
+        }
         (State::Directory(a, ai), State::Directory(b, bi)) => {
             ai == bi
                 && a.len() == b.len()
@@ -103,7 +108,8 @@ fn check_components(path: &Path) -> Result<()> {
     Ok(())
 }
 fn target(uri: &Value) -> Result<PathBuf> {
-    let address = url::Url::parse(uri.as_str().context("Missing resource URI")?)?;
+    let supplied_uri = uri.as_str().context("Missing resource URI")?;
+    let address = url::Url::parse(supplied_uri)?;
     ensure!(
         address.scheme() == "file"
             && address.query().is_none()
@@ -122,9 +128,7 @@ fn target(uri: &Value) -> Result<PathBuf> {
     let decoded = address
         .to_file_path()
         .map_err(|_| anyhow::anyhow!("Invalid file URI"))?;
-    let raw = uri
-        .as_str()
-        .unwrap()
+    let raw = supplied_uri
         .to_ascii_lowercase()
         .replace("%2e", ".")
         .replace('\\', "/");
@@ -436,61 +440,74 @@ pub(crate) fn plan_cancellable(
     encoding: Encoding,
     cancel: &AtomicBool,
 ) -> Result<Plan, Failure> {
-    let result = (|| -> Result<Plan> {
+    build_plan(value, root, documents, encoding, cancel).map_err(|error| {
+        error.downcast::<Failure>().unwrap_or_else(|error| Failure {
+            index: 0,
+            reason: format!("{error:#}"),
+        })
+    })
+}
+
+fn build_plan(
+    value: &Value,
+    root: &Path,
+    documents: Vec<OpenDocument>,
+    encoding: Encoding,
+    cancel: &AtomicBool,
+) -> Result<Plan> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
+    super::validate_workspace_edit(value)?;
+    let root = PathBuf::from(crate::paths::display_path(
+        &std::fs::canonicalize(root).context("Cannot resolve workspace root")?,
+    ));
+    let documents: Vec<_> = documents
+        .into_iter()
+        .map(|mut d| {
+            d.path = PathBuf::from(crate::paths::display_path(&d.path));
+            d
+        })
+        .collect();
+    for (id, definition) in value["changeAnnotations"].as_object().into_iter().flatten() {
+        annotation(
+            &json!({"annotationId":id}),
+            &json!({id:definition}),
+            &mut Vec::new(),
+        )?;
+    }
+    let changes: Vec<Value> = if let Some(changes) = value.get("documentChanges") {
+        changes
+            .as_array()
+            .context("documentChanges must be an array")?
+            .clone()
+    } else if value.get("changes").is_none() {
+        Vec::new()
+    } else {
+        value["changes"]
+            .as_object()
+            .context("Missing workspace changes")?
+            .iter()
+            .map(|(uri, edits)| json!({"textDocument":{"uri":uri,"version":null},"edits":edits}))
+            .collect()
+    };
+    ensure!(changes.len() <= MAX_ENTRIES, "Too many workspace changes");
+    let mut initial = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    let mut count = 0;
+    for (index, change) in changes.iter().enumerate() {
         ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
-        super::validate_workspace_edit(value)?;
-        let root = PathBuf::from(crate::paths::display_path(
-            &std::fs::canonicalize(root).context("Cannot resolve workspace root")?,
-        ));
-        let documents: Vec<_> = documents
-            .into_iter()
-            .map(|mut d| {
-                d.path = PathBuf::from(crate::paths::display_path(&d.path));
-                d
-            })
-            .collect();
-        for (id, definition) in value["changeAnnotations"].as_object().into_iter().flatten() {
-            annotation(
-                &json!({"annotationId":id}),
-                &json!({id:definition}),
-                &mut Vec::new(),
-            )?;
-        }
-        let changes: Vec<Value> = if let Some(changes) = value.get("documentChanges") {
-            changes
-                .as_array()
-                .context("documentChanges must be an array")?
-                .clone()
-        } else if value.get("changes").is_none() {
-            Vec::new()
-        } else {
-            value["changes"]
-                .as_object()
-                .context("Missing workspace changes")?
-                .iter()
-                .map(
-                    |(uri, edits)| json!({"textDocument":{"uri":uri,"version":null},"edits":edits}),
-                )
-                .collect()
-        };
-        ensure!(changes.len() <= MAX_ENTRIES, "Too many workspace changes");
-        let mut initial = BTreeMap::new();
-        let mut parents = BTreeMap::new();
-        let mut nodes = BTreeMap::new();
-        let mut count = 0;
-        for (index, change) in changes.iter().enumerate() {
-            ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
-            let uris = if change.get("kind").is_some() {
-                if change["kind"] == "rename" {
-                    vec![&change["oldUri"], &change["newUri"]]
-                } else {
-                    vec![&change["uri"]]
-                }
+        let uris = if change.get("kind").is_some() {
+            if change["kind"] == "rename" {
+                vec![&change["oldUri"], &change["newUri"]]
             } else {
-                vec![&change["textDocument"]["uri"]]
-            };
-            for uri in uris {
-                let path = target(uri).and_then(|path| {
+                vec![&change["uri"]]
+            }
+        } else {
+            vec![&change["textDocument"]["uri"]]
+        };
+        for uri in uris {
+            let path = target(uri)
+                .and_then(|path| {
                     if change.get("kind").is_some() {
                         ensure!(
                             path.parent().is_some() && relative_path(&root, &path).is_none(),
@@ -498,422 +515,391 @@ pub(crate) fn plan_cancellable(
                         );
                     }
                     Ok(path)
-                }).map_err(|e| {
+                })
+                .map_err(|e| {
                     anyhow::anyhow!(Failure {
                         index,
                         reason: format!("{e:#}")
                     })
                 })?;
-                if !initial.contains_key(&path) {
-                    let state = scan_cancellable(&path, &mut count, cancel).map_err(|e| {
-                        anyhow::anyhow!(Failure {
-                            index,
-                            reason: format!("{e:#}")
-                        })
-                    })?;
-                    flatten(&path, &state, &mut nodes);
-                    initial.insert(path.clone(), state);
-                    for parent in path.ancestors().skip(1) {
-                        if parent.is_dir() {
-                            parents
-                                .entry(parent.to_path_buf())
-                                .or_insert(directory_identity(parent)?);
-                            nodes.entry(parent.into()).or_insert_with(|| {
-                                State::Directory(
-                                    BTreeMap::new(),
-                                    directory_identity(parent).ok().flatten(),
-                                )
-                            });
-                        }
+            if !initial.contains_key(&path) {
+                let state = scan_cancellable(&path, &mut count, cancel).map_err(|e| {
+                    anyhow::anyhow!(Failure {
+                        index,
+                        reason: format!("{e:#}")
+                    })
+                })?;
+                flatten(&path, &state, &mut nodes);
+                initial.insert(path.clone(), state);
+                for parent in path.ancestors().skip(1) {
+                    if parent.is_dir() {
+                        parents
+                            .entry(parent.to_path_buf())
+                            .or_insert(directory_identity(parent)?);
+                        nodes.entry(parent.into()).or_insert_with(|| {
+                            State::Directory(
+                                BTreeMap::new(),
+                                directory_identity(parent).ok().flatten(),
+                            )
+                        });
                     }
                 }
             }
         }
-        for document in &documents {
-            if !nodes.contains_key(&document.path) && initial.contains_key(&document.path) {
-                nodes.insert(document.path.clone(), State::File(DiskState::Missing));
-            }
+    }
+    for document in &documents {
+        if !nodes.contains_key(&document.path) && initial.contains_key(&document.path) {
+            nodes.insert(document.path.clone(), State::File(DiskState::Missing));
         }
-        // Planning applies earlier steps to these snapshots before validating later steps.
-        struct VirtualDocument {
-            text: Rope,
-            revision: Option<u64>,
-            dirty: bool,
-        }
-        let mut virtual_docs: BTreeMap<PathBuf, VirtualDocument> = documents
-            .iter()
-            .map(|document| {
-                (
-                    document.path.clone(),
-                    VirtualDocument {
-                        text: document.snapshot.text.clone(),
-                        revision: Some(document.snapshot.revision),
-                        dirty: document.dirty,
-                    },
-                )
-            })
-            .collect();
-        let mut sources: BTreeMap<PathBuf, Option<PathBuf>> = nodes
-            .iter()
-            .filter(|(_, state)| matches!(state, State::File(_)))
-            .map(|(p, _)| (p.clone(), Some(p.clone())))
-            .collect();
-        let mut steps = Vec::new();
-        let mut confirmations = Vec::new();
-        for (index, change) in changes.iter().enumerate() {
-            ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
-            let step = (|| -> Result<Step> {
-                let reason_start = confirmations.len();
-                annotation(change, &value["changeAnnotations"], &mut confirmations)?;
-                let mut expected = Vec::new();
-                let operation;
-                let summary;
-                if let Some(kind) = change.get("kind") {
-                    let options = change.get("options").unwrap_or(&Value::Null);
-                    ensure!(
-                        options.is_null() || options.is_object(),
-                        "Invalid resource options"
-                    );
-                    let path = logical_path(
-                        target(if kind == "rename" {
-                            &change["oldUri"]
+    }
+    // Planning applies earlier steps to these snapshots before validating later steps.
+    struct VirtualDocument {
+        text: Rope,
+        revision: Option<u64>,
+        dirty: bool,
+    }
+    let mut virtual_docs: BTreeMap<PathBuf, VirtualDocument> = documents
+        .iter()
+        .map(|document| {
+            (
+                document.path.clone(),
+                VirtualDocument {
+                    text: document.snapshot.text.clone(),
+                    revision: Some(document.snapshot.revision),
+                    dirty: document.dirty,
+                },
+            )
+        })
+        .collect();
+    let mut sources: BTreeMap<PathBuf, Option<PathBuf>> = nodes
+        .iter()
+        .filter(|(_, state)| matches!(state, State::File(_)))
+        .map(|(p, _)| (p.clone(), Some(p.clone())))
+        .collect();
+    let mut steps = Vec::new();
+    let mut confirmations = Vec::new();
+    for (index, change) in changes.iter().enumerate() {
+        ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
+        let step = (|| -> Result<Step> {
+            let reason_start = confirmations.len();
+            annotation(change, &value["changeAnnotations"], &mut confirmations)?;
+            let mut expected = Vec::new();
+            let operation;
+            let summary;
+            if let Some(kind) = change.get("kind") {
+                let options = change.get("options").unwrap_or(&Value::Null);
+                ensure!(
+                    options.is_null() || options.is_object(),
+                    "Invalid resource options"
+                );
+                let path = logical_path(
+                    target(if kind == "rename" {
+                        &change["oldUri"]
+                    } else {
+                        &change["uri"]
+                    })?,
+                    &nodes,
+                );
+                let before = match tree(&path, &nodes) {
+                    State::File(DiskState::Missing) => State::Missing,
+                    state => state,
+                };
+                expected.push((path.clone(), before.clone()));
+                match kind.as_str().context("Resource kind must be a string")? {
+                    "create" => {
+                        let overwrite = flag(options, "overwrite")?;
+                        let ignore = flag(options, "ignoreIfExists")?;
+                        ensure!(
+                            !matches!(before, State::Directory(..)),
+                            "CreateFile cannot replace a directory"
+                        );
+                        ensure!(
+                            matches!(
+                                nodes.get(path.parent().unwrap()),
+                                Some(State::Directory(..))
+                            ),
+                            "Create parent does not exist"
+                        );
+                        if before != State::Missing && !overwrite {
+                            ensure!(ignore, "Create destination already exists");
+                            operation = Operation::Ignore;
                         } else {
-                            &change["uri"]
-                        })?,
-                        &nodes,
-                    );
-                    let before = match tree(&path, &nodes) {
-                        State::File(DiskState::Missing) => State::Missing,
-                        state => state,
-                    };
-                    expected.push((path.clone(), before.clone()));
-                    match kind.as_str().context("Resource kind must be a string")? {
-                        "create" => {
-                            let overwrite = flag(options, "overwrite")?;
-                            let ignore = flag(options, "ignoreIfExists")?;
-                            ensure!(
-                                !matches!(before, State::Directory(..)),
-                                "CreateFile cannot replace a directory"
-                            );
-                            ensure!(
-                                matches!(
-                                    nodes.get(path.parent().unwrap()),
-                                    Some(State::Directory(..))
-                                ),
-                                "Create parent does not exist"
-                            );
-                            if before != State::Missing && !overwrite {
-                                ensure!(ignore, "Create destination already exists");
-                                operation = Operation::Ignore;
-                            } else {
-                                if before != State::Missing {
-                                    ensure!(
-                                        !virtual_docs
-                                            .get(&path)
-                                            .is_some_and(|document| document.dirty),
-                                        "Cannot overwrite a dirty document"
-                                    );
-                                    confirmations.push(format!(
-                                        "Overwrite {} (original retained in backup)",
-                                        path.display()
-                                    ));
-                                    virtual_docs.remove(&path);
-                                }
-                                nodes.insert(path.clone(), State::EmptyFile);
-                                sources.insert(path.clone(), None);
-                                operation = Operation::Create {
-                                    path: path.clone(),
-                                    overwrite,
-                                };
-                            }
-                            summary = format!("Create {}", path.display());
-                        }
-                        "rename" => {
-                            let canonical_to = target(&change["newUri"])?;
-                            let mut to = canonical_to.clone();
-                            if cfg!(windows) {
-                                let requested = super::path(
-                                    change["newUri"].as_str().context("Missing rename URI")?,
-                                )?;
-                                to.set_file_name(
-                                    requested.file_name().context("Missing destination name")?,
-                                );
-                            }
-                            let case_only = cfg!(windows)
-                                && super::path_key(&path) == super::path_key(&to)
-                                && path != to;
-                            ensure!(
-                                case_only
-                                    || (path != to
-                                        && !to.starts_with(&path)
-                                        && !path.starts_with(&to)),
-                                "Overlapping/self rename rejected"
-                            );
-                            let destination = tree(&logical_path(canonical_to, &nodes), &nodes);
-                            expected.push((to.clone(), destination.clone()));
-                            let overwrite = flag(options, "overwrite")?;
-                            let ignore = flag(options, "ignoreIfExists")?;
-                            ensure!(before != State::Missing, "Rename source missing");
-                            ensure!(
-                                matches!(
-                                    nodes.get(to.parent().context("Missing rename parent")?),
-                                    Some(State::Directory(..))
-                                ),
-                                "Rename parent missing"
-                            );
-                            if destination != State::Missing && !overwrite && !case_only {
-                                ensure!(ignore, "Rename destination already exists");
-                                operation = Operation::Ignore;
-                            } else {
+                            if before != State::Missing {
                                 ensure!(
-                                    case_only
-                                        || !virtual_docs.iter().any(|(path, document)| {
-                                            relative_path(path, &to).is_some() && document.dirty
-                                        }),
-                                    "Cannot overwrite a dirty destination document"
+                                    !virtual_docs
+                                        .get(&path)
+                                        .is_some_and(|document| document.dirty),
+                                    "Cannot overwrite a dirty document"
                                 );
                                 confirmations.push(format!(
-                                    "Rename {} → {}{}",
-                                    path.display(),
-                                    to.display(),
-                                    if case_only {
-                                        " (case change)"
-                                    } else if destination != State::Missing {
-                                        " (overwrite; backup retained)"
-                                    } else {
-                                        ""
-                                    }
-                                ));
-                                remap(&mut nodes, &path, &to);
-                                remap(&mut virtual_docs, &path, &to);
-                                remap(&mut sources, &path, &to);
-                                operation = Operation::Rename {
-                                    from: path.clone(),
-                                    to: to.clone(),
-                                    overwrite,
-                                    case_only,
-                                };
-                            }
-                            if !to.starts_with(&root) {
-                                confirmations.push(format!("Outside workspace: {}", to.display()));
-                            }
-                            summary = format!("Rename {} → {}", path.display(), to.display());
-                        }
-                        "delete" => {
-                            let recursive = flag(options, "recursive")?;
-                            let ignore = flag(options, "ignoreIfNotExists")?;
-                            if before == State::Missing {
-                                ensure!(ignore, "Delete source missing");
-                                operation = Operation::Ignore;
-                            } else {
-                                ensure!(
-                                    !matches!(&before, State::Directory(children,_) if !children.is_empty())
-                                        || recursive,
-                                    "Directory deletion requires recursive=true"
-                                );
-                                confirmations.push(format!(
-                                    "Delete {} (backup retained; open buffers kept untitled)",
+                                    "Overwrite {} (original retained in backup)",
                                     path.display()
                                 ));
-                                nodes.retain(|p, _| !p.starts_with(&path));
-                                sources.retain(|p, _| !p.starts_with(&path));
-                                virtual_docs.retain(|p, _| !p.starts_with(&path));
-                                operation = Operation::Delete { path: path.clone() };
+                                virtual_docs.remove(&path);
                             }
-                            summary = format!("Delete {}", path.display());
+                            nodes.insert(path.clone(), State::EmptyFile);
+                            sources.insert(path.clone(), None);
+                            operation = Operation::Create {
+                                path: path.clone(),
+                                overwrite,
+                            };
                         }
-                        _ => bail!("Unsupported resource operation"),
+                        summary = format!("Create {}", path.display());
                     }
-                    if !path.starts_with(&root) {
-                        confirmations.push(format!("Outside workspace: {}", path.display()));
-                    }
-                } else {
-                    let path = logical_path(target(&change["textDocument"]["uri"])?, &nodes);
-                    ensure!(
-                        matches!(nodes.get(&path), Some(State::File(_) | State::EmptyFile)),
-                        "Text target does not exist or is not a file"
-                    );
-                    if !virtual_docs.contains_key(&path) {
-                        let text = if let Some(Some(source)) = sources.get(&path) {
-                            ensure!(
-                                std::fs::metadata(source)?.len() <= MAX_TEXT as u64,
-                                "Workspace text exceeds limit"
+                    "rename" => {
+                        let canonical_to = target(&change["newUri"])?;
+                        let mut to = canonical_to.clone();
+                        if cfg!(windows) {
+                            let requested = super::path(
+                                change["newUri"].as_str().context("Missing rename URI")?,
+                            )?;
+                            to.set_file_name(
+                                requested.file_name().context("Missing destination name")?,
                             );
-                            files::open_tracked(source)?.0
-                        } else {
-                            Rope::new()
-                        };
-                        virtual_docs.insert(
-                            path.clone(),
-                            VirtualDocument {
-                                text,
-                                revision: None,
-                                dirty: false,
-                            },
-                        );
-                    }
-                    let VirtualDocument {
-                        text,
-                        revision,
-                        dirty,
-                    } = virtual_docs.get_mut(&path).unwrap();
-                    if !change["textDocument"]["version"].is_null() {
-                        let version = change["textDocument"]["version"]
-                            .as_u64()
-                            .context("Invalid document version")?;
+                        }
+                        let case_only = cfg!(windows)
+                            && super::path_key(&path) == super::path_key(&to)
+                            && path != to;
                         ensure!(
-                            *revision == Some(version),
-                            "Stale/versioned unopened document edit"
+                            case_only
+                                || (path != to && !to.starts_with(&path) && !path.starts_with(&to)),
+                            "Overlapping/self rename rejected"
                         );
-                    }
-                    for edit in change["edits"].as_array().context("Missing text edits")? {
-                        annotation(edit, &value["changeAnnotations"], &mut confirmations)?;
-                    }
-                    let edits = ranges(
-                        text,
-                        &serde_json::from_value::<Vec<lsp_types::TextEdit>>(
-                            change["edits"].clone(),
-                        )?,
-                        encoding,
-                    )?;
-                    let before = text.clone();
-                    *dirty = true;
-                    for (range, replacement) in &edits {
-                        text.remove(range.clone());
-                        text.insert(range.start, replacement);
-                    }
-                    ensure!(text.len_bytes() <= MAX_TEXT, "Edited text exceeds limit");
-                    expected.push((path.clone(), tree(&path, &nodes)));
-                    if !path.starts_with(&root) {
-                        confirmations.push(format!("Outside workspace: {}", path.display()));
-                    }
-                    summary = format!("Edit {}", path.display());
-                    operation = Operation::Text {
-                        path,
-                        before,
-                        edits,
-                    };
-                }
-                let step_parents = expected
-                    .iter()
-                    .filter_map(|(p, _)| p.parent())
-                    .filter_map(|p| match nodes.get(p) {
-                        Some(State::Directory(_, id)) => Some((p.to_path_buf(), *id)),
-                        _ => None,
-                    })
-                    .collect();
-                for reason in &mut confirmations[reason_start..] {
-                    *reason = format!("Change {}: {reason}", index + 1);
-                }
-                let summary =
-                    annotated_summary(index, &summary, change, &value["changeAnnotations"]);
-                Ok(Step {
-                    index,
-                    summary,
-                    operation,
-                    expected,
-                    parents: step_parents,
-                })
-            })();
-            steps.push(step.map_err(|error| Failure {
-                index,
-                reason: format!("{error:#}"),
-            })?);
-        }
-        for step in &steps {
-            if !matches!(step.operation, Operation::Text { .. } | Operation::Ignore) {
-                for (path, _) in &step.expected {
-                    let permission_check = (|| -> Result<()> {
-                        if let Ok(metadata) = std::fs::metadata(path) {
+                        let destination = tree(&logical_path(canonical_to, &nodes), &nodes);
+                        expected.push((to.clone(), destination.clone()));
+                        let overwrite = flag(options, "overwrite")?;
+                        let ignore = flag(options, "ignoreIfExists")?;
+                        ensure!(before != State::Missing, "Rename source missing");
+                        ensure!(
+                            matches!(
+                                nodes.get(to.parent().context("Missing rename parent")?),
+                                Some(State::Directory(..))
+                            ),
+                            "Rename parent missing"
+                        );
+                        if destination != State::Missing && !overwrite && !case_only {
+                            ensure!(ignore, "Rename destination already exists");
+                            operation = Operation::Ignore;
+                        } else {
                             ensure!(
-                                !metadata.permissions().readonly(),
-                                "Read-only resource: {}",
+                                case_only
+                                    || !virtual_docs.iter().any(|(path, document)| {
+                                        relative_path(path, &to).is_some() && document.dirty
+                                    }),
+                                "Cannot overwrite a dirty destination document"
+                            );
+                            confirmations.push(format!(
+                                "Rename {} → {}{}",
+                                path.display(),
+                                to.display(),
+                                if case_only {
+                                    " (case change)"
+                                } else if destination != State::Missing {
+                                    " (overwrite; backup retained)"
+                                } else {
+                                    ""
+                                }
+                            ));
+                            remap(&mut nodes, &path, &to);
+                            remap(&mut virtual_docs, &path, &to);
+                            remap(&mut sources, &path, &to);
+                            operation = Operation::Rename {
+                                from: path.clone(),
+                                to: to.clone(),
+                                overwrite,
+                                case_only,
+                            };
+                        }
+                        if !to.starts_with(&root) {
+                            confirmations.push(format!("Outside workspace: {}", to.display()));
+                        }
+                        summary = format!("Rename {} → {}", path.display(), to.display());
+                    }
+                    "delete" => {
+                        let recursive = flag(options, "recursive")?;
+                        let ignore = flag(options, "ignoreIfNotExists")?;
+                        if before == State::Missing {
+                            ensure!(ignore, "Delete source missing");
+                            operation = Operation::Ignore;
+                        } else {
+                            ensure!(
+                                !matches!(&before, State::Directory(children,_) if !children.is_empty())
+                                    || recursive,
+                                "Directory deletion requires recursive=true"
+                            );
+                            confirmations.push(format!(
+                                "Delete {} (backup retained; open buffers kept untitled)",
                                 path.display()
-                            );
+                            ));
+                            nodes.retain(|p, _| !p.starts_with(&path));
+                            sources.retain(|p, _| !p.starts_with(&path));
+                            virtual_docs.retain(|p, _| !p.starts_with(&path));
+                            operation = Operation::Delete { path: path.clone() };
                         }
-                        if let Some(parent) = path.ancestors().skip(1).find(|p| p.is_dir()) {
-                            ensure!(
-                                !std::fs::metadata(parent)?.permissions().readonly(),
-                                "Read-only resource parent: {}",
-                                parent.display()
-                            );
-                        }
-                        Ok(())
-                    })();
-                    permission_check.map_err(|e| {
-                        anyhow::anyhow!(Failure {
-                            index: step.index,
-                            reason: format!("{e:#}")
-                        })
-                    })?;
+                        summary = format!("Delete {}", path.display());
+                    }
+                    _ => bail!("Unsupported resource operation"),
                 }
-            }
-        }
-        for document in &documents {
-            let Some(step) = steps.iter().find(|step| {
-                !matches!(step.operation, Operation::Text { .. } | Operation::Ignore)
-                    && step.touches(&document.path)
-            }) else {
-                continue;
-            };
-            let verification = if let Some(baseline) = &document.baseline {
-                files::verify_state_cancellable(&document.path, baseline, || {
-                    cancel.load(Ordering::Relaxed)
-                })
-            } else if document.path.exists() {
-                Err(anyhow::anyhow!(
-                    "Open file has no verified disk baseline; reopen it before resource changes"
-                ))
+                if !path.starts_with(&root) {
+                    confirmations.push(format!("Outside workspace: {}", path.display()));
+                }
             } else {
-                Ok(())
-            };
-            verification.map_err(|error| Failure {
+                let path = logical_path(target(&change["textDocument"]["uri"])?, &nodes);
+                ensure!(
+                    matches!(nodes.get(&path), Some(State::File(_) | State::EmptyFile)),
+                    "Text target does not exist or is not a file"
+                );
+                if !virtual_docs.contains_key(&path) {
+                    let text = if let Some(Some(source)) = sources.get(&path) {
+                        ensure!(
+                            std::fs::metadata(source)?.len() <= MAX_TEXT as u64,
+                            "Workspace text exceeds limit"
+                        );
+                        files::open_tracked(source)?.0
+                    } else {
+                        Rope::new()
+                    };
+                    virtual_docs.insert(
+                        path.clone(),
+                        VirtualDocument {
+                            text,
+                            revision: None,
+                            dirty: false,
+                        },
+                    );
+                }
+                let VirtualDocument {
+                    text,
+                    revision,
+                    dirty,
+                } = virtual_docs.get_mut(&path).unwrap();
+                if !change["textDocument"]["version"].is_null() {
+                    let version = change["textDocument"]["version"]
+                        .as_u64()
+                        .context("Invalid document version")?;
+                    ensure!(
+                        *revision == Some(version),
+                        "Stale/versioned unopened document edit"
+                    );
+                }
+                for edit in change["edits"].as_array().context("Missing text edits")? {
+                    annotation(edit, &value["changeAnnotations"], &mut confirmations)?;
+                }
+                let edits = ranges(
+                    text,
+                    &serde_json::from_value::<Vec<lsp_types::TextEdit>>(change["edits"].clone())?,
+                    encoding,
+                )?;
+                let before = text.clone();
+                *dirty = true;
+                for (range, replacement) in &edits {
+                    text.remove(range.clone());
+                    text.insert(range.start, replacement);
+                }
+                ensure!(text.len_bytes() <= MAX_TEXT, "Edited text exceeds limit");
+                expected.push((path.clone(), tree(&path, &nodes)));
+                if !path.starts_with(&root) {
+                    confirmations.push(format!("Outside workspace: {}", path.display()));
+                }
+                summary = format!("Edit {}", path.display());
+                operation = Operation::Text {
+                    path,
+                    before,
+                    edits,
+                };
+            }
+            let step_parents = expected
+                .iter()
+                .filter_map(|(p, _)| p.parent())
+                .filter_map(|p| match nodes.get(p) {
+                    Some(State::Directory(_, id)) => Some((p.to_path_buf(), *id)),
+                    _ => None,
+                })
+                .collect();
+            for reason in &mut confirmations[reason_start..] {
+                *reason = format!("Change {}: {reason}", index + 1);
+            }
+            let summary = annotated_summary(index, &summary, change, &value["changeAnnotations"]);
+            Ok(Step {
+                index,
+                summary,
+                operation,
+                expected,
+                parents: step_parents,
+            })
+        })();
+        steps.push(step.map_err(|error| Failure {
+            index,
+            reason: format!("{error:#}"),
+        })?);
+    }
+    for step in &steps {
+        if matches!(step.operation, Operation::Text { .. } | Operation::Ignore) {
+            continue;
+        }
+        for (path, _) in &step.expected {
+            check_planned_permissions(path).map_err(|error| Failure {
                 index: step.index,
                 reason: format!("{error:#}"),
             })?;
         }
-        confirmations.sort();
-        confirmations.dedup();
-        Ok(Plan {
-            steps,
-            confirmations,
-            initial,
-            parents,
-        })
-    })();
-    result.map_err(|e| {
-        e.downcast_ref::<Failure>()
-            .map(|f| Failure {
-                index: f.index,
-                reason: f.reason.clone(),
+    }
+
+    for document in &documents {
+        let Some(step) = steps.iter().find(|step| {
+            !matches!(step.operation, Operation::Text { .. } | Operation::Ignore)
+                && step.touches(&document.path)
+        }) else {
+            continue;
+        };
+        let verification = if let Some(baseline) = &document.baseline {
+            files::verify_state_cancellable(&document.path, baseline, || {
+                cancel.load(Ordering::Relaxed)
             })
-            .unwrap_or(Failure {
-                index: 0,
-                reason: format!("{e:#}"),
-            })
+        } else if document.path.exists() {
+            Err(anyhow::anyhow!(
+                "Open file has no verified disk baseline; reopen it before resource changes"
+            ))
+        } else {
+            Ok(())
+        };
+        verification.map_err(|error| Failure {
+            index: step.index,
+            reason: format!("{error:#}"),
+        })?;
+    }
+    confirmations.sort();
+    confirmations.dedup();
+    Ok(Plan {
+        steps,
+        confirmations,
+        initial,
+        parents,
     })
 }
 fn remap<T>(map: &mut BTreeMap<PathBuf, T>, from: &Path, to: &Path) {
-    let moving: Vec<_> = map
+    // Collect destinations before removing anything: source and destination trees can overlap.
+    let moves: Vec<_> = map
         .keys()
-        .filter(|p| relative_path(p, from).is_some())
-        .cloned()
-        .collect();
-    let values: Vec<_> = moving
-        .into_iter()
-        .map(|p| {
-            let value = map.remove(&p).unwrap();
-            (
-                if relative_path(&p, from).is_some_and(|s| s.as_os_str().is_empty()) {
-                    to.to_path_buf()
-                } else {
-                    to.join(relative_path(&p, from).unwrap())
-                },
-                value,
-            )
+        .filter_map(|path| {
+            let suffix = relative_path(path, from)?;
+            let destination = if suffix.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(suffix)
+            };
+            Some((path.clone(), destination))
         })
         .collect();
-    map.retain(|p, _| relative_path(p, to).is_none());
+    let values: Vec<_> = moves
+        .into_iter()
+        .map(|(source, destination)| {
+            let value = map.remove(&source).expect("source collected from this map");
+            (destination, value)
+        })
+        .collect();
+
+    map.retain(|path, _| relative_path(path, to).is_none());
     map.extend(values);
 }
 pub struct Applied {
@@ -1095,6 +1081,25 @@ pub fn notifications(outcome: &Outcome, options: &Value) -> Vec<(String, Value)>
     }
     notifications
 }
+/// A preceding workspace step can create the immediate parent during execution.
+fn check_planned_permissions(path: &Path) -> Result<()> {
+    if let Ok(metadata) = std::fs::metadata(path) {
+        ensure!(
+            !metadata.permissions().readonly(),
+            "Read-only resource: {}",
+            path.display()
+        );
+    }
+    if let Some(parent) = path.ancestors().skip(1).find(|p| p.is_dir()) {
+        ensure!(
+            !std::fs::metadata(parent)?.permissions().readonly(),
+            "Read-only resource parent: {}",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
 fn writable(path: &Path) -> Result<()> {
     if let Ok(metadata) = std::fs::metadata(path) {
         ensure!(
@@ -1279,6 +1284,58 @@ fn collect_baselines(path: &Path, state: &State, output: &mut BTreeMap<PathBuf, 
 pub fn execute(plan: Plan) -> Outcome {
     execute_with_progress(plan, &NOT_CANCELLED, |_, _| {})
 }
+/// Check the identities captured at approval before the first disk mutation.
+fn verify_approved_plan(plan: &Plan, cancel: &AtomicBool) -> Result<(), Failure> {
+    for (path, id) in &plan.parents {
+        let result = (|| -> Result<()> {
+            check_components(path)?;
+            ensure!(
+                directory_identity(path)? == *id,
+                "Parent directory identity changed while awaiting approval: {}",
+                path.display()
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let index = plan
+                .steps
+                .iter()
+                .find(|step| {
+                    step.expected
+                        .iter()
+                        .any(|(target, _)| relative_path(target, path).is_some())
+                })
+                .map_or(0, |s| s.index);
+            return Err(Failure {
+                index,
+                reason: format!("{error:#}"),
+            });
+        }
+    }
+    for (path, state) in &plan.initial {
+        let result = (|| -> Result<()> {
+            ensure!(
+                matches_state(state, &scan_cancellable(path, &mut 0, cancel)?),
+                "Filesystem changed while awaiting approval: {}",
+                path.display()
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let index = plan
+                .steps
+                .iter()
+                .find(|s| s.expected.iter().any(|(p, _)| p == path))
+                .map_or(0, |s| s.index);
+            return Err(Failure {
+                index,
+                reason: format!("{error:#}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn execute_with_progress(
     plan: Plan,
     cancel: &AtomicBool,
@@ -1307,55 +1364,11 @@ pub fn execute_with_progress(
         });
         return outcome;
     }
-    for (path, id) in &plan.parents {
-        let result = (|| -> Result<()> {
-            check_components(path)?;
-            ensure!(
-                directory_identity(path)? == *id,
-                "Parent directory identity changed while awaiting approval: {}",
-                path.display()
-            );
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let index = plan
-                .steps
-                .iter()
-                .find(|step| {
-                    step.expected
-                        .iter()
-                        .any(|(target, _)| relative_path(target, path).is_some())
-                })
-                .map_or(0, |s| s.index);
-            outcome.failure = Some(Failure {
-                index,
-                reason: format!("{error:#}"),
-            });
-            return outcome;
-        }
+    if let Err(failure) = verify_approved_plan(&plan, cancel) {
+        outcome.failure = Some(failure);
+        return outcome;
     }
-    for (path, state) in &plan.initial {
-        let result = (|| -> Result<()> {
-            ensure!(
-                matches_state(state, &scan_cancellable(path, &mut 0, cancel)?),
-                "Filesystem changed while awaiting approval: {}",
-                path.display()
-            );
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let index = plan
-                .steps
-                .iter()
-                .find(|s| s.expected.iter().any(|(p, _)| p == path))
-                .map_or(0, |s| s.index);
-            outcome.failure = Some(Failure {
-                index,
-                reason: format!("{error:#}"),
-            });
-            return outcome;
-        }
-    }
+
     let mut created: BTreeMap<PathBuf, DiskState> = BTreeMap::new();
     for step in plan.steps {
         if cancel.load(Ordering::Relaxed) {
@@ -1532,6 +1545,8 @@ pub fn execute_with_progress(
                     index: step.index,
                     reason: format!("{error:#}"),
                 });
+                // A failed operation may already have moved an original into a backup.
+                // Reconcile that displacement even if the requested operation never committed.
                 if committed || outcome.displaced.len() > displaced_start {
                     let mut step = step;
                     if !committed {

@@ -39,18 +39,18 @@ impl Explorer {
         self.expanded.clear();
         self.selected = 0;
         self.visible = true;
-        if let Some(w) = &self.projector {
-            w.cancel();
+
+        if let Some(projector) = &self.projector {
+            projector.cancel();
         }
-        self.indexer
-            .get_or_insert_with(|| {
-                LatestWorker::new(|(root, config), cancel| {
-                    Arc::new(navigation::build_index(root, &config, || {
-                        cancel.cancelled()
-                    }))
-                })
+        let indexer = self.indexer.get_or_insert_with(|| {
+            LatestWorker::new(|(root, config), cancel| {
+                Arc::new(navigation::build_index(root, &config, || {
+                    cancel.cancelled()
+                }))
             })
-            .submit((root, config));
+        });
+        indexer.submit((root, config));
     }
     pub fn refresh(&mut self, config: NavigationConfig) {
         if let Some(indexer) = &self.indexer {

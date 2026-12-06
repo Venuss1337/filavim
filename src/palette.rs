@@ -125,10 +125,12 @@ impl Cyber {
 }
 /// Cyberdream util.blend: weight belongs to the first color; channels floor.
 pub fn blend(first: u32, second: u32, weight: f32) -> u32 {
-    [16, 8, 0].into_iter().fold(0, |rgb, shift| {
-        rgb | (((((first >> shift) & 255) as f32 * weight
-            + ((second >> shift) & 255) as f32 * (1. - weight))
-            .floor() as u32)
-            << shift)
-    })
+    let mut rgb = 0;
+    for shift in [16, 8, 0] {
+        let first_channel = ((first >> shift) & 255) as f32;
+        let second_channel = ((second >> shift) & 255) as f32;
+        let channel = first_channel * weight + second_channel * (1. - weight);
+        rgb |= (channel.floor() as u32) << shift;
+    }
+    rgb
 }

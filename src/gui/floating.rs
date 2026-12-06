@@ -19,6 +19,12 @@ pub fn frame(theme: Theme, id: &'static str, font_size: f32) -> Stateful<Div> {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 pub fn indicator(theme: Theme, icon: &'static str) -> Div {
+    let (color, glyph) = match icon {
+        "⚡" => (theme.warning, "⚡\u{fe0e}"),
+        "!" => (theme.error, icon),
+        _ => (theme.matched, icon),
+    };
+
     div()
         .absolute()
         .left(px(5.))
@@ -26,14 +32,8 @@ pub fn indicator(theme: Theme, icon: &'static str) -> Div {
         .h(px(14.))
         .line_height(px(14.))
         .text_size(px(12.))
-        .text_color(if icon == "⚡" {
-            theme.warning
-        } else if icon == "!" {
-            theme.error
-        } else {
-            theme.matched
-        })
-        .child(if icon == "⚡" { "⚡\u{fe0e}" } else { icon })
+        .text_color(color)
+        .child(glyph)
 }
 
 pub fn documentation(text: String, theme: Theme) -> StyledText {

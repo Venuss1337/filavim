@@ -42,61 +42,9 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
         return &[];
     }
     let text = buffer.text.slice(start..anchor).to_string();
-    let mut chars = text.char_indices().peekable();
-    let mut tokens = Vec::with_capacity(64);
-    while let Some((at, c)) = chars.next() {
-        if c.is_whitespace() {
-            continue;
-        }
-        if c == '/' && chars.peek().is_some_and(|(_, c)| *c == '/' || *c == '*') {
-            let block = chars.next().is_some_and(|(_, c)| c == '*');
-            let mut ended = false;
-            while let Some((_, c)) = chars.next() {
-                if !block && c == '\n' {
-                    ended = true;
-                    break;
-                }
-                if block && c == '*' && chars.peek().is_some_and(|(_, c)| *c == '/') {
-                    chars.next();
-                    ended = true;
-                    break;
-                }
-            }
-            if !ended {
-                return &[];
-            }
-            continue;
-        }
-        if matches!(c, '\'' | '"' | '`') {
-            let mut escaped = false;
-            let mut ended = false;
-            for (_, next) in chars.by_ref() {
-                if escaped {
-                    escaped = false;
-                } else if next == '\\' {
-                    escaped = true;
-                } else if next == c {
-                    ended = true;
-                    break;
-                }
-            }
-            if !ended {
-                return &[];
-            }
-            tokens.push("literal");
-        } else if super::completion::identifier(c) || c == '$' {
-            while chars
-                .peek()
-                .is_some_and(|(_, c)| super::completion::identifier(*c) || *c == '$')
-            {
-                chars.next();
-            }
-            let end = chars.peek().map_or(text.len(), |(at, _)| *at);
-            tokens.push(&text[at..end]);
-        } else {
-            tokens.push(&text[at..at + c.len_utf8()]);
-        }
-    }
+    let Some(tokens) = context_tokens(&text) else {
+        return &[];
+    };
     let mut scopes = Vec::with_capacity(16);
     let mut typed = false;
     let mut variable = false;
@@ -190,6 +138,66 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
         previous = token;
     }
     if typed { PRIMITIVES } else { &[] }
+}
+
+/// An unfinished comment or quoted literal suppresses type suggestions at the cursor.
+fn context_tokens(text: &str) -> Option<Vec<&str>> {
+    let mut chars = text.char_indices().peekable();
+    let mut tokens = Vec::with_capacity(64);
+    while let Some((at, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '/' && chars.peek().is_some_and(|(_, c)| *c == '/' || *c == '*') {
+            let block = chars.next().is_some_and(|(_, c)| c == '*');
+            let mut ended = false;
+            while let Some((_, c)) = chars.next() {
+                if !block && c == '\n' {
+                    ended = true;
+                    break;
+                }
+                if block && c == '*' && chars.peek().is_some_and(|(_, c)| *c == '/') {
+                    chars.next();
+                    ended = true;
+                    break;
+                }
+            }
+            if !ended {
+                return None;
+            }
+            continue;
+        }
+        if matches!(c, '\'' | '"' | '`') {
+            let mut escaped = false;
+            let mut ended = false;
+            for (_, next) in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                } else if next == '\\' {
+                    escaped = true;
+                } else if next == c {
+                    ended = true;
+                    break;
+                }
+            }
+            if !ended {
+                return None;
+            }
+            tokens.push("literal");
+        } else if super::completion::identifier(c) || c == '$' {
+            while chars
+                .peek()
+                .is_some_and(|(_, c)| super::completion::identifier(*c) || *c == '$')
+            {
+                chars.next();
+            }
+            let end = chars.peek().map_or(text.len(), |(at, _)| *at);
+            tokens.push(&text[at..end]);
+        } else {
+            tokens.push(&text[at..at + c.len_utf8()]);
+        }
+    }
+    Some(tokens)
 }
 
 #[cfg(test)]

@@ -384,27 +384,31 @@ pub fn project_highlights(
     }
     let mut regions = vec![viewport.clone()];
     for change in changes.iter().rev() {
-        let e = &change.syntax;
+        let edit = &change.syntax;
         let mut previous = Vec::with_capacity(regions.len() + 2);
-        let delta = e.old_end_byte as isize - e.new_end_byte as isize;
+        let delta = edit.old_end_byte as isize - edit.new_end_byte as isize;
         for range in regions {
-            if range.start < e.start_byte {
-                previous.push(range.start..range.end.min(e.start_byte));
+            if range.start < edit.start_byte {
+                previous.push(range.start..range.end.min(edit.start_byte));
             }
-            if range.end > e.new_end_byte {
+            if range.end > edit.new_end_byte {
                 previous.push(
-                    range.start.max(e.new_end_byte).saturating_add_signed(delta)
+                    range
+                        .start
+                        .max(edit.new_end_byte)
+                        .saturating_add_signed(delta)
                         ..range.end.saturating_add_signed(delta),
                 );
             }
-            if range.start <= e.new_end_byte && range.end >= e.start_byte {
+            if range.start <= edit.new_end_byte && range.end >= edit.start_byte {
                 // Replaced interiors cannot retain a standalone old token.
                 // Endpoint queries retain enclosing/adjacent spans, including
                 // a string/comment spanning the entire edit.
-                previous.push(e.start_byte..e.start_byte);
-                previous.push(e.old_end_byte..e.old_end_byte);
+                previous.push(edit.start_byte..edit.start_byte);
+                previous.push(edit.old_end_byte..edit.old_end_byte);
             }
         }
+
         previous.sort_unstable_by_key(|r| (r.start, r.end));
         let mut merged: Vec<Range<usize>> = Vec::new();
         for range in previous {
@@ -418,6 +422,7 @@ pub fn project_highlights(
         }
         regions = merged;
     }
+
     let mut visible = Vec::new();
     let mut copied_until = 0;
     for region in regions {

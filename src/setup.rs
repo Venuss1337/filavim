@@ -216,7 +216,26 @@ fn install_font() -> Result<String> {
     // Only the OFL-licensed Fira Code archive is downloaded. Never fetch MonoLisa.
     if cfg!(windows) {
         let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile","-NonInteractive","-Command",r#"$ErrorActionPreference='Stop'; $stage=Join-Path $env:TEMP ('filavim-font-'+[guid]::NewGuid()); New-Item -ItemType Directory -Path $stage | Out-Null; Invoke-WebRequest -Uri 'https://github.com/tonsky/FiraCode/releases/download/6.2/Fira_Code_v6.2.zip' -OutFile (Join-Path $stage 'font.zip'); Expand-Archive -LiteralPath (Join-Path $stage 'font.zip') -DestinationPath (Join-Path $stage 'unpacked'); $dest=Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'; New-Item -ItemType Directory -Force -Path $dest | Out-Null; New-Item -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts' -Force | Out-Null; Get-ChildItem -LiteralPath (Join-Path $stage 'unpacked\ttf') -Filter '*.ttf' | ForEach-Object { $target=Join-Path $dest $_.Name; Copy-Item -LiteralPath $_.FullName -Destination $target; New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts' -Name ($_.BaseName+' (TrueType)') -Value $target -PropertyType String -Force | Out-Null }; Get-ChildItem -LiteralPath (Join-Path $stage 'unpacked') -Recurse -Filter '*OFL*' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest 'FiraCode-OFL.txt') }; Write-Output 'Fira Code installed per-user. Restart your terminal and choose Fira Code in its font settings.'"#]);
+        let install_script = r#"
+$ErrorActionPreference='Stop'
+$stage=Join-Path $env:TEMP ('filavim-font-'+[guid]::NewGuid())
+New-Item -ItemType Directory -Path $stage | Out-Null
+Invoke-WebRequest -Uri 'https://github.com/tonsky/FiraCode/releases/download/6.2/Fira_Code_v6.2.zip' -OutFile (Join-Path $stage 'font.zip')
+Expand-Archive -LiteralPath (Join-Path $stage 'font.zip') -DestinationPath (Join-Path $stage 'unpacked')
+$dest=Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Fonts'
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+New-Item -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts' -Force | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $stage 'unpacked\ttf') -Filter '*.ttf' | ForEach-Object {
+    $target=Join-Path $dest $_.Name
+    Copy-Item -LiteralPath $_.FullName -Destination $target
+    New-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Fonts' -Name ($_.BaseName+' (TrueType)') -Value $target -PropertyType String -Force | Out-Null
+}
+Get-ChildItem -LiteralPath (Join-Path $stage 'unpacked') -Recurse -Filter '*OFL*' | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $dest 'FiraCode-OFL.txt')
+}
+Write-Output 'Fira Code installed per-user. Restart your terminal and choose Fira Code in its font settings.'
+"#;
+        command.args(["-NoProfile", "-NonInteractive", "-Command", install_script]);
         run(command, Duration::from_secs(180))
     } else {
         if executable("curl").is_none() || executable("unzip").is_none() {

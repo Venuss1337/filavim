@@ -8,6 +8,20 @@ use gpui::{
 use std::path::PathBuf;
 
 impl EditorView {
+    fn press_smoke_key(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let event = KeyDownEvent {
+            keystroke: Keystroke::parse(key)?,
+            is_held: false,
+        };
+        self.key(&event, window, cx);
+        Ok(())
+    }
+
     /// Exercises the same handlers as native events, only in explicit smoke mode.
     pub(in crate::gui) fn smoke_edit(
         &mut self,
@@ -43,22 +57,7 @@ impl EditorView {
             "switch lost second document"
         );
         let original = self.model.editor.buffer.text.clone();
-        let press = |view: &mut Self,
-                     key: &str,
-                     window: &mut Window,
-                     cx: &mut Context<Self>|
-         -> anyhow::Result<()> {
-            view.key(
-                &KeyDownEvent {
-                    keystroke: Keystroke::parse(key)?,
-                    is_held: false,
-                },
-                window,
-                cx,
-            );
-            Ok(())
-        };
-        press(self, "i", window, cx)?;
+        self.press_smoke_key("i", window, cx)?;
         anyhow::ensure!(
             self.model.editor.mode == Mode::Insert,
             "Insert binding failed"
@@ -69,22 +68,22 @@ impl EditorView {
             "text handler did not edit the real buffer"
         );
         let edited = self.model.editor.buffer.text.clone();
-        press(self, "escape", window, cx)?;
-        press(self, "u", window, cx)?;
+        self.press_smoke_key("escape", window, cx)?;
+        self.press_smoke_key("u", window, cx)?;
         anyhow::ensure!(self.model.editor.buffer.text == original, "Undo failed");
-        press(self, "ctrl-r", window, cx)?;
+        self.press_smoke_key("ctrl-r", window, cx)?;
         anyhow::ensure!(self.model.editor.buffer.text == edited, "Redo failed");
-        press(self, "u", window, cx)?;
-        press(self, "v", window, cx)?;
-        press(self, "d", window, cx)?;
+        self.press_smoke_key("u", window, cx)?;
+        self.press_smoke_key("v", window, cx)?;
+        self.press_smoke_key("d", window, cx)?;
         anyhow::ensure!(
             self.model.editor.selection().is_some_and(|r| !r.is_empty()),
             "Visual binding failed"
         );
-        press(self, "escape", window, cx)?;
+        self.press_smoke_key("escape", window, cx)?;
         // The fixture's third row is long, exercising horizontal visibility.
         self.model.editor.execute_command("3");
-        press(self, "end", window, cx)?;
+        self.press_smoke_key("end", window, cx)?;
         window.resize(size(px(920.), px(640.)));
         self.changed(cx);
         Ok(())
@@ -296,21 +295,6 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<u8> {
         use crate::gui::services::Kind;
-        let press = |v: &mut Self,
-                     key: &str,
-                     w: &mut Window,
-                     cx: &mut Context<Self>|
-         -> anyhow::Result<()> {
-            v.key(
-                &KeyDownEvent {
-                    keystroke: Keystroke::parse(key)?,
-                    is_held: false,
-                },
-                w,
-                cx,
-            );
-            Ok(())
-        };
         match stage {
             0 => {
                 let manager = &mut self.services.manager;
@@ -371,7 +355,7 @@ impl EditorView {
                     "real completion dropdown did not prepaint"
                 );
                 window.resize(size(px(620.), px(380.)));
-                press(self, "f1", window, cx)?;
+                self.press_smoke_key("f1", window, cx)?;
                 Ok(20)
             }
             20 => {
@@ -389,8 +373,8 @@ impl EditorView {
                         .is_some_and(|p| p.rows[p.selected].detail.contains("Computes")),
                     "real completion documentation unavailable"
                 );
-                press(self, "f1", window, cx)?;
-                press(self, "enter", window, cx)?;
+                self.press_smoke_key("f1", window, cx)?;
+                self.press_smoke_key("enter", window, cx)?;
                 Ok(3)
             }
             3 => {
@@ -402,7 +386,7 @@ impl EditorView {
                     self.model.editor.mode == Mode::Insert && !text.contains("${"),
                     "completion violated mode or inserted raw snippet syntax"
                 );
-                press(self, "escape", window, cx)?;
+                self.press_smoke_key("escape", window, cx)?;
                 self.model.editor.buffer.cursor = text[..byte + "widget.co".len()].chars().count();
                 self.changed(cx);
                 self.command("Hover".into(), window, cx);
@@ -442,7 +426,7 @@ impl EditorView {
                         self.model.editor.buffer.cursor = at;
                         self.model.editor.set_mode(Mode::Insert);
                         self.replace_text_in_range(None, "(", window, cx);
-                        press(self, "escape", window, cx)?;
+                        self.press_smoke_key("escape", window, cx)?;
                     }
                     return Ok(5);
                 }
@@ -476,8 +460,8 @@ impl EditorView {
                     "floating command picker missing"
                 );
                 let before = self.model.editor.buffer.text.clone();
-                press(self, "down", window, cx)?;
-                press(self, "escape", window, cx)?;
+                self.press_smoke_key("down", window, cx)?;
+                self.press_smoke_key("escape", window, cx)?;
                 anyhow::ensure!(
                     self.model.editor.buffer.text == before && self.services.panel.is_none(),
                     "picker dismissal changed text"

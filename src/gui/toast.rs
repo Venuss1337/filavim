@@ -156,6 +156,12 @@ impl Manager {
                 .rposition(|t| t.notification.duration.is_some())?;
             self.entries.remove(index);
         }
+        let entrance_duration = if self.reduced_motion {
+            Duration::ZERO
+        } else {
+            ENTER
+        };
+
         self.serial += 1;
         let id = self.serial;
         self.entries.insert(
@@ -164,12 +170,7 @@ impl Manager {
                 id,
                 timestamp,
                 created: now,
-                entered: now
-                    + if self.reduced_motion {
-                        Duration::ZERO
-                    } else {
-                        ENTER
-                    },
+                entered: now + entrance_duration,
                 last: now,
                 remaining: notification.duration,
                 notification,

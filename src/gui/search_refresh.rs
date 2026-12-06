@@ -115,10 +115,9 @@ impl EditorView {
                         revision,
                     }) => {
                         view.model.editor.search_error = false;
-                        if automatic
-                            || view.model.editor.buffer.cursor != cursor
-                                && results.replacement.is_none()
-                        {
+                        // A late navigation result must not move the cursor back.
+                        let cursor_moved = view.model.editor.buffer.cursor != cursor;
+                        if automatic || (cursor_moved && results.replacement.is_none()) {
                             let editor = &mut view.model.editor;
                             editor.search_ranges = results.ranges;
                             editor.search_revision = revision;

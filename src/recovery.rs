@@ -65,80 +65,8 @@ impl Recovery {
                     .keep();
                 let lock = lock_file(session.join("lock"))?;
                 lock.try_lock().context("Cannot lock recovery session")?;
-                let mut locks = Vec::new();
-                let mut available = Vec::new();
-                for directory in fs::read_dir(&root)? {
-                    let directory = match directory {
-                        Ok(entry) => entry.path(),
-                        Err(error) => {
-                            report_error(
-                                &tx,
-                                format!("Cannot enumerate recovery sessions: {error}"),
-                            );
-                            continue;
-                        }
-                    };
-                    if directory == session {
-                        continue;
-                    }
-                    // Do not follow a directory symlink outside local recovery storage.
-                    match fs::symlink_metadata(&directory) {
-                        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        }
-                        Ok(_) => continue,
-                        Err(error) => {
-                            report_error(
-                                &tx,
-                                format!(
-                                    "Cannot inspect recovery session {}: {error}",
-                                    directory.display()
-                                ),
-                            );
-                            continue;
-                        }
-                    }
-                    let old_lock = match lock_file(directory.join("lock")) {
-                        Ok(lock) => lock,
-                        Err(error) => {
-                            report_error(
-                                &tx,
-                                format!(
-                                    "Cannot inspect recovery session {}: {error}",
-                                    directory.display()
-                                ),
-                            );
-                            continue;
-                        }
-                    };
-                    match old_lock.try_lock() {
-                        Ok(()) => {}
-                        Err(std::fs::TryLockError::WouldBlock) => continue,
-                        Err(error) => {
-                            report_error(
-                                &tx,
-                                format!(
-                                    "Cannot lock recovery session {}: {error}",
-                                    directory.display()
-                                ),
-                            );
-                            continue;
-                        }
-                    }
-                    scan_session(&directory, &tx, &mut available);
-                    if fs::read_dir(&directory).is_ok_and(|mut entries| {
-                        entries.all(|entry| entry.is_ok_and(|e| e.file_name() == "lock"))
-                    }) {
-                        drop(old_lock);
-                        let _ = fs::remove_file(directory.join("lock"));
-                        let _ = fs::remove_dir(&directory);
-                    } else {
-                        locks.push(old_lock);
-                    }
-                }
-                if !available.is_empty() {
-                    let _ = tx.send(Event::Available(available));
-                    crate::background::wake();
-                }
+                let abandoned_locks = scan_abandoned_sessions(&root, &session, &tx)?;
+
                 while rx.recv().is_ok() {
                     let mut acknowledgments: Vec<_> = flushes.try_iter().collect();
                     let started = Instant::now();
@@ -185,7 +113,7 @@ impl Recovery {
                     }
                     crate::background::wake();
                 }
-                drop(locks);
+                drop(abandoned_locks);
                 drop(lock);
                 let _ = fs::remove_file(session.join("lock"));
                 let _ = fs::remove_dir(&session);
@@ -266,6 +194,88 @@ impl Recovery {
         let _ = self.signal.try_send(());
     }
 }
+/// Keep claimed sessions locked while their entries are offered for recovery.
+fn scan_abandoned_sessions(
+    root: &std::path::Path,
+    session: &std::path::Path,
+    events: &mpsc::Sender<Event>,
+) -> Result<Vec<File>> {
+    let mut locks = Vec::new();
+    let mut available = Vec::new();
+    for directory in fs::read_dir(root)? {
+        let directory = match directory {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                report_error(
+                    events,
+                    format!("Cannot enumerate recovery sessions: {error}"),
+                );
+                continue;
+            }
+        };
+        if directory == session {
+            continue;
+        }
+        // Do not follow a directory symlink outside local recovery storage.
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => continue,
+            Err(error) => {
+                report_error(
+                    events,
+                    format!(
+                        "Cannot inspect recovery session {}: {error}",
+                        directory.display()
+                    ),
+                );
+                continue;
+            }
+        }
+        let old_lock = match lock_file(directory.join("lock")) {
+            Ok(lock) => lock,
+            Err(error) => {
+                report_error(
+                    events,
+                    format!(
+                        "Cannot inspect recovery session {}: {error}",
+                        directory.display()
+                    ),
+                );
+                continue;
+            }
+        };
+        match old_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(error) => {
+                report_error(
+                    events,
+                    format!(
+                        "Cannot lock recovery session {}: {error}",
+                        directory.display()
+                    ),
+                );
+                continue;
+            }
+        }
+        scan_session(&directory, events, &mut available);
+        if fs::read_dir(&directory).is_ok_and(|mut entries| {
+            entries.all(|entry| entry.is_ok_and(|e| e.file_name() == "lock"))
+        }) {
+            drop(old_lock);
+            let _ = fs::remove_file(directory.join("lock"));
+            let _ = fs::remove_dir(&directory);
+        } else {
+            locks.push(old_lock);
+        }
+    }
+    if !available.is_empty() {
+        let _ = events.send(Event::Available(available));
+        crate::background::wake();
+    }
+    Ok(locks)
+}
+
 fn snapshot_wait(elapsed: Duration) -> Duration {
     Duration::from_millis(750).min(Duration::from_secs(2).saturating_sub(elapsed))
 }

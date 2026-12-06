@@ -12,16 +12,17 @@ pub fn normalize(mut expansion: Expansion, newline: &str) -> Expansion {
             .replace('\r', "\n")
             .replace('\n', newline)
     };
+    // Field ranges use scalar offsets in the expanded text, before newline conversion.
+    let normalized_offset = |offset| {
+        let prefix: String = expansion.text.chars().take(offset).collect();
+        convert(&prefix).chars().count()
+    };
     for group in &mut expansion.groups {
         for range in group {
-            range.start = convert(&expansion.text.chars().take(range.start).collect::<String>())
-                .chars()
-                .count();
-            range.end = convert(&expansion.text.chars().take(range.end).collect::<String>())
-                .chars()
-                .count();
+            *range = normalized_offset(range.start)..normalized_offset(range.end);
         }
     }
+
     expansion.fields = expansion
         .groups
         .iter()

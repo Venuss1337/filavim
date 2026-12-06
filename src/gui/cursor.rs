@@ -106,8 +106,8 @@ impl Cursor {
         self.velocity = [Point::default(); 4];
     }
     /// Continuous critically damped tracking; retargets retain velocity, not an animation queue.
-    pub fn track(&mut self, target: Geometry, dt: f32, snap: bool, c: &CursorConfig) {
-        if !c.active() || snap || !dt.is_finite() || dt > 0.18 || self.target.is_none() {
+    pub fn track(&mut self, target: Geometry, dt: f32, snap: bool, config: &CursorConfig) {
+        if !config.active() || snap || !dt.is_finite() || dt > 0.18 || self.target.is_none() {
             self.snap(target);
             return;
         }
@@ -116,7 +116,7 @@ impl Cursor {
             self.tracking = true;
         }
         self.target = Some(target);
-        let omega = 5.0 / (c.short_duration_ms as f32 / 1000.0);
+        let omega = 5.0 / (config.short_duration_ms as f32 / 1000.0);
         let dt = dt.max(0.0);
         let decay = (-omega * dt).exp();
         let spring = |position: f32, destination: f32, velocity: &mut f32| {
@@ -152,10 +152,10 @@ impl Cursor {
         target: Geometry,
         dt: f32,
         snap: bool,
-        c: &CursorConfig,
+        config: &CursorConfig,
         cell_width: f32,
     ) {
-        if !c.active() || snap || !dt.is_finite() || dt > 0.18 || self.target.is_none() {
+        if !config.active() || snap || !dt.is_finite() || dt > 0.18 || self.target.is_none() {
             self.snap(target);
             return;
         }
@@ -179,12 +179,12 @@ impl Cursor {
             self.animating = true;
             let short = (target.y - previous.y).abs() < 0.01
                 && (target.x - previous.x).abs() <= cell_width.max(1.) * 2.01;
-            let strength = if c.smear { c.trail_size } else { 0.0 };
-            let short_ms = c.duration_ms.min(c.short_duration_ms) as f32;
+            let strength = if config.smear { config.trail_size } else { 0.0 };
+            let short_ms = config.duration_ms.min(config.short_duration_ms) as f32;
             self.duration = if short {
-                short_ms + (c.duration_ms as f32 - short_ms) * 0.35 * strength
+                short_ms + (config.duration_ms as f32 - short_ms) * 0.35 * strength
             } else {
-                c.duration_ms as f32
+                config.duration_ms as f32
             } / 1000.0;
         }
         if !self.animating {
@@ -195,7 +195,7 @@ impl Cursor {
             self.snap(target);
             return;
         }
-        let strength = if c.smear { c.trail_size } else { 0. };
+        let strength = if config.smear { config.trail_size } else { 0. };
         let rear = ease(self.elapsed / self.duration);
         let front = ease(self.elapsed / (self.duration * (1. - 0.9 * strength)));
         let progress = (front + rear) * 0.5;

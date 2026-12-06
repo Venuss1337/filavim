@@ -64,9 +64,10 @@ pub fn assistance(view: Rect, caret: Rect, occupied: &[Rect], height: f32) -> Op
 }
 
 pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: bool) -> Placement {
+    let (requested_width, requested_height) = size;
     let margin = 8.;
-    let width = size.0.min((view.width - 2. * margin).max(1.));
-    let height = size.1.min((view.height - 2. * margin).max(1.));
+    let width = requested_width.min((view.width - 2. * margin).max(1.));
+    let height = requested_height.min((view.height - 2. * margin).max(1.));
     let Some(caret) = caret else {
         return Placement {
             menu: Rect {
@@ -100,7 +101,7 @@ pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: b
             view.y + margin,
             (view.bottom() - margin - height).max(view.y + margin),
         );
-        (size.1.min(view.height - 2. * margin)).max(1.)
+        (requested_height.min(view.height - 2. * margin)).max(1.)
     } else {
         height
     };

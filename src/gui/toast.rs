@@ -69,8 +69,8 @@ pub struct Toast {
     pub notification: Notification,
     pub timestamp: Arc<str>,
     created: Duration,
-    entered: Duration,
-    last: Duration,
+    entrance_ends_at: Duration,
+    last_tick: Duration,
     remaining: Option<Duration>,
     hovered: bool,
     exiting: Option<Duration>,
@@ -186,8 +186,8 @@ impl Manager {
                 id,
                 timestamp,
                 created: now,
-                entered: now + entrance_duration,
-                last: now,
+                entrance_ends_at: now + entrance_duration,
+                last_tick: now,
                 remaining: notification.duration,
                 notification,
                 hovered: false,
@@ -200,7 +200,7 @@ impl Manager {
 
     pub fn tick(&mut self, now: Duration) {
         for toast in &mut self.entries {
-            let start = toast.last.max(toast.entered);
+            let start = toast.last_tick.max(toast.entrance_ends_at);
 
             if toast.exiting.is_none()
                 && !toast.hovered
@@ -217,7 +217,7 @@ impl Manager {
                 }
             }
 
-            toast.last = toast.last.max(now);
+            toast.last_tick = toast.last_tick.max(now);
         }
 
         let exit = if self.reduced_motion {
@@ -252,7 +252,7 @@ impl Manager {
     pub fn animating(&self, now: Duration) -> bool {
         self.entries.iter().any(|t| {
             t.exiting.is_some()
-                || !self.reduced_motion && now < t.entered
+                || !self.reduced_motion && now < t.entrance_ends_at
                 || t.remaining.is_some() && !t.hovered
         })
     }

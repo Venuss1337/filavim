@@ -117,6 +117,7 @@ pub fn signature(text: &str, active: &[Range<usize>], theme: Theme) -> StyledTex
         .cloned()
         .collect();
     active.sort_by_key(|r| r.start);
+    // Split at both sets of UTF-8 boundaries so an active parameter can span several tokens.
     let mut edges: Vec<_> = syntax
         .iter()
         .flat_map(|(r, _)| [r.start, r.end])

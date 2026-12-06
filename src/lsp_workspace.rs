@@ -71,24 +71,49 @@ pub enum Operation {
 }
 
 #[derive(Clone)]
+struct ExpectedResource {
+    path: PathBuf,
+    state: State,
+}
+
+#[derive(Clone)]
+struct ExpectedPaths {
+    target: ExpectedResource,
+    // An ignored rename still depends on the state at both names.
+    rename_destination: Option<Box<ExpectedResource>>,
+}
+
+impl ExpectedPaths {
+    fn single(path: PathBuf, state: State) -> Self {
+        Self {
+            target: ExpectedResource { path, state },
+            rename_destination: None,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ExpectedResource> {
+        std::iter::once(&self.target).chain(self.rename_destination.as_deref())
+    }
+}
+
+type DirectoryIdentity = Option<[u64; 2]>;
+
+#[derive(Clone)]
+struct ExpectedParent {
+    path: PathBuf,
+    identity: DirectoryIdentity,
+}
+
+#[derive(Clone)]
 pub struct Step {
     pub index: usize,
     pub summary: String,
     pub operation: Operation,
-    // The target comes first. A rename also records its destination before the move.
-    expected: Vec<(PathBuf, State)>,
-    parents: Vec<(PathBuf, Option<[u64; 2]>)>,
+    expected: ExpectedPaths,
+    parents: Vec<ExpectedParent>,
 }
 
 impl Step {
-    fn target_state(&self) -> &State {
-        &self.expected[0].1
-    }
-
-    fn rename_destination_state(&self) -> &State {
-        &self.expected[1].1
-    }
-
     pub fn touches(&self, path: &Path) -> bool {
         match &self.operation {
             Operation::Text { path: target, .. }
@@ -102,17 +127,31 @@ impl Step {
     }
 }
 
+/// Original observations authorized by approval, before any simulated changes.
+struct ApprovalBaseline {
+    resources: BTreeMap<PathBuf, State>,
+    parents: BTreeMap<PathBuf, DirectoryIdentity>,
+}
+
 pub struct Plan {
     pub steps: Vec<Step>,
     pub confirmations: Vec<String>,
-    initial: BTreeMap<PathBuf, State>,
-    parents: BTreeMap<PathBuf, Option<[u64; 2]>>,
+    baseline: ApprovalBaseline,
 }
 
 #[derive(Debug)]
 pub struct Failure {
     pub index: usize,
     pub reason: String,
+}
+
+impl Failure {
+    fn at(index: usize, error: anyhow::Error) -> Self {
+        Self {
+            index,
+            reason: format!("{error:#}"),
+        }
+    }
 }
 
 impl std::fmt::Display for Failure {
@@ -197,6 +236,34 @@ impl Outcome {
     }
 }
 
+fn remap_paths<T>(map: &mut BTreeMap<PathBuf, T>, from: &Path, to: &Path) {
+    // Collect destinations before removing anything: source and destination trees can overlap.
+    let moves: Vec<_> = map
+        .keys()
+        .filter_map(|path| {
+            let suffix = relative_path(path, from)?;
+            let destination = if suffix.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(suffix)
+            };
+
+            Some((path.clone(), destination))
+        })
+        .collect();
+
+    let values: Vec<_> = moves
+        .into_iter()
+        .map(|(source, destination)| {
+            let value = map.remove(&source).expect("source collected from this map");
+            (destination, value)
+        })
+        .collect();
+
+    map.retain(|path, _| relative_path(path, to).is_none());
+    map.extend(values);
+}
+
 /// Prepare subscribed file-operation notifications on the commit worker. Preserve
 /// operation order instead of grouping creates, renames and deletes by kind.
 pub fn notifications(outcome: &Outcome, options: &Value) -> Vec<(String, Value)> {
@@ -255,11 +322,7 @@ pub fn notifications(outcome: &Outcome, options: &Value) -> Vec<(String, Value)>
             ),
             _ => continue,
         };
-        let directory = applied
-            .step
-            .expected
-            .first()
-            .is_some_and(|(_, s)| matches!(s, State::Directory(..)));
+        let directory = matches!(applied.step.expected.target.state, State::Directory(..));
 
         match &applied.step.operation {
             Operation::Create { path, .. } => {
@@ -283,7 +346,7 @@ pub fn notifications(outcome: &Outcome, options: &Value) -> Vec<(String, Value)>
             Operation::Delete { path } => {
                 let mut files = BTreeMap::new();
                 if directory {
-                    collect_baselines(path, applied.step.target_state(), &mut files);
+                    collect_baselines(path, &applied.step.expected.target.state, &mut files);
                 }
                 if files.is_empty() {
                     watched.push(json!({"uri":super::uri(path).unwrap_or_default(),"type":3}));

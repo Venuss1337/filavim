@@ -3,7 +3,7 @@ use super::filesystem::{
     check_components, collect_baselines, commit_guards, directory_identity, matches_state,
     relative_path, rename_no_replace, same_object, scan_cancellable, writable,
 };
-use super::planning::remap;
+use super::remap_paths;
 use super::{Applied, Failure, NOT_CANCELLED, Operation, Outcome, Plan, State};
 use crate::files::{self, DiskState};
 use anyhow::{Context, Result, ensure};
@@ -65,7 +65,7 @@ pub fn execute(plan: Plan) -> Outcome {
 
 /// Check the identities captured at approval before the first disk mutation.
 fn verify_approved_plan(plan: &Plan, cancel: &AtomicBool) -> Result<(), Failure> {
-    for (path, id) in &plan.parents {
+    for (path, id) in &plan.baseline.parents {
         let result = (|| -> Result<()> {
             check_components(path)?;
             ensure!(
@@ -83,7 +83,7 @@ fn verify_approved_plan(plan: &Plan, cancel: &AtomicBool) -> Result<(), Failure>
                 .find(|step| {
                     step.expected
                         .iter()
-                        .any(|(target, _)| relative_path(target, path).is_some())
+                        .any(|resource| relative_path(&resource.path, path).is_some())
                 })
                 .map_or(0, |s| s.index);
             return Err(Failure {
@@ -93,7 +93,7 @@ fn verify_approved_plan(plan: &Plan, cancel: &AtomicBool) -> Result<(), Failure>
         }
     }
 
-    for (path, state) in &plan.initial {
+    for (path, state) in &plan.baseline.resources {
         let result = (|| -> Result<()> {
             ensure!(
                 matches_state(state, &scan_cancellable(path, &mut 0, cancel)?),
@@ -107,7 +107,7 @@ fn verify_approved_plan(plan: &Plan, cancel: &AtomicBool) -> Result<(), Failure>
             let index = plan
                 .steps
                 .iter()
-                .find(|s| s.expected.iter().any(|(p, _)| p == path))
+                .find(|s| s.expected.iter().any(|resource| resource.path == *path))
                 .map_or(0, |s| s.index);
             return Err(Failure {
                 index,
@@ -129,9 +129,9 @@ pub fn execute_with_progress(
         .steps
         .iter()
         .filter(|step| !matches!(step.operation, Operation::Text { .. } | Operation::Ignore))
-        .flat_map(|step| &step.expected)
-        .filter(|(_, state)| matches!(state, State::Directory(..)))
-        .map(|(path, _)| path.clone())
+        .flat_map(|step| step.expected.iter())
+        .filter(|resource| matches!(resource.state, State::Directory(..)))
+        .map(|resource| resource.path.clone())
         .collect();
     let total = plan.steps.len();
     let mut outcome = Outcome {
@@ -168,18 +168,22 @@ pub fn execute_with_progress(
         let mut operation_committed = false;
         let displaced_start = outcome.displaced.len();
         let result = (|| -> Result<BTreeMap<PathBuf, DiskState>> {
-            for (path, id) in &step.parents {
+            for parent in &step.parents {
+                let path = &parent.path;
                 check_components(path)?;
                 ensure!(
-                    directory_identity(path)? == *id,
+                    directory_identity(path)? == parent.identity,
                     "Resource parent identity changed: {}",
                     path.display()
                 );
             }
 
-            let _commit_guards = commit_guards(step.expected.iter().map(|(path, _)| path.clone()))?;
+            let _commit_guards =
+                commit_guards(step.expected.iter().map(|resource| resource.path.clone()))?;
 
-            for (path, state) in &step.expected {
+            for resource in step.expected.iter() {
+                let path = &resource.path;
+                let state = &resource.state;
                 let has_committed_baseline = if let Some(baseline) = committed_baselines.get(path) {
                     files::verify_state_cancellable(path, baseline, || {
                         cancel.load(Ordering::Relaxed)
@@ -231,7 +235,7 @@ pub fn execute_with_progress(
                     if path.exists() {
                         backup(
                             path,
-                            step.target_state(),
+                            &step.expected.target.state,
                             &moving_directories,
                             &mut outcome.backups,
                             &mut outcome.displaced,
@@ -267,7 +271,7 @@ pub fn execute_with_progress(
                     if *case_only {
                         backup(
                             from,
-                            step.target_state(),
+                            &step.expected.target.state,
                             &moving_directories,
                             &mut outcome.backups,
                             &mut outcome.displaced,
@@ -286,7 +290,12 @@ pub fn execute_with_progress(
                         if to.exists() {
                             backup(
                                 to,
-                                step.rename_destination_state(),
+                                &step
+                                    .expected
+                                    .rename_destination
+                                    .as_ref()
+                                    .context("Missing approved rename destination")?
+                                    .state,
                                 &moving_directories,
                                 &mut outcome.backups,
                                 &mut outcome.displaced,
@@ -304,7 +313,7 @@ pub fn execute_with_progress(
                     operation_committed = true;
                     let after = scan_cancellable(to, &mut 0, cancel)?;
                     ensure!(
-                        same_object(step.target_state(), &after),
+                        same_object(&step.expected.target.state, &after),
                         "Renamed object changed at commit boundary; retained at destination"
                     );
                     collect_baselines(to, &after, &mut baselines);
@@ -313,7 +322,7 @@ pub fn execute_with_progress(
                     writable(path)?;
                     backup(
                         path,
-                        step.target_state(),
+                        &step.expected.target.state,
                         &moving_directories,
                         &mut outcome.backups,
                         &mut outcome.displaced,
@@ -330,7 +339,9 @@ pub fn execute_with_progress(
         match result {
             Ok(baselines) => {
                 match &step.operation {
-                    Operation::Rename { from, to, .. } => remap(&mut committed_baselines, from, to),
+                    Operation::Rename { from, to, .. } => {
+                        remap_paths(&mut committed_baselines, from, to)
+                    }
                     Operation::Delete { path } => {
                         committed_baselines.retain(|p, _| !p.starts_with(path))
                     }

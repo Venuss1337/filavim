@@ -280,30 +280,24 @@ pub fn save_setting(path: &Path, key: &str, value: &str) -> Result<crate::config
             .as_table_mut()
             .context("lsp must be a table")?;
         table.insert("servers".into(), toml::Value::try_from(config.lsp.servers)?);
-        let output = toml::to_string_pretty(&document)?;
-        let config = crate::config::Config::parse(&output)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?
-        }
-        crate::files::save(path, &ropey::Rope::from_str(&output))?;
-        return Ok(config);
-    }
-    let parsed: toml::Value = toml::from_str::<toml::Value>(&format!("value = {value}"))
-        .ok()
-        .and_then(|mut v| v.as_table_mut()?.remove("value"))
-        .unwrap_or_else(|| toml::Value::String(value.into()));
-    let parts = key.split('.').collect::<Vec<_>>();
-    let mut table = document
-        .as_table_mut()
-        .context("Configuration must be a TOML table")?;
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        table = table
-            .entry((*part).to_owned())
-            .or_insert_with(|| toml::Value::Table(Default::default()))
+    } else {
+        let parsed: toml::Value = toml::from_str::<toml::Value>(&format!("value = {value}"))
+            .ok()
+            .and_then(|mut v| v.as_table_mut()?.remove("value"))
+            .unwrap_or_else(|| toml::Value::String(value.into()));
+        let parts = key.split('.').collect::<Vec<_>>();
+        let mut table = document
             .as_table_mut()
-            .context("Setting parent is not a table")?;
+            .context("Configuration must be a TOML table")?;
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            table = table
+                .entry((*part).to_owned())
+                .or_insert_with(|| toml::Value::Table(Default::default()))
+                .as_table_mut()
+                .context("Setting parent is not a table")?;
+        }
+        table.insert(parts.last().context("Empty setting")?.to_string(), parsed);
     }
-    table.insert(parts.last().context("Empty setting")?.to_string(), parsed);
     let output = toml::to_string_pretty(&document)?;
     let config = crate::config::Config::parse(&output)?;
     if let Some(parent) = path.parent() {

@@ -19,6 +19,13 @@ impl Key {
         }
     }
 }
+pub(super) enum Intent {
+    RefreshHighlights,
+    Command {
+        backwards: bool,
+        replacement: Option<(String, bool)>,
+    },
+}
 impl EditorView {
     pub(super) fn refresh_search(&mut self, cx: &mut Context<Self>) {
         let key = Key::current(&self.model);
@@ -51,19 +58,19 @@ impl EditorView {
             start: editor.buffer.cursor,
             revision: key.revision,
         };
-        self.start_search(request, (false, None), true, cx);
+        self.start_search(request, Intent::RefreshHighlights, cx);
     }
     pub(super) fn start_search(
         &mut self,
         request: Request,
-        action: (bool, Option<(String, bool)>),
-        automatic: bool,
+        intent: Intent,
         cx: &mut Context<Self>,
     ) {
         let key = Key::current(&self.model);
         let Some(mut job) = io::Job::from_request(request, key.document) else {
             return;
         };
+        let automatic = matches!(intent, Intent::RefreshHighlights);
         if let io::Job::Search {
             options,
             backwards,
@@ -72,8 +79,14 @@ impl EditorView {
         } = &mut job
         {
             *options = key.options;
-            *backwards = action.0;
-            *replacement = action.1;
+            if let Intent::Command {
+                backwards: reverse,
+                replacement: edit,
+            } = intent
+            {
+                *backwards = reverse;
+                *replacement = edit;
+            }
         }
         let generation = self.search_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let token = self.search_generation.clone();

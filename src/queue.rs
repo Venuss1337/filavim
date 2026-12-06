@@ -24,6 +24,17 @@ struct State {
     worst_age: Duration,
     overflowed: bool,
 }
+impl State {
+    fn reserve(&mut self, bytes: usize) -> u64 {
+        self.serial += 1;
+        self.pending.insert(self.serial, (Instant::now(), bytes));
+        self.bytes += bytes;
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        self.peak = self.peak.max(self.pending.len());
+        self.serial
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Metrics(Arc<Mutex<State>>);
 impl Metrics {
@@ -106,41 +117,34 @@ impl<T> Sender<T> {
         self.send_sized(value, 0)
     }
     pub fn send_sized(&self, value: T, bytes: usize) -> Result<(), mpsc::SendError<T>> {
-        self.enqueue(value, bytes, false)
+        let mut state = self.metrics.0.lock().unwrap();
+        if state.overflowed {
+            return Err(mpsc::SendError(value));
+        }
+        if self.limits.is_some_and(|(max_depth, max_bytes)| {
+            state.pending.len() >= max_depth || state.bytes.saturating_add(bytes) > max_bytes
+        }) {
+            state.overflowed = true;
+            // Release the lock before send_terminal reacquires it.
+            drop(state);
+            if let Some(signal) = self.on_overflow {
+                let _ = self.send_terminal(signal());
+            }
+            return Err(mpsc::SendError(value));
+        }
+        let id = state.reserve(bytes);
+        drop(state);
+        self.send_reserved(id, value)
     }
-    /// Reserve delivery of one terminal control message after admission closes.
+    /// Deliver a control message even after ordinary admission has closed.
     pub fn send_terminal(&self, value: T) -> Result<(), mpsc::SendError<T>> {
-        self.enqueue(value, 0, true)
+        let id = self.metrics.0.lock().unwrap().reserve(0);
+        self.send_reserved(id, value)
     }
     pub fn overflowed(&self) -> bool {
         self.metrics.0.lock().unwrap().overflowed
     }
-    fn enqueue(&self, value: T, bytes: usize, terminal: bool) -> Result<(), mpsc::SendError<T>> {
-        let id = {
-            let mut state = self.metrics.0.lock().unwrap();
-            if !terminal {
-                if state.overflowed {
-                    return Err(mpsc::SendError(value));
-                }
-                if self.limits.is_some_and(|(depth, volume)| {
-                    state.pending.len() >= depth || state.bytes.saturating_add(bytes) > volume
-                }) {
-                    state.overflowed = true;
-                    drop(state);
-                    if let Some(signal) = self.on_overflow {
-                        let _ = self.send_terminal(signal());
-                    }
-                    return Err(mpsc::SendError(value));
-                }
-            }
-            state.serial += 1;
-            let id = state.serial;
-            state.pending.insert(id, (Instant::now(), bytes));
-            state.bytes += bytes;
-            state.peak_bytes = state.peak_bytes.max(state.bytes);
-            state.peak = state.peak.max(state.pending.len());
-            id
-        };
+    fn send_reserved(&self, id: u64, value: T) -> Result<(), mpsc::SendError<T>> {
         self.tx.send((id, value)).map_err(|e| {
             self.metrics.remove(id);
             mpsc::SendError(e.0.1)
@@ -185,6 +189,16 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), 1);
         assert_eq!(rx.try_recv().unwrap(), 99);
         assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn terminal_delivery_bypasses_a_full_queue_without_an_overflow_callback() {
+        let (sender, receiver) = bounded(1, 0, None);
+        let other_sender = sender.clone();
+        sender.send(1).unwrap();
+        assert_eq!(other_sender.send(2).unwrap_err().0, 2);
+        sender.send_terminal(3).unwrap();
+        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![1, 3]);
+        assert!(other_sender.send(4).is_err());
     }
     #[test]
     fn queued_volume_age_and_disconnect_are_accounted() {

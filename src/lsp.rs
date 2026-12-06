@@ -6,6 +6,7 @@
 //! protocol state cannot silently continue after dropping a message.
 #[path = "lsp_workspace.rs"]
 pub mod workspace;
+pub use crate::paths::path_key;
 use anyhow::{Context, Result, anyhow, bail};
 use lsp_types::{Position, Range, TextEdit};
 use ropey::Rope;
@@ -128,10 +129,7 @@ pub fn path(uri: &str) -> Result<PathBuf> {
         .to_file_path()
         .map_err(|_| anyhow!("Only local file URIs are supported"))
 }
-pub fn path_key(path: &Path) -> String {
-    let s = crate::paths::display_path(path).replace('\\', "/");
-    if cfg!(windows) { s.to_lowercase() } else { s }
-}
+/// Position units negotiated with the language server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
@@ -139,17 +137,25 @@ pub enum Encoding {
     Utf16,
     Utf32,
 }
-pub fn position(text: &Rope, index: usize, encoding: Encoding) -> Position {
-    let index = index.min(text.len_chars());
-    let row = text.char_to_line(index);
-    let start = text.line_to_char(row);
-    let character = match encoding {
-        Encoding::Utf8 => text.char_to_byte(index) - text.char_to_byte(start),
-        Encoding::Utf16 => text.char_to_utf16_cu(index) - text.char_to_utf16_cu(start),
-        Encoding::Utf32 => index - start,
-    };
-    Position::new(row as u32, character as u32)
+
+impl From<Encoding> for crate::coordinates::Encoding {
+    fn from(encoding: Encoding) -> Self {
+        match encoding {
+            Encoding::Utf8 => Self::Utf8,
+            Encoding::Utf16 => Self::Utf16,
+            Encoding::Utf32 => Self::Utf32,
+        }
+    }
 }
+
+pub fn position(text: &Rope, index: usize, encoding: Encoding) -> Position {
+    crate::coordinates::position(text, index, encoding.into())
+}
+
+pub fn selection_range(text: &Rope, range: std::ops::Range<usize>, encoding: Encoding) -> Range {
+    crate::coordinates::selection_range(text, range, encoding.into())
+}
+
 pub fn offset(text: &Rope, p: Position, encoding: Encoding) -> Result<usize> {
     let row = p.line as usize;
     if row >= text.len_lines() {
@@ -1099,12 +1105,6 @@ pub fn configuration_values(settings: &Value, params: &Value) -> Value {
                 },
             )
             .collect(),
-    )
-}
-pub fn selection_range(text: &Rope, range: std::ops::Range<usize>, encoding: Encoding) -> Range {
-    Range::new(
-        position(text, range.start, encoding),
-        position(text, range.end, encoding),
     )
 }
 

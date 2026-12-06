@@ -67,7 +67,7 @@ pub struct Store {
 impl Store {
     pub fn preferences(&self, workspace: &Path) -> Preferences {
         let mut p = self.global.clone();
-        if let Some(local) = self.workspaces.get(&crate::lsp::path_key(workspace)) {
+        if let Some(local) = self.workspaces.get(&crate::paths::path_key(workspace)) {
             for id in &local.enabled {
                 p.disabled.remove(id);
             }
@@ -1226,7 +1226,7 @@ fn scan(
     let prefs = store.preferences(workspace);
     let canonical_workspace = workspace.canonicalize().ok();
     let trusted = canonical_workspace.as_ref().is_some_and(|root| {
-        let key = crate::lsp::path_key(root);
+        let key = crate::paths::path_key(root);
         store.trusted_workspaces.get(&key).is_some_and(|expected| {
             crate::lsp::workspace::directory_identity(root)
                 .is_ok_and(|identity| identity == Some(*expected))
@@ -1282,7 +1282,7 @@ fn scan(
         if crate::lsp::workspace::relative_path(&canonical_path, &workspace_root).is_none() {
             continue;
         }
-        snapshot.trusted_paths.insert(crate::lsp::path_key(path));
+        snapshot.trusted_paths.insert(crate::paths::path_key(path));
         let Some(language) = crate::lsp::language(path) else {
             continue;
         };
@@ -1296,7 +1296,7 @@ fn scan(
             } else {
                 workspace_root.clone()
             };
-            let status = if crate::lsp::path_key(&root) == crate::lsp::path_key(workspace) {
+            let status = if crate::paths::path_key(&root) == crate::paths::path_key(workspace) {
                 snapshot.statuses[entry.id].clone()
             } else {
                 resolve(entry, &root, data, &store, &prefs, cancel)
@@ -1312,7 +1312,7 @@ fn scan(
             if let Some(launch) = status.launch {
                 snapshot
                     .resolved
-                    .entry(crate::lsp::path_key(path))
+                    .entry(crate::paths::path_key(path))
                     .or_default()
                     .push(Resolved {
                         id: entry.id.into(),
@@ -1541,7 +1541,7 @@ fn execute(
                 .canonicalize()
                 .context("Cannot resolve workspace to set trust")?;
             ensure!(root.is_dir(), "Only a project directory can be trusted");
-            let key = crate::lsp::path_key(&root);
+            let key = crate::paths::path_key(&root);
             if trusted {
                 let identity = crate::lsp::workspace::directory_identity(&root)?
                     .context("Workspace directory identity is unavailable")?;
@@ -1597,7 +1597,7 @@ fn execute(
             let p = if local {
                 store
                     .workspaces
-                    .entry(crate::lsp::path_key(workspace))
+                    .entry(crate::paths::path_key(workspace))
                     .or_default()
             } else {
                 &mut store.global
@@ -2397,7 +2397,7 @@ mod tests {
         store.global.disabled.insert("ruff".into());
         let local = store
             .workspaces
-            .entry(crate::lsp::path_key(&workspace))
+            .entry(crate::paths::path_key(&workspace))
             .or_default();
         local.enabled.insert("ruff".into());
         local.dismissed.insert("basedpyright".into());

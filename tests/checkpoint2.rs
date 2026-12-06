@@ -338,7 +338,7 @@ fn explorer_reuses_ignore_rules_and_discards_superseded_projects() {
     assert_eq!(explorer.activate(file), Some(root.join("src/main.rs")));
 }
 #[test]
-fn git_and_settings_only_touch_isolated_fixtures() {
+fn staging_an_untracked_file_updates_the_git_index() {
     let temp = support::tempdir();
     let root = temp.path();
     let git = |args: &[&str]| {
@@ -363,16 +363,31 @@ fn git_and_settings_only_touch_isolated_fixtures() {
             .stdout
             .starts_with(b"a.rs")
     );
-    let path = root.join("config.toml");
+}
+
+#[test]
+fn setting_changes_preserve_other_preferences_and_reject_invalid_updates() {
+    let directory = support::tempdir();
+    let path = directory.path().join("config.toml");
     let config = filavim::setup::save_setting(&path, "font_size", "21").unwrap();
     assert_eq!(config.font_size, 21.);
-    assert!(filavim::setup::save_setting(&path, "font_size", "900").is_err());
-    assert_eq!(
-        Config::parse(&std::fs::read_to_string(path).unwrap())
+
+    filavim::setup::save_setting(&path, "server.rust.enabled", "false").unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let config = Config::parse(&saved).unwrap();
+    assert_eq!(config.font_size, 21.);
+    assert!(
+        !config
+            .lsp
+            .servers
+            .iter()
+            .find(|server| server.name == "rust")
             .unwrap()
-            .font_size,
-        21.
+            .enabled
     );
+
+    assert!(filavim::setup::save_setting(&path, "font_size", "900").is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
 }
 
 #[test]

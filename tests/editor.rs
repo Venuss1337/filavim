@@ -16,6 +16,41 @@ fn key(c: char) -> KeyEvent {
 }
 
 #[test]
+fn journal_keeps_pre_edit_protocol_ranges_and_post_edit_syntax_endpoint() {
+    use lsp_types::{Position, Range};
+    use tree_sitter::Point;
+
+    let mut buffer = buffer("a😀\r\nété");
+    let revision = buffer.revision;
+    buffer.replace(2..5, "界\n😀");
+    let changes = buffer.changes_since(revision).unwrap();
+    let change = &changes[0];
+    assert_eq!(
+        change.ranges,
+        [
+            Range::new(Position::new(0, 5), Position::new(1, 2)),
+            Range::new(Position::new(0, 3), Position::new(1, 1)),
+            Range::new(Position::new(0, 2), Position::new(1, 1)),
+        ]
+    );
+    assert_eq!(change.syntax.start_byte, 5);
+    assert_eq!(change.syntax.old_end_byte, 9);
+    assert_eq!(change.syntax.new_end_byte, 13);
+    assert_eq!(change.syntax.start_position, Point::new(0, 5));
+    assert_eq!(change.syntax.old_end_position, Point::new(1, 2));
+    assert_eq!(change.syntax.new_end_position, Point::new(1, 4));
+
+    let revision = buffer.revision;
+    buffer.replace(2..2, "\n");
+    let changes = buffer.changes_since(revision).unwrap();
+    let insertion = &changes[0];
+    for range in insertion.ranges {
+        assert_eq!(range.start, range.end);
+    }
+    assert_eq!(insertion.syntax.new_end_position, Point::new(1, 0));
+}
+
+#[test]
 fn unicode_clusters_delete_and_undo_without_corruption() {
     let mut b = buffer("a👩‍💻e\u{301}日本\r\nnext");
     let mut positions = vec![0];

@@ -88,11 +88,11 @@ impl Documents {
         self.switch(self.order[(i + if back { n - 1 } else { 1 }) % n]);
     }
     pub fn find(&self, path: &Path) -> Option<u64> {
-        let key = crate::lsp::path_key(path);
+        let key = crate::paths::path_key(path);
         self.order.iter().copied().find(|id| {
             self.get(*id)
                 .and_then(|e| e.buffer.path.as_ref())
-                .is_some_and(|p| crate::lsp::path_key(p) == key)
+                .is_some_and(|p| crate::paths::path_key(p) == key)
         })
     }
     pub fn add(&mut self, buffer: Buffer, activate: bool) -> anyhow::Result<u64> {
@@ -135,7 +135,6 @@ impl Documents {
         Ok(true)
     }
     pub fn configure(&mut self, config: crate::config::Config) -> anyhow::Result<()> {
-        crate::input::Keymap::new(&config)?;
         self.active.keymap = crate::input::Keymap::new(&config)?;
         self.active.editor.config = config.clone();
         for model in self.inactive.values_mut() {

@@ -21,9 +21,11 @@ pub fn identifier(c: char) -> bool {
             && !c.is_whitespace()
             && unicode_width::UnicodeWidthChar::width(c) == Some(0)
 }
+const MAX_PREFIX_CHARS: usize = 256;
+
 pub fn prefix(buffer: &Buffer) -> usize {
     let mut start = buffer.cursor;
-    while start > 0 && buffer.cursor - start < 256 {
+    while start > 0 && buffer.cursor - start < MAX_PREFIX_CHARS {
         let c = buffer.text.char(start - 1);
         if !identifier(c) {
             break;
@@ -314,11 +316,119 @@ pub fn matching_ranges(label: &str, query: &str) -> Vec<std::ops::Range<usize>> 
     ranges
 }
 
+/// Apply the selected item's primary and additional edits in one undo group.
+pub(super) fn apply_completion(
+    editor: &mut crate::editor::Editor,
+    value: Value,
+    encoding: Encoding,
+) -> anyhow::Result<()> {
+    let raw = value["textEdit"]["newText"]
+        .as_str()
+        .or(value["insertText"].as_str())
+        .or(value["label"].as_str())
+        .unwrap_or("");
+    let mut snippet_groups = None;
+    let (text, insertion_cursor) = if value["insertTextFormat"].as_u64() == Some(2) {
+        let expansion =
+            crate::snippet::normalize(crate::snippet::expand(raw)?, editor.buffer.newline);
+        let at = expansion
+            .fields
+            .first()
+            .map_or(expansion.text.chars().count(), |r| r.start);
+        snippet_groups = (expansion.groups.len() > 1).then_some(expansion.groups);
+        (expansion.text, at)
+    } else {
+        let text = editor.buffer.normalize_paste(raw);
+        let at = text.chars().count();
+        (text, at)
+    };
+    let mut edits: Vec<lsp_types::TextEdit> = if value["additionalTextEdits"].is_null() {
+        Vec::new()
+    } else {
+        serde_json::from_value(value["additionalTextEdits"].clone())?
+    };
+    let range = if let Some(range) = value["textEdit"]
+        .get("range")
+        .or(value["textEdit"].get("replace"))
+    {
+        serde_json::from_value(range.clone())?
+    } else {
+        let start = prefix(&editor.buffer);
+        // Matching may use a suffix of a long identifier. An inferred edit range
+        // must cover the whole identifier or leave the document untouched.
+        if editor.buffer.cursor - start == MAX_PREFIX_CHARS && start > 0 {
+            anyhow::ensure!(
+                !identifier(editor.buffer.text.char(start - 1)),
+                "Completion prefix exceeds 256 characters"
+            );
+        }
+        lsp::selection_range(&editor.buffer.text, start..editor.buffer.cursor, encoding)
+    };
+    let primary_start = lsp::offset(&editor.buffer.text, range.start, encoding)?;
+    let primary_end = lsp::offset(&editor.buffer.text, range.end, encoding)?;
+    let primary = editor.completion_range(primary_start..primary_end, &text);
+    let range = lsp::selection_range(&editor.buffer.text, primary, encoding);
+    let mut cursor = primary_start + insertion_cursor;
+    for edit in &edits {
+        let start = lsp::offset(&editor.buffer.text, edit.range.start, encoding)?;
+        let end = lsp::offset(&editor.buffer.text, edit.range.end, encoding)?;
+        if end <= primary_start {
+            cursor = cursor.saturating_add_signed(
+                edit.new_text.chars().count() as isize - (end - start) as isize,
+            );
+        } else if start < primary_start {
+            anyhow::bail!("Additional completion edit overlaps the primary edit");
+        }
+    }
+    edits.push(lsp_types::TextEdit {
+        range,
+        new_text: text,
+    });
+    let edits = lsp::ranges(&editor.buffer.text, &edits, encoding)?;
+    editor.buffer.end_group();
+    editor.buffer.begin_group();
+    for (range, replacement) in edits {
+        editor.buffer.replace(range, &replacement);
+    }
+    editor.buffer.end_group();
+    editor.buffer.cursor = cursor;
+    editor.buffer.snap_cursor();
+    if editor.mode == crate::editor::Mode::Insert {
+        editor.buffer.begin_group();
+    }
+    editor.adopt_completion_pair();
+    if let Some(groups) = snippet_groups {
+        editor.snippet = Some(crate::snippet::Session::new(
+            groups,
+            cursor.saturating_sub(insertion_cursor),
+            &editor.buffer,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::editor::Mode;
     use serde_json::json;
+    #[test]
+    fn inferred_edit_accepts_256_scalars_and_rejects_a_truncated_identifier() {
+        for length in [256, 257] {
+            let original = format!(":{}", "é".repeat(length));
+            let mut editor = crate::editor::Editor::new(Default::default());
+            editor.buffer.insert(&original);
+            let result = apply_completion(&mut editor, json!({"label": "item"}), Encoding::Utf16);
+            if length == 256 {
+                result.unwrap();
+                assert_eq!(editor.buffer.text, ":item");
+            } else {
+                assert!(result.is_err());
+                assert_eq!(editor.buffer.text.to_string(), original);
+            }
+        }
+    }
+
     fn row(label: &str) -> Row {
         Row {
             label: label.into(),

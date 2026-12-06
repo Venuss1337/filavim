@@ -108,7 +108,7 @@ fn run_inner(
             let _ = std::fs::write(p, "application callback\n");
         }
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(FONT_BYTES)]) {
-            *failure.borrow_mut()=Some(anyhow::anyhow!("Cannot load bundled Agave font: {e}"));
+            *failure.borrow_mut() = Some(anyhow::anyhow!("Cannot load bundled Agave font: {e}"));
             cx.quit();
             return;
         }
@@ -149,72 +149,23 @@ fn run_inner(
                         view.open_initial(path, cx);
                     }
                 });
-                let cursor=editor.read(cx).cursor.clone();
-                let toasts=editor.read(cx).toasts.clone();
-                cx.new(|_|NativeWindow{editor,cursor,toasts})
+                let cursor = editor.read(cx).cursor.clone();
+                let toasts = editor.read(cx).toasts.clone();
+                cx.new(|_| NativeWindow {
+                    editor,
+                    cursor,
+                    toasts,
+                })
             },
         );
         match result {
             Err(e) => {
-                *failure.borrow_mut()=Some(anyhow::anyhow!("Cannot open Filavim window: {e:#}"));
+                *failure.borrow_mut() = Some(anyhow::anyhow!("Cannot open Filavim window: {e:#}"));
                 cx.quit();
             }
             Ok(window) => {
                 if let Some(report) = report {
-                    let executor = cx.background_executor().clone();
-                    if lsp_smoke {
-                        cx.spawn(async move|cx|{
-                            let mut stage=0;let mut failure=None;
-                            for tick in 0..600 {executor.timer(std::time::Duration::from_millis(100)).await;
-                                match window.update(cx,|root,w,cx|root.with_editor(w,cx,|v,w,cx|v.lsp_smoke_step(stage,tick,w,cx))){Ok(Ok(next))=>stage=next,other=>{failure=Some(format!("{other:?}"));break;}}
-                                if stage==9{break;}
-                            }
-                            let summary=window.update(cx,|root,w,cx|root.with_editor(w,cx,|v,_,cx|v.smoke_summary(cx))).unwrap_or_default();
-                            let text=format!("real_lsp_popup_smoke={} stage={} failure={failure:?}\n{summary}",if stage==9&&failure.is_none(){"PASS"}else{"FAIL"},stage);
-                            let _=executor.spawn(async move{std::fs::write(report,text)}).await;
-                            let _=window.update(cx,|root,w,cx|root.with_editor(w,cx,|v,_,cx|v.smoke_shutdown(cx)));
-                        }).detach();cx.activate(true);return;
-                    }
-                    cx.spawn(async move |cx| {
-                        executor.timer(std::time::Duration::from_secs(3)).await;
-                        let exercised = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, window, cx| view.smoke_edit(window, cx)));
-                        executor.timer(std::time::Duration::from_millis(250)).await;
-                        let geometry = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, window, cx| view.smoke_geometry(window, cx)));
-                        let popup = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, window, cx| view.smoke_popup(window,cx)));
-                        executor.timer(std::time::Duration::from_millis(200)).await;
-                        let popup_ready = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, window, cx| view.smoke_popup_ready(window,cx)));
-                        executor.timer(std::time::Duration::from_millis(200)).await;
-                        let confirmation = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, window, cx| view.smoke_confirmation_ready(window,cx)));
-                        executor.timer(std::time::Duration::from_millis(200)).await;
-                        let information = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, _, cx| view.smoke_information_ready(cx)));
-                        let project = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, _, cx| view.smoke_project(cx)));
-                        executor.timer(std::time::Duration::from_secs(2)).await;
-                        let project_ready = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, window, cx| view.smoke_project_ready(window,cx)));
-                        executor.timer(std::time::Duration::from_millis(250)).await;
-                        let mut motion=Ok(());
-                        if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
-                            for tick in 0..40 {
-                                match window.update(cx,|root,w,cx|root.with_editor(w,cx,|v,w,cx|v.smoke_cursor_motion(tick,w,cx))) {
-                                    Ok(Ok(()))=>{}, other=>{motion=Err(format!("{other:?}"));break;}
-                                }
-                                executor.timer(std::time::Duration::from_millis(25)).await;
-                            }
-                            executor.timer(std::time::Duration::from_millis(650)).await;
-                        }
-                        let first = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, _, cx| view.smoke_summary(cx)))
-                            .unwrap_or_else(|e| format!("window error: {e}"));
-                        if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
-                            let p=report.clone();let marker=format!("cursor_idle_begin\n{first}");
-                            let _=executor.spawn(async move{std::fs::write(p,marker)}).await;
-                        }
-                        executor.timer(std::time::Duration::from_secs(2)).await;
-                        let second = window.update(cx,|root,w,cx|root.with_editor(w,cx,|view, _, cx| view.smoke_summary(cx)))
-                            .unwrap_or_else(|e| format!("window error: {e}"));
-                        let text = format!("cursor_motion={motion:?}\ninput_and_undo={exercised:?}\nresize_and_cursor_geometry={geometry:?}\nfloating_picker={popup:?}\npicker_ready={popup_ready:?}\nfloating_confirmation={confirmation:?}\nfloating_information={information:?}\nproject_and_save={project:?}\nproject_ready={project_ready:?}\nafter settling: {first}after idle: {second}");
-                        let _ = executor.spawn(async move { std::fs::write(report, text) }).await;
-                        let _ = cx.update(|cx| cx.quit());
-                    })
-                    .detach();
+                    schedule_smoke(window, report, lsp_smoke, cx);
                 }
             }
         }
@@ -225,6 +176,138 @@ fn run_inner(
         return Err(error);
     }
     Ok(())
+}
+
+/// Exercise the open window and write the report consumed by the smoke entry point.
+fn schedule_smoke(
+    window: WindowHandle<NativeWindow>,
+    report: PathBuf,
+    lsp_smoke: bool,
+    cx: &mut App,
+) {
+    let executor = cx.background_executor().clone();
+    if lsp_smoke {
+        cx.spawn(async move |cx| {
+            let mut stage = 0;
+            let mut failure = None;
+            for tick in 0..600 {
+                executor.timer(std::time::Duration::from_millis(100)).await;
+                match window.update(cx, |root, w, cx| {
+                    root.with_editor(w, cx, |v, w, cx| v.lsp_smoke_step(stage, tick, w, cx))
+                }) {
+                    Ok(Ok(next)) => stage = next,
+                    other => {
+                        failure = Some(format!("{other:?}"));
+                        break;
+                    }
+                }
+                if stage == 9 {
+                    break;
+                }
+            }
+            let summary = window
+                .update(cx, |root, w, cx| {
+                    root.with_editor(w, cx, |v, _, cx| v.smoke_summary(cx))
+                })
+                .unwrap_or_default();
+            let text = format!(
+                "real_lsp_popup_smoke={} stage={} failure={failure:?}\n{summary}",
+                if stage == 9 && failure.is_none() {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+                stage
+            );
+            let _ = executor
+                .spawn(async move { std::fs::write(report, text) })
+                .await;
+            let _ = window.update(cx, |root, w, cx| {
+                root.with_editor(w, cx, |v, _, cx| v.smoke_shutdown(cx))
+            });
+        })
+        .detach();
+        return;
+    }
+    cx.spawn(async move |cx| {
+        executor.timer(std::time::Duration::from_secs(3)).await;
+        let exercised = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_edit(window, cx))
+        });
+        executor.timer(std::time::Duration::from_millis(250)).await;
+        let geometry = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_geometry(window, cx))
+        });
+        let popup = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_popup(window, cx))
+        });
+        executor.timer(std::time::Duration::from_millis(200)).await;
+        let popup_ready = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_popup_ready(window, cx))
+        });
+        executor.timer(std::time::Duration::from_millis(200)).await;
+        let confirmation = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| {
+                view.smoke_confirmation_ready(window, cx)
+            })
+        });
+        executor.timer(std::time::Duration::from_millis(200)).await;
+        let information = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, _, cx| view.smoke_information_ready(cx))
+        });
+        let project = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, _, cx| view.smoke_project(cx))
+        });
+        executor.timer(std::time::Duration::from_secs(2)).await;
+        let project_ready = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| {
+                view.smoke_project_ready(window, cx)
+            })
+        });
+        executor.timer(std::time::Duration::from_millis(250)).await;
+        let mut motion = Ok(());
+        if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
+            for tick in 0..40 {
+                match window.update(cx, |root, w, cx| {
+                    root.with_editor(w, cx, |v, w, cx| v.smoke_cursor_motion(tick, w, cx))
+                }) {
+                    Ok(Ok(())) => {}
+                    other => {
+                        motion = Err(format!("{other:?}"));
+                        break;
+                    }
+                }
+                executor.timer(std::time::Duration::from_millis(25)).await;
+            }
+            executor.timer(std::time::Duration::from_millis(650)).await;
+        }
+        let first = window
+            .update(cx, |root, w, cx| {
+                root.with_editor(w, cx, |view, _, cx| view.smoke_summary(cx))
+            })
+            .unwrap_or_else(|e| format!("window error: {e}"));
+        if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
+            let p = report.clone();
+            let marker = format!("cursor_idle_begin\n{first}");
+            let _ = executor
+                .spawn(async move { std::fs::write(p, marker) })
+                .await;
+        }
+        executor.timer(std::time::Duration::from_secs(2)).await;
+        let second = window
+            .update(cx, |root, w, cx| {
+                root.with_editor(w, cx, |view, _, cx| view.smoke_summary(cx))
+            })
+            .unwrap_or_else(|e| format!("window error: {e}"));
+        let text = format!(
+            "cursor_motion={motion:?}\ninput_and_undo={exercised:?}\nresize_and_cursor_geometry={geometry:?}\nfloating_picker={popup:?}\npicker_ready={popup_ready:?}\nfloating_confirmation={confirmation:?}\nfloating_information={information:?}\nproject_and_save={project:?}\nproject_ready={project_ready:?}\nafter settling: {first}after idle: {second}"
+        );
+        let _ = executor
+            .spawn(async move { std::fs::write(report, text) })
+            .await;
+        let _ = cx.update(|cx| cx.quit());
+    })
+    .detach();
 }
 
 /// Start the platform move loop only after a real drag, not a title-bar click.

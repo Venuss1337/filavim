@@ -179,7 +179,7 @@ fn inspect_cached(
     state.normalized_files = state
         .files
         .iter()
-        .map(|(p, s)| (crate::lsp::path_key(p), s.clone()))
+        .map(|(p, s)| (crate::paths::path_key(p), s.clone()))
         .collect();
     if let Some(path) = path {
         let relative = relative(&repo, path)?;

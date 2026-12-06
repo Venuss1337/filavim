@@ -361,6 +361,24 @@ impl std::fmt::Display for Failure {
     }
 }
 impl std::error::Error for Failure {}
+fn annotated_summary(index: usize, operation: &str, change: &Value, annotations: &Value) -> String {
+    let mut summary = format!("{}. {operation}", index + 1);
+    let mut separator = " · ";
+    for item in std::iter::once(change).chain(change["edits"].as_array().into_iter().flatten()) {
+        if let Some(id) = item["annotationId"].as_str() {
+            let annotation = &annotations[id];
+            summary.push_str(separator);
+            summary.push_str(annotation["label"].as_str().unwrap_or(""));
+            if let Some(description) = annotation["description"].as_str() {
+                summary.push_str(": ");
+                summary.push_str(description);
+            }
+            separator = "; ";
+        }
+    }
+    summary
+}
+
 fn flag(options: &Value, key: &str) -> Result<bool> {
     match options.get(key) {
         None => Ok(false),
@@ -516,12 +534,22 @@ pub(crate) fn plan_cancellable(
                 nodes.insert(document.path.clone(), State::File(DiskState::Missing));
             }
         }
-        let mut virtual_docs: BTreeMap<PathBuf, (Rope, Option<u64>, bool)> = documents
+        // Planning applies earlier steps to these snapshots before validating later steps.
+        struct VirtualDocument {
+            text: Rope,
+            revision: Option<u64>,
+            dirty: bool,
+        }
+        let mut virtual_docs: BTreeMap<PathBuf, VirtualDocument> = documents
             .iter()
-            .map(|d| {
+            .map(|document| {
                 (
-                    d.path.clone(),
-                    (d.snapshot.text.clone(), Some(d.snapshot.revision), d.dirty),
+                    document.path.clone(),
+                    VirtualDocument {
+                        text: document.snapshot.text.clone(),
+                        revision: Some(document.snapshot.revision),
+                        dirty: document.dirty,
+                    },
                 )
             })
             .collect();
@@ -535,72 +563,158 @@ pub(crate) fn plan_cancellable(
         for (index, change) in changes.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
             let step = (|| -> Result<Step> {
-                let reason_start=confirmations.len();
+                let reason_start = confirmations.len();
                 annotation(change, &value["changeAnnotations"], &mut confirmations)?;
                 let mut expected = Vec::new();
                 let operation;
                 let summary;
                 if let Some(kind) = change.get("kind") {
                     let options = change.get("options").unwrap_or(&Value::Null);
-                    ensure!(options.is_null() || options.is_object(), "Invalid resource options");
-                    let path = logical_path(target(if kind == "rename" { &change["oldUri"] } else { &change["uri"] })?,&nodes);
-                    let before = match tree(&path,&nodes){State::File(DiskState::Missing)=>State::Missing,state=>state};
+                    ensure!(
+                        options.is_null() || options.is_object(),
+                        "Invalid resource options"
+                    );
+                    let path = logical_path(
+                        target(if kind == "rename" {
+                            &change["oldUri"]
+                        } else {
+                            &change["uri"]
+                        })?,
+                        &nodes,
+                    );
+                    let before = match tree(&path, &nodes) {
+                        State::File(DiskState::Missing) => State::Missing,
+                        state => state,
+                    };
                     expected.push((path.clone(), before.clone()));
                     match kind.as_str().context("Resource kind must be a string")? {
                         "create" => {
                             let overwrite = flag(options, "overwrite")?;
                             let ignore = flag(options, "ignoreIfExists")?;
-                            ensure!(!matches!(before, State::Directory(..)), "CreateFile cannot replace a directory");
-                            ensure!(matches!(nodes.get(path.parent().unwrap()), Some(State::Directory(..))), "Create parent does not exist");
+                            ensure!(
+                                !matches!(before, State::Directory(..)),
+                                "CreateFile cannot replace a directory"
+                            );
+                            ensure!(
+                                matches!(
+                                    nodes.get(path.parent().unwrap()),
+                                    Some(State::Directory(..))
+                                ),
+                                "Create parent does not exist"
+                            );
                             if before != State::Missing && !overwrite {
                                 ensure!(ignore, "Create destination already exists");
                                 operation = Operation::Ignore;
                             } else {
                                 if before != State::Missing {
-                                    ensure!(!virtual_docs.get(&path).is_some_and(|d| d.2), "Cannot overwrite a dirty document");
-                                    confirmations.push(format!("Overwrite {} (original retained in backup)", path.display()));
+                                    ensure!(
+                                        !virtual_docs
+                                            .get(&path)
+                                            .is_some_and(|document| document.dirty),
+                                        "Cannot overwrite a dirty document"
+                                    );
+                                    confirmations.push(format!(
+                                        "Overwrite {} (original retained in backup)",
+                                        path.display()
+                                    ));
                                     virtual_docs.remove(&path);
                                 }
                                 nodes.insert(path.clone(), State::EmptyFile);
                                 sources.insert(path.clone(), None);
-                                operation = Operation::Create { path: path.clone(), overwrite };
+                                operation = Operation::Create {
+                                    path: path.clone(),
+                                    overwrite,
+                                };
                             }
                             summary = format!("Create {}", path.display());
                         }
                         "rename" => {
                             let canonical_to = target(&change["newUri"])?;
-                            let mut to=canonical_to.clone();
-                            if cfg!(windows){let requested=super::path(change["newUri"].as_str().context("Missing rename URI")?)?;to.set_file_name(requested.file_name().context("Missing destination name")?);}
-                            let case_only=cfg!(windows) && super::path_key(&path)==super::path_key(&to) && path!=to;
-                            ensure!(case_only || (path != to && !to.starts_with(&path) && !path.starts_with(&to)), "Overlapping/self rename rejected");
-                            let destination = tree(&logical_path(canonical_to,&nodes), &nodes);
+                            let mut to = canonical_to.clone();
+                            if cfg!(windows) {
+                                let requested = super::path(
+                                    change["newUri"].as_str().context("Missing rename URI")?,
+                                )?;
+                                to.set_file_name(
+                                    requested.file_name().context("Missing destination name")?,
+                                );
+                            }
+                            let case_only = cfg!(windows)
+                                && super::path_key(&path) == super::path_key(&to)
+                                && path != to;
+                            ensure!(
+                                case_only
+                                    || (path != to
+                                        && !to.starts_with(&path)
+                                        && !path.starts_with(&to)),
+                                "Overlapping/self rename rejected"
+                            );
+                            let destination = tree(&logical_path(canonical_to, &nodes), &nodes);
                             expected.push((to.clone(), destination.clone()));
                             let overwrite = flag(options, "overwrite")?;
                             let ignore = flag(options, "ignoreIfExists")?;
                             ensure!(before != State::Missing, "Rename source missing");
-                            ensure!(matches!(nodes.get(to.parent().context("Missing rename parent")?), Some(State::Directory(..))), "Rename parent missing");
+                            ensure!(
+                                matches!(
+                                    nodes.get(to.parent().context("Missing rename parent")?),
+                                    Some(State::Directory(..))
+                                ),
+                                "Rename parent missing"
+                            );
                             if destination != State::Missing && !overwrite && !case_only {
                                 ensure!(ignore, "Rename destination already exists");
                                 operation = Operation::Ignore;
                             } else {
-                                ensure!(case_only || !virtual_docs.iter().any(|(p, d)| relative_path(p,&to).is_some() && d.2), "Cannot overwrite a dirty destination document");
-                                confirmations.push(format!("Rename {} → {}{}", path.display(), to.display(), if case_only {" (case change)"} else if destination != State::Missing { " (overwrite; backup retained)" } else { "" }));
+                                ensure!(
+                                    case_only
+                                        || !virtual_docs.iter().any(|(path, document)| {
+                                            relative_path(path, &to).is_some() && document.dirty
+                                        }),
+                                    "Cannot overwrite a dirty destination document"
+                                );
+                                confirmations.push(format!(
+                                    "Rename {} → {}{}",
+                                    path.display(),
+                                    to.display(),
+                                    if case_only {
+                                        " (case change)"
+                                    } else if destination != State::Missing {
+                                        " (overwrite; backup retained)"
+                                    } else {
+                                        ""
+                                    }
+                                ));
                                 remap(&mut nodes, &path, &to);
                                 remap(&mut virtual_docs, &path, &to);
                                 remap(&mut sources, &path, &to);
-                                operation = Operation::Rename { from: path.clone(), to: to.clone(), overwrite, case_only };
+                                operation = Operation::Rename {
+                                    from: path.clone(),
+                                    to: to.clone(),
+                                    overwrite,
+                                    case_only,
+                                };
                             }
-                            if !to.starts_with(&root) { confirmations.push(format!("Outside workspace: {}", to.display())); }
+                            if !to.starts_with(&root) {
+                                confirmations.push(format!("Outside workspace: {}", to.display()));
+                            }
                             summary = format!("Rename {} → {}", path.display(), to.display());
                         }
                         "delete" => {
                             let recursive = flag(options, "recursive")?;
                             let ignore = flag(options, "ignoreIfNotExists")?;
                             if before == State::Missing {
-                                ensure!(ignore, "Delete source missing"); operation = Operation::Ignore;
+                                ensure!(ignore, "Delete source missing");
+                                operation = Operation::Ignore;
                             } else {
-                                ensure!(!matches!(&before, State::Directory(children,_) if !children.is_empty()) || recursive, "Directory deletion requires recursive=true");
-                                confirmations.push(format!("Delete {} (backup retained; open buffers kept untitled)", path.display()));
+                                ensure!(
+                                    !matches!(&before, State::Directory(children,_) if !children.is_empty())
+                                        || recursive,
+                                    "Directory deletion requires recursive=true"
+                                );
+                                confirmations.push(format!(
+                                    "Delete {} (backup retained; open buffers kept untitled)",
+                                    path.display()
+                                ));
                                 nodes.retain(|p, _| !p.starts_with(&path));
                                 sources.retain(|p, _| !p.starts_with(&path));
                                 virtual_docs.retain(|p, _| !p.starts_with(&path));
@@ -610,43 +724,101 @@ pub(crate) fn plan_cancellable(
                         }
                         _ => bail!("Unsupported resource operation"),
                     }
-                    if !path.starts_with(&root) { confirmations.push(format!("Outside workspace: {}", path.display())); }
+                    if !path.starts_with(&root) {
+                        confirmations.push(format!("Outside workspace: {}", path.display()));
+                    }
                 } else {
-                    let path = logical_path(target(&change["textDocument"]["uri"])?,&nodes);
-                    ensure!(matches!(nodes.get(&path), Some(State::File(_) | State::EmptyFile)), "Text target does not exist or is not a file");
+                    let path = logical_path(target(&change["textDocument"]["uri"])?, &nodes);
+                    ensure!(
+                        matches!(nodes.get(&path), Some(State::File(_) | State::EmptyFile)),
+                        "Text target does not exist or is not a file"
+                    );
                     if !virtual_docs.contains_key(&path) {
                         let text = if let Some(Some(source)) = sources.get(&path) {
-                            ensure!(std::fs::metadata(source)?.len() <= MAX_TEXT as u64, "Workspace text exceeds limit");
+                            ensure!(
+                                std::fs::metadata(source)?.len() <= MAX_TEXT as u64,
+                                "Workspace text exceeds limit"
+                            );
                             files::open_tracked(source)?.0
-                        } else { Rope::new() };
-                        virtual_docs.insert(path.clone(), (text, None, false));
+                        } else {
+                            Rope::new()
+                        };
+                        virtual_docs.insert(
+                            path.clone(),
+                            VirtualDocument {
+                                text,
+                                revision: None,
+                                dirty: false,
+                            },
+                        );
                     }
-                    let (text, revision, dirty) = virtual_docs.get_mut(&path).unwrap();
+                    let VirtualDocument {
+                        text,
+                        revision,
+                        dirty,
+                    } = virtual_docs.get_mut(&path).unwrap();
                     if !change["textDocument"]["version"].is_null() {
-                        let version = change["textDocument"]["version"].as_u64().context("Invalid document version")?;
-                        ensure!(*revision == Some(version), "Stale/versioned unopened document edit");
+                        let version = change["textDocument"]["version"]
+                            .as_u64()
+                            .context("Invalid document version")?;
+                        ensure!(
+                            *revision == Some(version),
+                            "Stale/versioned unopened document edit"
+                        );
                     }
-                    for edit in change["edits"].as_array().context("Missing text edits")? { annotation(edit, &value["changeAnnotations"], &mut confirmations)?; }
-                    let edits = ranges(text, &serde_json::from_value::<Vec<lsp_types::TextEdit>>(change["edits"].clone())?, encoding)?;
+                    for edit in change["edits"].as_array().context("Missing text edits")? {
+                        annotation(edit, &value["changeAnnotations"], &mut confirmations)?;
+                    }
+                    let edits = ranges(
+                        text,
+                        &serde_json::from_value::<Vec<lsp_types::TextEdit>>(
+                            change["edits"].clone(),
+                        )?,
+                        encoding,
+                    )?;
                     let before = text.clone();
-                    *dirty=true;
-                    for (range, replacement) in &edits { text.remove(range.clone()); text.insert(range.start, replacement); }
+                    *dirty = true;
+                    for (range, replacement) in &edits {
+                        text.remove(range.clone());
+                        text.insert(range.start, replacement);
+                    }
                     ensure!(text.len_bytes() <= MAX_TEXT, "Edited text exceeds limit");
                     expected.push((path.clone(), tree(&path, &nodes)));
-                    if !path.starts_with(&root) { confirmations.push(format!("Outside workspace: {}", path.display())); }
+                    if !path.starts_with(&root) {
+                        confirmations.push(format!("Outside workspace: {}", path.display()));
+                    }
                     summary = format!("Edit {}", path.display());
-                    operation = Operation::Text { path, before, edits };
+                    operation = Operation::Text {
+                        path,
+                        before,
+                        edits,
+                    };
                 }
-                let step_parents=expected.iter().filter_map(|(p,_)|p.parent()).filter_map(|p|match nodes.get(p){Some(State::Directory(_,id))=>Some((p.to_path_buf(),*id)),_=>None}).collect();
-                for reason in &mut confirmations[reason_start..]{*reason=format!("Change {}: {reason}",index+1);}
-                let mut labels=Vec::new();
-                for item in std::iter::once(change).chain(change["edits"].as_array().into_iter().flatten()) {
-                    if let Some(id)=item["annotationId"].as_str(){let annotation=&value["changeAnnotations"][id];labels.push(format!("{}{}",annotation["label"].as_str().unwrap_or(""),annotation["description"].as_str().map(|d|format!(": {d}")).unwrap_or_default()));}
+                let step_parents = expected
+                    .iter()
+                    .filter_map(|(p, _)| p.parent())
+                    .filter_map(|p| match nodes.get(p) {
+                        Some(State::Directory(_, id)) => Some((p.to_path_buf(), *id)),
+                        _ => None,
+                    })
+                    .collect();
+                for reason in &mut confirmations[reason_start..] {
+                    *reason = format!("Change {}: {reason}", index + 1);
                 }
-                let summary=format!("{}. {summary}{}",index+1,if labels.is_empty(){String::new()}else{format!(" · {}",labels.join("; "))});
-                Ok(Step { index, summary, operation, expected, parents:step_parents })
-            })().map_err(|e| anyhow::anyhow!(Failure { index, reason: format!("{e:#}") }))?;
-            steps.push(step);
+                let summary =
+                    annotated_summary(index, &summary, change, &value["changeAnnotations"]);
+                Ok(Step {
+                    index,
+                    summary,
+                    operation,
+                    expected,
+                    parents: step_parents,
+                })
+            })();
+            steps.push(step.map_err(|error| Failure {
+                index,
+                reason: format!("{error:#}"),
+            })?);
         }
         for step in &steps {
             if !matches!(step.operation, Operation::Text { .. } | Operation::Ignore) {
@@ -1009,7 +1181,18 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
                     flags: u32,
                 ) -> i32;
             }
-            unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) }
+            const AT_FDCWD: i32 = -100;
+            const RENAME_NOREPLACE: u32 = 1;
+            // Both C strings remain alive until the synchronous rename returns.
+            unsafe {
+                renameat2(
+                    AT_FDCWD,
+                    from.as_ptr(),
+                    AT_FDCWD,
+                    to.as_ptr(),
+                    RENAME_NOREPLACE,
+                )
+            }
         };
         #[cfg(target_os = "macos")]
         let result = {
@@ -1020,7 +1203,9 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
                     flags: u32,
                 ) -> i32;
             }
-            unsafe { renamex_np(from.as_ptr(), to.as_ptr(), 4) }
+            const RENAME_EXCL: u32 = 4;
+            // Both C strings remain alive until the synchronous rename returns.
+            unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) }
         };
         ensure!(
             result == 0,

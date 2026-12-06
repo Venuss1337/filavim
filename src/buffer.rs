@@ -300,40 +300,35 @@ impl Buffer {
             }
             true
         });
-        let point = |at| {
-            let row = self.text.char_to_line(at);
-            tree_sitter::Point::new(
-                row,
-                self.text.char_to_byte(at) - self.text.line_to_byte(row),
-            )
-        };
-        let mut edit = tree_sitter::InputEdit {
-            start_byte: self.text.char_to_byte(start),
-            old_end_byte: self.text.char_to_byte(range.end),
-            new_end_byte: self.text.char_to_byte(start) + text.len(),
-            start_position: point(start),
-            old_end_position: point(range.end),
-            new_end_position: point(start),
-        };
-        let ranges = [
-            crate::coordinates::Encoding::Utf8,
-            crate::coordinates::Encoding::Utf16,
-            crate::coordinates::Encoding::Utf32,
-        ]
-        .map(|encoding| crate::coordinates::selection_range(&self.text, range.clone(), encoding));
-        self.last_change = Some((start, range.end, start + text.chars().count()));
-        self.text.remove(range);
+        let start_byte = self.text.char_to_byte(start);
+        let old_end_byte = self.text.char_to_byte(range.end);
+        let start_position = tree_sitter::Point::new(row, start_byte - self.text.line_to_byte(row));
+        let end_row = self.text.char_to_line(range.end);
+        let old_end_position =
+            tree_sitter::Point::new(end_row, old_end_byte - self.text.line_to_byte(end_row));
+        let ranges = crate::coordinates::journal_ranges(&self.text, &range);
+        let inserted_end = start + text.chars().count();
+        self.last_change = Some((start, range.end, inserted_end));
+        self.text.remove(range.clone());
         self.text.insert(start, text);
-        self.cursor = start + text.chars().count();
+        self.cursor = inserted_end;
         let row = self.text.char_to_line(self.cursor);
-        edit.new_end_position = tree_sitter::Point::new(
-            row,
-            self.text.char_to_byte(self.cursor) - self.text.line_to_byte(row),
-        );
+        let new_end_byte = start_byte + text.len();
+        let edit = tree_sitter::InputEdit {
+            start_byte,
+            old_end_byte,
+            new_end_byte,
+            start_position,
+            old_end_position,
+            new_end_position: tree_sitter::Point::new(
+                row,
+                new_end_byte - self.text.line_to_byte(row),
+            ),
+        };
         self.change_bytes += text.len();
         self.changes.push_back(TextChange {
             revision: self.revision,
-            range: start..self.last_change.unwrap().1,
+            range,
             text: text.into(),
             ranges,
             syntax: edit,

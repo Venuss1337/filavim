@@ -18,10 +18,15 @@ pub fn mock_executable(directory: &std::path::Path) -> std::path::PathBuf {
     }
     #[cfg(not(feature = "test-tools"))]
     {
-        let executable = directory.join(if cfg!(windows) { "mock.exe" } else { "mock" });
+        let executable = if cfg!(windows) { "mock.exe" } else { "mock" };
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_lsp.rs");
+        // A relative output keeps verbatim Windows temp paths out of MinGW's linker arguments.
         let output = std::process::Command::new("rustc")
-            .args(["--edition=2024", "tests/fixtures/mock_lsp.rs", "-o"])
-            .arg(&executable)
+            .current_dir(directory)
+            .arg("--edition=2024")
+            .arg(source)
+            .args(["-o", executable])
             .output()
             .expect("rustc is required for the mock LSP fixture");
         assert!(
@@ -29,6 +34,6 @@ pub fn mock_executable(directory: &std::path::Path) -> std::path::PathBuf {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        executable
+        directory.join(executable)
     }
 }

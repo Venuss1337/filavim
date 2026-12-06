@@ -193,6 +193,7 @@ pub fn offset(text: &Rope, p: Position, encoding: Encoding) -> Result<usize> {
         .context("LSP position splits a code point or exceeds line")
 }
 
+/// Convert edits against one snapshot into disjoint scalar ranges, rightmost first.
 pub fn ranges(
     text: &Rope,
     edits: &[TextEdit],
@@ -201,18 +202,19 @@ pub fn ranges(
     let mut result = edits
         .iter()
         .map(|e| {
-            let a = offset(text, e.range.start, encoding)?;
-            let b = offset(text, e.range.end, encoding)?;
-            if a > b {
+            let start = offset(text, e.range.start, encoding)?;
+            let end = offset(text, e.range.end, encoding)?;
+            if start > end {
                 bail!("Reversed text edit")
             };
-            Ok((a..b, e.new_text.clone()))
+            Ok((start..end, e.new_text.clone()))
         })
         .collect::<Result<Vec<_>>>()?;
     result.sort_by_key(|(r, _)| (r.start, r.end));
 
     for pair in result.windows(2) {
-        if pair[0].0.end > pair[1].0.start || pair[0].0.start == pair[1].0.start {
+        let (previous, next) = (&pair[0].0, &pair[1].0);
+        if previous.end > next.start || previous.start == next.start {
             bail!("Overlapping/ambiguous LSP edits")
         }
     }
@@ -982,7 +984,7 @@ fn serve(
 struct DocumentSync {
     encoding: Encoding,
     incremental: bool,
-    documents: BTreeMap<String, (u64, Rope)>,
+    documents: BTreeMap<String, Snapshot>,
 }
 
 impl DocumentSync {
@@ -1024,7 +1026,7 @@ fn write_document(
         && sync
             .documents
             .get(&uri)
-            .is_some_and(|(old, _)| *old >= version)
+            .is_some_and(|sent| sent.revision >= version)
     {
         return Ok(());
     }
@@ -1039,7 +1041,10 @@ fn write_document(
     } else {
         let incremental = changes.filter(|(base, edits)| {
             sync.incremental
-                && sync.documents.get(&uri).is_some_and(|(old, _)| old == base)
+                && sync
+                    .documents
+                    .get(&uri)
+                    .is_some_and(|sent| sent.revision == *base)
                 && edits.last().is_some_and(|e| e.revision == version)
         });
         let content = if let Some((_, edits)) = incremental {
@@ -1056,11 +1061,11 @@ fn write_document(
             let mut change = json!({"text":text.to_string()});
 
             if sync.incremental
-                && let Some((_, before)) = sync.documents.get(&uri)
+                && let Some(sent) = sync.documents.get(&uri)
             {
                 change["range"] = json!(selection_range(
-                    before,
-                    0..before.len_chars(),
+                    &sent.text,
+                    0..sent.text.len_chars(),
                     sync.encoding
                 ));
             }
@@ -1080,7 +1085,13 @@ fn write_document(
     )?;
     #[cfg(feature = "perf")]
     crate::perf::trace("lsp_sync_written", format!("{uri}@{version}"));
-    sync.documents.insert(uri, (version, text));
+    sync.documents.insert(
+        uri,
+        Snapshot {
+            revision: version,
+            text,
+        },
+    );
 
     Ok(())
 }
@@ -1295,7 +1306,13 @@ mod performance_tests {
             let mut sync = DocumentSync {
                 incremental: true,
                 encoding,
-                documents: BTreeMap::from([("file:///test.rs".into(), (0, original.clone()))]),
+                documents: BTreeMap::from([(
+                    "file:///test.rs".into(),
+                    Snapshot {
+                        revision: 0,
+                        text: original.clone(),
+                    },
+                )]),
             };
             let mut wire = Vec::new();
             write_document(&mut wire, update(&b, 0), &mut sync).unwrap();
@@ -1402,7 +1419,13 @@ mod performance_tests {
                 let mut sync = DocumentSync {
                     incremental,
                     encoding: Encoding::Utf16,
-                    documents: BTreeMap::from([("file:///test.rs".into(), (0, before.clone()))]),
+                    documents: BTreeMap::from([(
+                        "file:///test.rs".into(),
+                        Snapshot {
+                            revision: 0,
+                            text: before.clone(),
+                        },
+                    )]),
                 };
                 let mut wire = Vec::new();
                 write_document(&mut wire, update(&buffer, 0), &mut sync).unwrap();

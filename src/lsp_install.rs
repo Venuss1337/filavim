@@ -63,7 +63,7 @@ fn verify(path: &Path, digest: &str) -> Result<()> {
     Ok(())
 }
 
-fn relative(path: &Path) -> Result<()> {
+fn validate_archive_path(path: &Path) -> Result<()> {
     ensure!(
         path.components().all(|c| matches!(
             c,
@@ -96,7 +96,7 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
             ensure!(count <= MAX_ENTRIES, "Too many archive entries");
             let mut member = archive.by_index(index)?;
             let path = member.enclosed_name().context("Archive path traversal")?;
-            relative(&path)?;
+            validate_archive_path(&path)?;
             ensure!(
                 member.unix_mode().is_none_or(|m| m & 0o170000 != 0o120000),
                 "Archive symlink rejected"
@@ -133,7 +133,7 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
             count += 1;
             ensure!(count <= MAX_ENTRIES, "Too many archive entries");
             let path = entry.path()?.into_owned();
-            relative(&path)?;
+            validate_archive_path(&path)?;
             let kind = entry.header().entry_type();
             // Official Node archives contain npm convenience symlinks. Explicit
             // node/npm-cli launches need none of them; never materialize links.
@@ -282,13 +282,13 @@ fn compatible(node: &Path, cancel: &AtomicBool) -> bool {
     let mut probe = command(node, &["--version".into()]);
     probe.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
     run(probe, cancel, 5).is_ok_and(|s| {
-        let v: Vec<_> = s
+        let components: Vec<_> = s
             .trim()
             .trim_start_matches('v')
             .split('.')
             .filter_map(|p| p.parse::<u32>().ok())
             .collect();
-        v.len() == 3 && (v[0] > 22 || v[0] == 22 && (v[1], v[2]) >= (22, 2))
+        matches!(components.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (22, 22, 2))
     })
 }
 

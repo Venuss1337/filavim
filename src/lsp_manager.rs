@@ -72,24 +72,24 @@ pub struct Store {
 
 impl Store {
     pub fn preferences(&self, workspace: &Path) -> Preferences {
-        let mut p = self.global.clone();
+        let mut effective = self.global.clone();
 
         if let Some(local) = self.workspaces.get(&crate::paths::path_key(workspace)) {
             for id in &local.enabled {
-                p.disabled.remove(id);
+                effective.disabled.remove(id);
             }
-            p.enabled.extend(local.enabled.clone());
-            p.disabled.extend(local.disabled.clone());
-            p.primary.extend(local.primary.clone());
-            p.custom.extend(local.custom.clone());
-            p.settings.extend(local.settings.clone());
-            p.dismissed.extend(local.dismissed.clone());
+            effective.enabled.extend(local.enabled.clone());
+            effective.disabled.extend(local.disabled.clone());
+            effective.primary.extend(local.primary.clone());
+            effective.custom.extend(local.custom.clone());
+            effective.settings.extend(local.settings.clone());
+            effective.dismissed.extend(local.dismissed.clone());
             if local.all_disabled.is_some() {
-                p.all_disabled = local.all_disabled;
+                effective.all_disabled = local.all_disabled;
             }
         }
 
-        p
+        effective
     }
 }
 
@@ -119,7 +119,9 @@ impl Status {
                 .available
                 .as_ref()
                 .zip(self.version.as_ref())
-                .is_some_and(|(a, b)| a.trim_start_matches('v') != b.trim_start_matches('v'))
+                .is_some_and(|(available, installed)| {
+                    available.trim_start_matches('v') != installed.trim_start_matches('v')
+                })
     }
 }
 
@@ -847,7 +849,7 @@ fn detect_version(
     Ok(run(c, cancel, 5)?.trim().chars().take(200).collect())
 }
 
-fn safe_directory(data: &Path, id: &str, dir: &Path) -> Result<()> {
+fn verify_owned_generation(data: &Path, id: &str, dir: &Path) -> Result<()> {
     ensure!(lsp_catalog::entry(id).is_some(), "Unknown managed tool");
     let packages = data.join("packages").join(id).canonicalize()?;
     let path = dir.canonicalize()?;
@@ -1217,7 +1219,7 @@ fn resolve(
         }
 
         if let Some(i) = store.installed.get(entry.id) {
-            safe_directory(data, entry.id, &i.directory)?;
+            verify_owned_generation(data, entry.id, &i.directory)?;
             validate_launch(&i.launch)?;
             return Ok((i.launch.clone(), i.version.clone(), LaunchOrigin::Managed));
         }
@@ -1486,7 +1488,7 @@ fn untrusted_status(entry: &Entry, data: &Path, store: &Store) -> Status {
         return Status::default();
     };
 
-    let valid = safe_directory(data, entry.id, &installation.directory)
+    let valid = verify_owned_generation(data, entry.id, &installation.directory)
         .and_then(|()| validate_launch(&installation.launch));
     Status {
         launch: valid.is_ok().then(|| installation.launch.clone()),
@@ -1642,7 +1644,7 @@ fn execute(
     report: &impl Fn(&str),
 ) -> Result<Snapshot> {
     let updates = matches!(operation, Operation::CheckUpdates);
-    let _lock = if !matches!(operation, Operation::Refresh) {
+    let _manager_lock = if !matches!(operation, Operation::Refresh) {
         std::fs::create_dir_all(data)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -1678,7 +1680,7 @@ fn execute(
                         continue;
                     }
 
-                    safe_directory(data, id, &installation.directory)?;
+                    verify_owned_generation(data, id, &installation.directory)?;
                     installation.launch.command = node.clone();
                     probe(
                         lsp_catalog::entry(id).unwrap(),
@@ -1734,7 +1736,7 @@ fn execute(
                 .get(&id)
                 .cloned()
                 .context("No previous managed installation")?;
-            safe_directory(data, &id, &previous.directory)?;
+            verify_owned_generation(data, &id, &previous.directory)?;
             validate_launch(&previous.launch)?;
             report("Checking the previous version in an empty temporary workspace");
             probe(entry, &previous.launch, cancel)?;
@@ -1752,7 +1754,7 @@ fn execute(
                 .get(&id)
                 .context("Only Filavim-owned installations can be removed")?;
             if i.directory.exists() {
-                safe_directory(data, &id, &i.directory)?;
+                verify_owned_generation(data, &id, &i.directory)?;
             }
             store.installed.remove(&id);
             store.previous.remove(&id);
@@ -2676,11 +2678,11 @@ mod tests {
         let owned = temp.path().join("packages/ruff/generation-test");
         std::fs::create_dir_all(&owned).unwrap();
         std::fs::write(owned.join(".filavim-owned"), "ruff").unwrap();
-        assert!(safe_directory(temp.path(), "ruff", &owned).is_ok());
-        assert!(safe_directory(temp.path(), "basedpyright", &owned).is_err());
-        assert!(safe_directory(temp.path(), "ruff", temp.path()).is_err());
+        assert!(verify_owned_generation(temp.path(), "ruff", &owned).is_ok());
+        assert!(verify_owned_generation(temp.path(), "basedpyright", &owned).is_err());
+        assert!(verify_owned_generation(temp.path(), "ruff", temp.path()).is_err());
         std::fs::write(owned.join(".filavim-owned"), "external").unwrap();
-        assert!(safe_directory(temp.path(), "ruff", &owned).is_err());
+        assert!(verify_owned_generation(temp.path(), "ruff", &owned).is_err());
     }
 
     #[test]

@@ -214,6 +214,22 @@ impl EditorView {
                 indentation,
                 ..
             }) => {
+                if disk_state == crate::files::DiskState::Missing
+                    && self
+                        .destination
+                        .take_if(|target| {
+                            crate::paths::path_key(&target.path) == crate::paths::path_key(&path)
+                        })
+                        .is_some()
+                {
+                    self.model.editor.notify(
+                        format!("Navigation path is unavailable: {}", path.display()),
+                        true,
+                    );
+                    self.reconcile_editor_state(cx);
+                    return;
+                }
+
                 self.record_recent(
                     crate::gui::project_state::RecentKind::File,
                     path.clone(),

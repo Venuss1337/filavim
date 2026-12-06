@@ -176,47 +176,46 @@ impl EditorView {
     }
 
     pub(super) fn open_recent(&mut self, kind: RecentKind, path: PathBuf, cx: &mut Context<Self>) {
-        match kind {
-            RecentKind::File => self.request(
-                Request::Open {
-                    path,
-                    revision: self.model.editor.buffer.revision,
-                },
-                cx,
-            ),
-            RecentKind::Project => {
-                if self.workspace_file_busy() || self.services.workspace_active() {
-                    self.model
-                        .editor
-                        .notify("Wait for the current file operation", true);
-                    return;
-                }
-                self.prompt = true;
-                let task = cx.background_executor().spawn(async move {
-                    let resolved = crate::files::resolve_path(&path)?;
-                    anyhow::ensure!(
-                        resolved.is_dir(),
-                        "Project is unavailable: {}",
-                        resolved.display()
-                    );
-                    Ok::<_, anyhow::Error>(resolved)
-                });
-                cx.spawn(async move |view, cx| {
-                    let result = task.await;
-                    let _ = view.update(cx, |v, cx| {
-                        v.prompt = false;
-                        match result {
-                            Ok(root) => v.open_project(root, cx),
-                            Err(error) => {
-                                v.model.editor.notify(error.to_string(), true);
-                                v.reconcile_editor_state(cx);
-                            }
-                        }
-                    });
-                })
-                .detach();
-            }
+        if self.workspace_file_busy() || self.services.workspace_active() {
+            self.model
+                .editor
+                .notify("Wait for the current file operation", true);
+            return;
         }
+
+        self.prompt = true;
+        let task = cx.background_executor().spawn(async move {
+            let resolved = crate::files::resolve_path(&path)?;
+            anyhow::ensure!(
+                kind.available(&resolved),
+                "Recent path is unavailable: {}",
+                resolved.display()
+            );
+            Ok::<_, anyhow::Error>(resolved)
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |v, cx| {
+                v.prompt = false;
+                match result {
+                    Ok(path) => match kind {
+                        RecentKind::File => v.request(
+                            Request::Open {
+                                path,
+                                revision: v.model.editor.buffer.revision,
+                            },
+                            cx,
+                        ),
+                        RecentKind::Project => v.open_project(path, cx),
+                    },
+                    Err(error) => {
+                        v.model.editor.notify(error.to_string(), true);
+                        v.reconcile_editor_state(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {

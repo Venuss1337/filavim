@@ -20,6 +20,7 @@ pub enum Moon {
     HighlightHigh,
 }
 
+/// Entries follow the discriminant order of `Moon` for direct role lookup.
 pub const MOON: [(&str, u32); 15] = [
     ("base", 0x232136),
     ("surface", 0x2a273f),

@@ -50,6 +50,7 @@ pub struct Theme {
     operator: Hsla,
     statement: Hsla,
     preprocessor: Hsla,
+    // Indexed by the protocol's one-based CompletionItemKind number.
     kinds: [Hsla; 26],
     modes: [Hsla; 4],
 }
@@ -109,7 +110,7 @@ impl Theme {
                 name == crate::appearance::ThemeName::Cyberdream
             });
         let palette = Cyber::variant(options.variant);
-        let mut t = if cyber {
+        let mut theme = if cyber {
             Self {
                 base: color(palette.bg),
                 surface: color(palette.bg_alt),
@@ -235,24 +236,24 @@ impl Theme {
                 (24, palette.magenta),
                 (25, palette.pink),
             ] {
-                t.kinds[kind] = color(value);
+                theme.kinds[kind] = color(value);
             }
         }
 
         if options.transparent {
             // The root wallpaper already supplies the shared readability tint.
-            t.chrome = t.chrome.opacity(0.);
-            t.active_tab = t.active_tab.opacity(0.45);
-            t.editor = t.base.opacity(options.surfaces.editor_opacity);
-            t.overlay = t.overlay.opacity(options.surfaces.popup_opacity);
-            t.popup_selection = t.popup_selection.opacity(0.35);
-            t.sidebar = t.sidebar.opacity(options.surfaces.sidebar_opacity);
+            theme.chrome = theme.chrome.opacity(0.);
+            theme.active_tab = theme.active_tab.opacity(0.45);
+            theme.editor = theme.base.opacity(options.surfaces.editor_opacity);
+            theme.overlay = theme.overlay.opacity(options.surfaces.popup_opacity);
+            theme.popup_selection = theme.popup_selection.opacity(0.35);
+            theme.sidebar = theme.sidebar.opacity(options.surfaces.sidebar_opacity);
             // Keep large chrome quieter, but never fade its text or children.
-            t.surface = t.surface.opacity(options.surfaces.popup_opacity);
-            t.active_line = t.active_line.opacity(0.35);
+            theme.surface = theme.surface.opacity(options.surfaces.popup_opacity);
+            theme.active_line = theme.active_line.opacity(0.35);
         }
 
-        t
+        theme
     }
 }
 

@@ -13,19 +13,22 @@ use std::{
 
 pub fn decode(path: &Path) -> anyhow::Result<Arc<RenderImage>> {
     use anyhow::{Context, ensure};
-    const MAX_FILE: u64 = 64 * 1024 * 1024;
+    const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_PIXELS: u64 = 32 * 1024 * 1024;
     let file =
         std::fs::File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(
-        metadata.is_file() && metadata.len() <= MAX_FILE,
+        metadata.is_file() && metadata.len() <= MAX_FILE_BYTES,
         "Wallpaper must be a regular file no larger than 64 MiB"
     );
 
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_FILE, "Wallpaper exceeds 64 MiB");
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_FILE_BYTES,
+        "Wallpaper exceeds 64 MiB"
+    );
 
     let header = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
     let format = header.format().context("Unrecognized wallpaper image")?;

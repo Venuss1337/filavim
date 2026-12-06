@@ -5,14 +5,17 @@
 //! response preparation shares a keyed worker. Document/revision/request identity
 //! is checked before publication; completion additionally owns a reusable typing
 //! session in [`super::completion`]. GPUI drawing stays in the native view.
+mod analysis;
 mod responses;
+
+pub use analysis::{Diagnostic, DiagnosticReport, SyntaxSnapshot};
+use analysis::{DiagnosticStore, DocumentSyntax};
 
 use super::{completion::apply_completion, documents::Documents};
 use crate::{
     background::{self, KeyedWorker},
     buffer::Buffer,
     lsp::{self, Encoding},
-    syntax::{self, Highlight, SyntaxService},
 };
 use responses::{Job, Prepared, clean, completion_row, prepare};
 use serde_json::{Value, json};
@@ -69,13 +72,6 @@ impl Kind {
 }
 
 #[derive(Clone)]
-pub struct Diagnostic {
-    pub range: lsp_types::Range,
-    pub severity: u32,
-    pub message: String,
-}
-
-#[derive(Clone)]
 pub enum Choice {
     Text,
     Signature(Vec<std::ops::Range<usize>>),
@@ -120,21 +116,9 @@ struct SyncedDocument {
     revision: u64,
 }
 
-struct SyntaxRequest {
-    revision: u64,
-    generation: u64,
-    path: Option<PathBuf>,
-}
-
 struct ServerPoll {
     changed: bool,
     retry_completion: bool,
-}
-
-pub(super) struct CurrentDiagnostics<'a> {
-    pub server: &'a str,
-    pub encoding: Encoding,
-    pub items: &'a [Diagnostic],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -316,19 +300,14 @@ pub struct Services {
     paused: BTreeSet<String>,
     retiring: BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 
-    syntax: Option<SyntaxService>,
-    /// Document ID maps to the parsed revision and its UTF-8 byte spans.
-    pub syntax_spans: BTreeMap<u64, (u64, Vec<Highlight>)>,
-    syntax_sent: BTreeMap<u64, SyntaxRequest>,
+    syntax: DocumentSyntax,
 
     servers: BTreeMap<String, Server>,
     retired_servers: Vec<lsp::Client>,
     pending: BTreeMap<u64, Pending>,
     preparation: Option<KeyedWorker<String, Job, Prepared>>,
 
-    diagnostic_epochs: BTreeMap<u64, u64>,
-    /// (Server instance, document ID) maps to the revision, wire encoding and sorted diagnostics.
-    pub diagnostics: BTreeMap<(String, u64), (u64, Encoding, Vec<Diagnostic>)>,
+    diagnostics: DiagnosticStore,
 
     pub panel: Option<Panel>,
     pub signature: Option<Panel>,
@@ -367,15 +346,12 @@ impl Services {
             paused: BTreeSet::new(),
             retiring: BTreeMap::new(),
             root,
-            syntax: None,
-            syntax_spans: BTreeMap::new(),
-            syntax_sent: BTreeMap::new(),
+            syntax: Default::default(),
             servers: BTreeMap::new(),
             retired_servers: Vec::new(),
             pending: BTreeMap::new(),
             preparation: None,
-            diagnostic_epochs: BTreeMap::new(),
-            diagnostics: BTreeMap::new(),
+            diagnostics: Default::default(),
             panel: None,
             serial: 0,
             first_server_index: 0,
@@ -410,45 +386,6 @@ impl Services {
         }
         self.notifications
             .push_back(super::toast::Notification::new(category, title, message));
-    }
-
-    fn schedule_syntax(&mut self, editor: &crate::editor::Editor) {
-        let id = editor.document_id;
-        let buffer = &editor.buffer;
-
-        if !editor.config.syntax || buffer.text.len_bytes() > editor.config.syntax_max_bytes {
-            self.syntax_spans.remove(&id);
-            self.syntax_sent.remove(&id);
-            return;
-        }
-
-        let previous = self.syntax_sent.get(&id);
-
-        if previous.is_some_and(|request| {
-            request.revision == buffer.revision && request.path == buffer.path
-        }) {
-            return;
-        }
-
-        let changes = previous
-            .and_then(|request| buffer.changes_since(request.revision))
-            .unwrap_or_default();
-        let syntax = self.syntax.get_or_insert_with(SyntaxService::new);
-        let generation = syntax.request_changes(
-            id,
-            buffer.revision,
-            buffer.text.clone(),
-            buffer.path.as_deref(),
-            changes,
-        );
-        self.syntax_sent.insert(
-            id,
-            SyntaxRequest {
-                revision: buffer.revision,
-                generation,
-                path: buffer.path.clone(),
-            },
-        );
     }
 
     fn reconcile_language_ui(&mut self, docs: &Documents) {
@@ -545,27 +482,15 @@ impl Services {
         }
 
         let live: BTreeSet<_> = docs.order.iter().copied().collect();
-        self.syntax_spans.retain(|id, _| live.contains(id));
-        self.syntax_sent.retain(|id, _| live.contains(id));
-        self.diagnostic_epochs.retain(|id, _| live.contains(id));
-        let closed: Vec<_> = self
-            .diagnostics
-            .keys()
-            .filter(|(_, id)| !live.contains(id))
-            .cloned()
-            .collect();
-
-        for key in closed {
-            if let Some(old) = self.diagnostics.remove(&key) {
-                self.retire(old);
-            }
+        self.syntax.retain_documents(&live);
+        for report in self.diagnostics.remove_closed(&live) {
+            self.preparation
+                .get_or_insert_with(|| KeyedWorker::new(prepare))
+                .retire(report);
         }
-
-        if let Some(s) = &self.syntax {
-            s.retain_documents(&live);
-        }
+        self.syntax.retain_worker_documents(&live);
         let e = &docs.editor;
-        self.schedule_syntax(e);
+        self.syntax.schedule(e);
         self.reconcile_language_ui(docs);
 
         for server in self.servers.values_mut() {
@@ -1279,7 +1204,7 @@ impl Services {
         }
 
         let mut changed = self.poll_manager(docs);
-        changed |= self.poll_syntax(docs);
+        changed |= self.syntax.poll(docs, &mut self.epoch);
         let transport = self.poll_language_servers(docs);
         changed |= transport.changed;
         changed |= self.publish_prepared(docs);
@@ -1370,33 +1295,6 @@ impl Services {
             self.update(docs);
             if manager_was_busy && !self.manager.busy && self.manager.snapshot.trusted {
                 self.automatic_completion(docs);
-            }
-        }
-
-        changed
-    }
-
-    fn poll_syntax(&mut self, docs: &Documents) -> bool {
-        let mut changed = false;
-
-        if let Some(syntax) = &self.syntax {
-            for result in syntax.results.try_iter().take(16) {
-                if self
-                    .syntax_sent
-                    .get(&result.document)
-                    .is_some_and(|request| {
-                        request.revision == result.revision
-                            && request.generation == result.generation
-                    })
-                    && docs
-                        .get(result.document)
-                        .is_some_and(|e| e.buffer.revision == result.revision)
-                {
-                    self.syntax_spans
-                        .insert(result.document, (result.revision, result.highlights));
-                    self.epoch += 1;
-                    changed = true;
-                }
             }
         }
 
@@ -1503,7 +1401,7 @@ impl Services {
                         });
                     }
 
-                    self.diagnostics.retain(|(server, _), _| server != &key);
+                    self.diagnostics.remove_server(&key);
                     self.pending.retain(|_, p| p.server != key);
                     if let Some(session) = &mut self.completion {
                         session.sources.remove(&key);
@@ -1628,33 +1526,10 @@ impl Services {
                         self.automatic_completion(docs);
                     }
                 }
-                lsp::Event::Notification { method, mut params }
+                lsp::Event::Notification { method, params }
                     if method == "textDocument/publishDiagnostics" =>
                 {
-                    let uri = params["uri"].as_str().unwrap_or("");
-                    let s = &self.servers[&key];
-
-                    if let Some((&document, synced)) = s
-                        .documents
-                        .iter()
-                        .find(|(_, synced)| same_document_uri(&synced.uri, uri))
-                        && params["version"]
-                            .as_u64()
-                            .is_none_or(|v| v == synced.revision)
-                    {
-                        self.submit(
-                            format!("d:{key}:{document}"),
-                            Job::Diagnostics {
-                                epoch: self.diagnostic_epochs.get(&document).copied().unwrap_or(0),
-                                owner: Some(s.started),
-                                server: key.clone(),
-                                document,
-                                revision: synced.revision,
-                                encoding: s.encoding,
-                                value: params["diagnostics"].take(),
-                            },
-                        );
-                    }
+                    self.receive_diagnostics(&key, params);
                 }
                 lsp::Event::Reply { id, result, error } => {
                     if let Some(p) = self.pending.get(&id).cloned() {
@@ -1838,44 +1713,11 @@ impl Services {
                     changed = true;
                 }
                 Prepared::Diagnostics {
-                    epoch,
-                    owner,
-                    server,
-                    document,
-                    revision,
-                    encoding,
+                    publication,
                     items,
                     truncated,
                 } => {
-                    if epoch == self.diagnostic_epochs.get(&document).copied().unwrap_or(0)
-                        && owner.is_none_or(|owner| {
-                            self.servers
-                                .get(&server)
-                                .is_some_and(|s| s.started == owner && !s.stopped)
-                        })
-                        && docs
-                            .get(document)
-                            .is_some_and(|e| e.buffer.revision == revision)
-                    {
-                        if let Some(old) = self
-                            .diagnostics
-                            .insert((server, document), (revision, encoding, items))
-                        {
-                            self.retire(old);
-                        }
-
-                        if truncated {
-                            self.notification(
-                                super::toast::Category::Warning,
-                                "Diagnostics",
-                                "Diagnostics limited to 50,000 entries",
-                            );
-                        }
-
-                        changed = true;
-                    } else {
-                        self.retire(items);
-                    }
+                    changed |= self.publish_diagnostics(docs, publication, items, truncated);
                 }
                 Prepared::Panel(p, mut rows) => {
                     if p.kind == Kind::Execute {
@@ -2041,22 +1883,6 @@ impl Services {
         changed
     }
 
-    pub fn highlights(
-        &self,
-        e: &crate::editor::Editor,
-        range: std::ops::Range<usize>,
-    ) -> Vec<Highlight> {
-        let Some((rev, spans)) = self.syntax_spans.get(&e.document_id) else {
-            return Vec::new();
-        };
-
-        let Some(changes) = e.buffer.changes_since(*rev) else {
-            return Vec::new();
-        };
-
-        syntax::project_highlights(spans, &changes, range)
-    }
-
     pub fn commit_character(&mut self, docs: &mut Documents, c: char) -> bool {
         if self.needs_resolve() {
             return false;
@@ -2100,23 +1926,6 @@ impl Services {
         }
 
         true
-    }
-
-    pub fn pairing_token(&self, docs: &Documents) -> Option<syntax::Token> {
-        let e = &docs.editor;
-        let (revision, spans) = self.syntax_spans.get(&docs.id())?;
-        if *revision != e.buffer.revision {
-            return None;
-        }
-
-        let at = e.buffer.text.char_to_byte(e.buffer.cursor);
-        let end = spans.partition_point(|h| h.range.start < at);
-        spans[..end]
-            .iter()
-            .rev()
-            .take(8)
-            .find(|h| h.range.start < at && at < h.range.end)
-            .map(|h| h.token)
     }
 
     pub fn typed_trigger(&mut self, docs: &Documents, c: char) {
@@ -2557,12 +2366,9 @@ impl Services {
         }));
 
         for id in &affected {
-            *self.diagnostic_epochs.entry(*id).or_default() += 1;
-            self.syntax_sent.remove(id);
-            self.syntax_spans.remove(id);
+            self.syntax.invalidate(*id);
         }
-
-        self.diagnostics.retain(|(_, id), _| !affected.contains(id));
+        self.diagnostics.invalidate(&affected);
 
         for server in self.servers.values_mut() {
             for id in &affected {
@@ -2764,103 +2570,6 @@ impl Services {
         }
     }
 
-    pub(super) fn current_diagnostics(
-        &self,
-        document: u64,
-        revision: u64,
-    ) -> impl Iterator<Item = CurrentDiagnostics<'_>> {
-        self.diagnostics.iter().filter_map(
-            move |((server, id), (reported_revision, encoding, items))| {
-                (*id == document && *reported_revision == revision).then_some(CurrentDiagnostics {
-                    server,
-                    encoding: *encoding,
-                    items,
-                })
-            },
-        )
-    }
-
-    pub fn navigate_diagnostic(&mut self, docs: &mut Documents, backwards: bool) {
-        let text = &docs.editor.buffer.text;
-        let mut positions: Vec<_> = self
-            .current_diagnostics(docs.id(), docs.editor.buffer.revision)
-            .flat_map(|report| {
-                report.items.iter().filter_map(move |diagnostic| {
-                    lsp::offset(text, diagnostic.range.start, report.encoding).ok()
-                })
-            })
-            .collect();
-        positions.sort_unstable();
-        positions.dedup();
-        let cursor = docs.editor.buffer.cursor;
-        let position = if backwards {
-            positions
-                .iter()
-                .rev()
-                .find(|&&p| p < cursor)
-                .or(positions.last())
-        } else {
-            positions
-                .iter()
-                .find(|&&p| p > cursor)
-                .or(positions.first())
-        };
-
-        if let Some(&position) = position {
-            docs.editor.buffer.cursor = position;
-            docs.editor.buffer.snap_cursor();
-            self.diagnostics_at(docs);
-        } else {
-            self.message = Some("No current diagnostics in this document".into());
-        }
-    }
-
-    pub fn diagnostics_at(&mut self, docs: &Documents) {
-        let row = docs.editor.buffer.row() as u32;
-        let mut rows = Vec::new();
-
-        for report in self.current_diagnostics(docs.id(), docs.editor.buffer.revision) {
-            let server = report.server;
-            for d in report
-                .items
-                .iter()
-                .filter(|d| d.range.start.line <= row && d.range.end.line >= row)
-                .take(100)
-            {
-                let severity = match d.severity {
-                    1 => "Error",
-                    2 => "Warning",
-                    3 => "Information",
-                    _ => "Hint",
-                };
-                rows.push(Row {
-                    label: format!(
-                        "[{severity}] {}\n{} · {}:{}",
-                        d.message,
-                        server,
-                        d.range.start.line + 1,
-                        d.range.start.character + 1
-                    ),
-                    detail: String::new(),
-                    choice: Choice::Text,
-                });
-            }
-        }
-
-        if rows.is_empty() {
-            rows.push(Row {
-                label: "No diagnostics on this line".into(),
-                detail: String::new(),
-                choice: Choice::Text,
-            });
-        }
-
-        self.show(docs, "Diagnostics", rows);
-        if let Some(p) = &mut self.panel {
-            p.presentation = super::popup::Presentation::Information;
-        }
-    }
-
     pub fn saved(&mut self, docs: &Documents, document: u64) {
         self.update(docs);
         let Some(editor) = docs.get(document) else {
@@ -2914,35 +2623,6 @@ impl Services {
         });
     }
 
-    pub fn show_diagnostics(&mut self, docs: &Documents) {
-        let rows = self
-            .current_diagnostics(docs.id(), docs.editor.buffer.revision)
-            .flat_map(|report| {
-                report.items.iter().take(2000).map(move |d| Row {
-                    label: format!(
-                        "{}:{} [{}] {}",
-                        d.range.start.line + 1,
-                        d.range.start.character + 1,
-                        report.server,
-                        d.message
-                    ),
-                    detail: String::new(),
-                    choice: docs
-                        .editor
-                        .buffer
-                        .path
-                        .clone()
-                        .map_or(Choice::Text, |path| Choice::Location {
-                            path,
-                            position: d.range.start,
-                            encoding: report.encoding,
-                        }),
-                })
-            })
-            .collect();
-        self.show(docs, "Diagnostics", rows);
-    }
-
     fn stop_instance(&mut self, key: &str) {
         if self
             .signature
@@ -2961,7 +2641,7 @@ impl Services {
                 .insert(key.into(), server.client.stopped.clone());
             self.retired_servers.push(server.client);
             self.pending.retain(|_, p| p.server != key);
-            self.diagnostics.retain(|(s, _), _| s != key);
+            self.diagnostics.remove_server(key);
 
             if self
                 .panel
@@ -3057,10 +2737,7 @@ impl Services {
 
         self.pending.clear();
         self.accept_when_ready = None;
-        let old = std::mem::take(&mut self.diagnostics);
-        if !old.is_empty() {
-            self.retire(old);
-        }
+        self.diagnostics.retire_reports(&mut self.preparation);
         self.panel = None;
         if let Some(w) = &mut self.preparation {
             w.cancel_all();

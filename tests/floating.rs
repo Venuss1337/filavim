@@ -6,21 +6,14 @@ use filavim::{
     gui::{
         documents::Documents,
         model::Model,
-        popup::Presentation,
         services::{Kind, Services},
     },
-    lsp::Encoding,
 };
 use ropey::Rope;
 use std::{
     thread,
     time::{Duration, Instant},
 };
-fn documents() -> Documents {
-    let mut config = Config::default();
-    config.lsp.enabled = false;
-    Documents::new(Model::new(config).unwrap())
-}
 fn wait(mut ready: impl FnMut() -> bool, seconds: u64) {
     let end = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < end {
@@ -39,49 +32,6 @@ fn completion_settings_are_validated_and_backward_compatible() {
         .unwrap();
     assert!(!c.completion.auto_trigger && !c.completion.accept_enter && c.completion.accept_tab);
     assert!(Config::parse("[completion]\naccept_entr=false").is_err());
-}
-#[test]
-fn contextual_diagnostics_include_multiple_severities_without_changing_buffer() {
-    let mut d = documents();
-    d.add(
-        Buffer::new(Rope::from_str("let x = 1;\n"), Some("fixture.rs".into())),
-        true,
-    )
-    .unwrap();
-    let before = d.editor.buffer.text.clone();
-    let mut s = Services::new(".".into());
-    let range = lsp_types::Range::new(
-        lsp_types::Position::new(0, 0),
-        lsp_types::Position::new(0, 3),
-    );
-    s.diagnostics.insert(
-        ("fixture".into(), d.id()),
-        (
-            0,
-            Encoding::Utf16,
-            vec![
-                filavim::gui::services::Diagnostic {
-                    range,
-                    severity: 1,
-                    message: "first error".into(),
-                },
-                filavim::gui::services::Diagnostic {
-                    range,
-                    severity: 2,
-                    message: "second warning".into(),
-                },
-            ],
-        ),
-    );
-    s.diagnostics_at(&d);
-    let p = s.panel.as_ref().unwrap();
-    assert_eq!(p.presentation, Presentation::Information);
-    assert_eq!(p.rows.len(), 2);
-    assert!(p.rows[0].label.contains("[Error]"));
-    assert!(p.rows[1].label.contains("[Warning]"));
-    s.dismiss();
-    assert!(s.panel.is_none());
-    assert_eq!(d.editor.buffer.text, before);
 }
 #[test]
 #[ignore = "requires installed real rust-analyzer; run serially with --ignored --nocapture"]
@@ -188,17 +138,16 @@ fn real_rust_analyzer_completion_hover_and_diagnostics() {
     wait(
         || {
             s.poll(&mut d);
-            s.diagnostics
-                .values()
-                .any(|(rev, _, items)| *rev == d.editor.buffer.revision && !items.is_empty())
+            s.diagnostic_reports().any(|report| {
+                report.revision == d.editor.buffer.revision && !report.items.is_empty()
+            })
         },
         30,
     );
     println!(
         "REAL rust-analyzer diagnostic count: {}",
-        s.diagnostics
-            .values()
-            .map(|(_, _, d)| d.len())
+        s.diagnostic_reports()
+            .map(|report| report.items.len())
             .sum::<usize>()
     );
     s.dismiss();

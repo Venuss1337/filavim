@@ -450,8 +450,8 @@ impl EditorView {
                     anyhow::ensure!(!self.popup_bounds.is_empty(), "real hover did not prepaint");
                 }
 
-                if !self.services.diagnostics.values().any(|(rev, _, items)| {
-                    *rev == self.model.editor.buffer.revision && !items.is_empty()
+                if !self.services.diagnostic_reports().any(|report| {
+                    report.revision == self.model.editor.buffer.revision && !report.items.is_empty()
                 }) {
                     let text = self.model.editor.buffer.text.to_string();
 

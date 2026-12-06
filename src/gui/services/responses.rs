@@ -1,4 +1,5 @@
 //! Decode bounded LSP payloads on the keyed worker. Publication and freshness checks run on the editor thread.
+use super::analysis::DiagnosticPublication;
 use super::{
     Choice, Diagnostic, Encoding, FileNotifications, Kind, Pending, Row, WorkspaceContext,
     background, lsp,
@@ -10,12 +11,7 @@ const MAX_ITEMS_PER_COMPLETION_RESPONSE: usize = 20_000;
 
 pub(super) enum Job {
     Diagnostics {
-        epoch: u64,
-        owner: Option<std::time::Instant>,
-        server: String,
-        document: u64,
-        revision: u64,
-        encoding: Encoding,
+        publication: DiagnosticPublication,
         value: Value,
     },
     Reply {
@@ -35,12 +31,7 @@ pub(super) enum Prepared {
         Vec<FileNotifications>,
     ),
     Diagnostics {
-        epoch: u64,
-        owner: Option<std::time::Instant>,
-        server: String,
-        document: u64,
-        revision: u64,
-        encoding: Encoding,
+        publication: DiagnosticPublication,
         items: Vec<Diagnostic>,
         truncated: bool,
     },
@@ -272,15 +263,7 @@ fn symbol_rows(value: &Value, encoding: Encoding, rows: &mut Vec<Row>, depth: us
 
 pub(super) fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
     match job {
-        Job::Diagnostics {
-            epoch,
-            owner,
-            server,
-            document,
-            revision,
-            encoding,
-            value,
-        } => {
+        Job::Diagnostics { publication, value } => {
             let source = value.as_array();
             let truncated = source.is_some_and(|items| items.len() > MAX_DIAGNOSTICS_PER_RESPONSE);
             let mut items = Vec::new();
@@ -305,12 +288,7 @@ pub(super) fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
 
             items.sort_by_key(|d| (d.range.start.line, d.range.start.character));
             Prepared::Diagnostics {
-                epoch,
-                owner,
-                server,
-                document,
-                revision,
-                encoding,
+                publication,
                 items,
                 truncated,
             }

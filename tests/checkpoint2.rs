@@ -143,16 +143,18 @@ fn syntax_hidden_replacement_and_idle_do_not_accept_stale_results() {
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
         s.poll(&mut d);
-        if s.syntax_spans
-            .get(&id)
-            .is_some_and(|(rev, _)| *rev == d.editor.buffer.revision)
+        if s.syntax_snapshot(id)
+            .is_some_and(|snapshot| snapshot.revision == d.editor.buffer.revision)
         {
             break;
         }
         thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(s.syntax_spans[&id].0, d.editor.buffer.revision);
-    assert!(!s.syntax_spans[&id].1.is_empty());
+    assert_eq!(
+        s.syntax_snapshot(id).unwrap().revision,
+        d.editor.buffer.revision
+    );
+    assert!(!s.syntax_snapshot(id).unwrap().highlights.is_empty());
     let revision = d.editor.buffer.revision;
     d.reload(
         id,
@@ -161,7 +163,7 @@ fn syntax_hidden_replacement_and_idle_do_not_accept_stale_results() {
     )
     .unwrap();
     s.update(&d);
-    assert!(!s.syntax_spans.contains_key(&id));
+    assert!(s.syntax_snapshot(id).is_none());
     for _ in 0..10 {
         s.poll(&mut d);
     }
@@ -215,7 +217,8 @@ fn native_lsp_mock_diagnostics_completion_and_stale_response() {
     s.update(&d);
     until(|| {
         s.poll(&mut d);
-        s.diagnostics.len() == 2 && s.diagnostics.values().all(|(_, _, items)| items.len() == 1)
+        s.diagnostic_reports().count() == 2
+            && s.diagnostic_reports().all(|report| report.items.len() == 1)
     });
     d.editor.buffer.cursor = 1;
     s.request(&d, Kind::Completion, None);

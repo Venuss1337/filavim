@@ -29,6 +29,7 @@ pub enum Job {
     Search {
         options: crate::search::Options,
         backwards: bool,
+        /// Replacement text and whether to replace all matches.
         replacement: Option<(String, bool)>,
         text: Rope,
         query: String,
@@ -141,8 +142,10 @@ impl Job {
             } => {
                 let path = files::resolve_path(&path)?;
 
-                for other in protected {
-                    if files::resolve_path(&other).is_ok_and(|p| p == path) {
+                for open_document_path in protected {
+                    if files::resolve_path(&open_document_path)
+                        .is_ok_and(|resolved| resolved == path)
+                    {
                         anyhow::bail!("Save As destination belongs to another open document");
                     }
                 }

@@ -85,7 +85,7 @@ fn save_impl(
     // On Windows this denies ordinary write handles during final verification
     // and replacement, but permits deletion so our atomic rename can succeed.
     // A path replacement by another process can still race; this is not CAS.
-    let _guard = if expected.is_some() {
+    let _destination_write_guard = if expected.is_some() {
         save_guard(path)?
     } else {
         None
@@ -197,12 +197,12 @@ pub(crate) fn disk_state_cancellable(path: &Path, cancel: impl Fn() -> bool) -> 
         if cancel() {
             bail!("Operation cancelled");
         }
-        let n = file.read(&mut bytes)?;
-        if n == 0 {
+        let bytes_read = file.read(&mut bytes)?;
+        if bytes_read == 0 {
             break;
         }
 
-        hash.update(&bytes[..n]);
+        hash.update(&bytes[..bytes_read]);
     }
 
     let after = file.metadata()?;
@@ -323,10 +323,10 @@ pub(crate) fn file_identity(file: &File) -> Result<Option<[u64; 2]>> {
         return Err(std::io::Error::last_os_error().into());
     }
 
-    Ok(Some([
-        u64::from(information.dwVolumeSerialNumber),
-        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
-    ]))
+    let volume = u64::from(information.dwVolumeSerialNumber);
+    let file_index =
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+    Ok(Some([volume, file_index]))
 }
 
 #[cfg(unix)]

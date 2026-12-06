@@ -140,7 +140,46 @@ mod platform {
             if error.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(());
             }
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() == Some(libc::EPERM) && self.group_has_only_exited_members() {
+                return Ok(());
+            }
             Err(error)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn group_has_only_exited_members(&self) -> bool {
+            // Darwin skips zombies when signaling a process group. A group
+            // containing only the unreaped leader can therefore report EPERM.
+            // Check membership and exit state before distinguishing that from
+            // a real permission failure. Keep the leader unreaped throughout.
+            let mut members = [0; 64];
+            // SAFETY: libproc receives a writable PID array and its byte size.
+            let count = unsafe {
+                libc::proc_listpgrppids(
+                    self.0,
+                    members.as_mut_ptr().cast(),
+                    size_of_val(&members) as libc::c_int,
+                )
+            };
+            if count <= 0 || count as usize >= members.len() {
+                return false;
+            }
+            members[..count as usize].iter().all(|&pid| {
+                // SAFETY: the initialized buffer matches PROC_PIDT_SHORTBSDINFO.
+                let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+                let size = size_of_val(&info) as libc::c_int;
+                let copied = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDT_SHORTBSDINFO,
+                        1,
+                        (&raw mut info).cast(),
+                        size,
+                    )
+                };
+                copied == size && info.pbsi_pgid == self.0 as u32 && info.pbsi_status == libc::SZOMB
+            })
         }
 
         pub(super) fn confirm_termination(&self) -> io::Result<()> {

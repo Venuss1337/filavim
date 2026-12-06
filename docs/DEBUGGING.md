@@ -29,6 +29,23 @@ run `cargo test --locked --no-default-features --features test-tools,diagnostics
 Follow dispatch and publication in [requests.rs](../src/gui/services/requests.rs)
 and prefix compatibility in [completion.rs](../src/gui/completion.rs).
 
+## Managed tool failures
+
+Read the operation status in `:LspManager` first. For an install or rollback,
+distinguish executable validation, initialization, shutdown acknowledgment, and
+process cleanup. For a tool that started before the failure, inspect server
+stderr through the existing manager controls. Probe failures retain the previous
+receipts. Compare `state.json` before and after a failed operation in an isolated
+`FILAVIM_LSP_HOME`, including `managed_node` and both package receipt sets.
+Cleanup skips leased generations. The process fixture
+`transport_releases_inherited_pipes_and_descendants_after_server_exit` checks
+that a descendant retaining the server's old pipes also loses its connection.
+
+For code actions, compare the selected range and current diagnostics revision.
+When a server returns a command, compare its ID with `executeCommandProvider`
+from the same server instance. A command in an action can be absent from that
+list, as with Pyright's stub-generation action.
+
 ## Files, workers and rendering
 
 | Symptom | First observation and next check |

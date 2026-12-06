@@ -12,10 +12,11 @@ cargo test --release --locked --no-default-features --lib language_intelligence_
 cargo test --release --locked --no-default-features --lib completion_filter_latency -- --ignored --nocapture --test-threads=1
 ```
 
-The acceptance fixture checks real installation, default activation, completion
-acceptance, revision-current diagnostics, supported definition navigation and
-shutdown. It retries navigation during upstream indexing/content-modified replies.
-It does not establish all real-server formatting, rename or refactoring behavior.
+The acceptance fixture checks real installation, activation, completion,
+revision-current diagnostics, advertised navigation and editing, and Stop/restart
+through editor services. It also checks selected real code actions, interrupted
+staging and Node repair, and runtime cleanup after lease release. It retries
+navigation during upstream indexing/content-modified replies.
 Local downloader fixtures use a test-only loopback policy; production only accepts
 the curated HTTPS origins. No OS desktop is controlled by these tests.
 

@@ -5,7 +5,7 @@ impl EditorView {
     pub(super) fn dismiss_popup(&mut self) {
         self.popup.documentation_only = false;
         self.services.dismiss();
-        self.popup.popup_bounds.clear();
+        self.popup.bounds.clear();
     }
 
     pub(super) fn accept_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -584,7 +584,7 @@ impl EditorView {
             width: f32::from(viewport.width),
             height: f32::from(viewport.height),
         };
-        self.popup.popup_bounds.clear();
+        self.popup.bounds.clear();
 
         if let Some(confirmation) = &self.confirmation {
             let backdrop = self.confirmation_overlay(confirmation, viewport, full, cx);
@@ -729,9 +729,7 @@ impl EditorView {
         let area = placement.menu;
         let origin = point(px(area.x), px(area.y));
         let dimensions = size(px(area.width), px(area.height));
-        self.popup
-            .popup_bounds
-            .push(Bounds::new(origin, dimensions));
+        self.popup.bounds.push(Bounds::new(origin, dimensions));
         let body = if information {
             div()
                 .id("popup-content")
@@ -841,9 +839,7 @@ impl EditorView {
         if let (Some(detail), Some(area)) = (detail, placement.documentation) {
             let origin = point(px(area.x), px(area.y));
             let dimensions = size(px(area.width), px(area.height));
-            self.popup
-                .popup_bounds
-                .push(Bounds::new(origin, dimensions));
+            self.popup.bounds.push(Bounds::new(origin, dimensions));
             draws.push((
                 crate::gui::floating::frame(self.theme, "completion-documentation", font_size)
                     .w(dimensions.width)
@@ -883,9 +879,7 @@ impl EditorView {
             ) {
                 let origin = point(px(area.x), px(area.y));
                 let dimensions = size(px(area.width), px(area.height));
-                self.popup
-                    .popup_bounds
-                    .push(Bounds::new(origin, dimensions));
+                self.popup.bounds.push(Bounds::new(origin, dimensions));
                 let rows = signature.rows.iter().take(2).map(|row| {
                     let text = match &row.choice {
                         crate::gui::services::Choice::Signature(active) => {
@@ -921,15 +915,15 @@ impl EditorView {
 }
 
 pub(super) struct PopupPresentation {
-    pub(super) popup_scroll: ScrollHandle,
-    pub(super) documentation_scroll: ScrollHandle,
+    popup_scroll: ScrollHandle,
+    documentation_scroll: ScrollHandle,
     pub(super) documentation_only: bool,
-    pub(super) popup_bounds: Vec<Bounds<Pixels>>,
-    pub(super) popup_request: Option<u64>,
+    pub(super) bounds: Vec<Bounds<Pixels>>,
+    popup_request: Option<u64>,
     #[cfg(feature = "perf")]
-    pub(super) popup_is_completion: bool,
-    pub(super) workspace_scroll: UniformListScrollHandle,
-    pub(super) popup_list_scroll: UniformListScrollHandle,
+    popup_is_completion: bool,
+    workspace_scroll: UniformListScrollHandle,
+    popup_list_scroll: UniformListScrollHandle,
 }
 
 impl PopupPresentation {
@@ -938,7 +932,7 @@ impl PopupPresentation {
             popup_scroll: ScrollHandle::new(),
             documentation_scroll: ScrollHandle::new(),
             documentation_only: false,
-            popup_bounds: Vec::new(),
+            bounds: Vec::new(),
             popup_request: None,
             #[cfg(feature = "perf")]
             popup_is_completion: false,
@@ -946,6 +940,7 @@ impl PopupPresentation {
             popup_list_scroll: UniformListScrollHandle::new(),
         }
     }
+
     fn unmount(&mut self) {
         self.popup_request = None;
         #[cfg(feature = "perf")]
@@ -954,6 +949,7 @@ impl PopupPresentation {
             self.popup_is_completion = false;
         }
     }
+
     fn present(&mut self, panel: &crate::gui::services::Panel) {
         if self.popup_request != Some(panel.request) {
             self.popup_request = Some(panel.request);

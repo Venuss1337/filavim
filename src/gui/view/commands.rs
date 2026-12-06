@@ -370,8 +370,7 @@ impl EditorView {
                             .update(cx, |toasts, cx| toasts.configure(&config, cx));
 
                         if appearance {
-                            v.viewport.cache = None;
-                            v.command_line = None;
+                            v.viewport.invalidate_appearance();
                             v.wallpaper.update(cx, |wallpaper, cx| {
                                 wallpaper.configure(&config, v.theme, false, cx)
                             });

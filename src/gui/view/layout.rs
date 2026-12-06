@@ -2,6 +2,48 @@
 use super::*;
 
 impl EditorView {
+    fn explorer_sidebar(&self, sidebar_width: f32, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.explorer.visible {
+            let count = self.explorer.rows.len();
+            let entity = cx.entity();
+
+            Some(
+                div()
+                    .w(px(sidebar_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(self.theme.sidebar)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .py(px(8.))
+                            .text_color(self.theme.secondary)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(self.explorer.root.file_name().map_or_else(
+                                || "Project".into(),
+                                |n| n.to_string_lossy().into_owned(),
+                            )),
+                    )
+                    .child(
+                        uniform_list("explorer", count, move |range, _, cx| {
+                            entity.update(cx, |v, cx| {
+                                range.map(|index| v.explorer_row(index, cx)).collect()
+                            })
+                        })
+                        .track_scroll(self.explorer_scroll.clone())
+                        .flex_1(),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        }
+    }
+
     fn explorer_row(&self, index: usize, cx: &Context<Self>) -> AnyElement {
         let row = &self.explorer.rows[index];
         let marker = match (row.entry.directory, row.expanded) {
@@ -251,45 +293,7 @@ impl Render for EditorView {
         let command_pre = cx.entity();
         let command_paint = cx.entity();
         let title_height = self.line_height();
-        let explorer = if self.explorer.visible {
-            let count = self.explorer.rows.len();
-            let entity = cx.entity();
-
-            Some(
-                div()
-                    .w(px(sidebar_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(self.theme.sidebar)
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(12.))
-                            .py(px(8.))
-                            .text_color(self.theme.secondary)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(self.explorer.root.file_name().map_or_else(
-                                || "Project".into(),
-                                |n| n.to_string_lossy().into_owned(),
-                            )),
-                    )
-                    .child(
-                        uniform_list("explorer", count, move |range, _, cx| {
-                            entity.update(cx, |v, cx| {
-                                range.map(|index| v.explorer_row(index, cx)).collect()
-                            })
-                        })
-                        .track_scroll(self.explorer_scroll.clone())
-                        .flex_1(),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
+        let explorer = self.explorer_sidebar(sidebar_width, cx);
 
         let editor = &self.model.editor;
         let path = editor
@@ -370,11 +374,7 @@ impl Render for EditorView {
                 cx.listener(|v, event: &MouseDownEvent, _, cx| {
                     if v.confirmation.is_none()
                         && v.services.panel.is_some()
-                        && !v
-                            .popup
-                            .popup_bounds
-                            .iter()
-                            .any(|b| b.contains(&event.position))
+                        && !v.popup.bounds.iter().any(|b| b.contains(&event.position))
                     {
                         v.dismiss_popup();
                         cx.notify();

@@ -27,7 +27,18 @@ pub(super) struct Cache {
     search: String,
 }
 
-pub(super) struct CommandLine {
+impl Cache {
+    fn matches_content(&self, editor: &crate::editor::Editor, epoch: u64, columns: usize) -> bool {
+        self.document == editor.document_id
+            && self.epoch == epoch
+            && self.revision == editor.buffer.revision
+            && self.left == editor.left
+            && self.columns == columns
+            && self.search == editor.last_search
+    }
+}
+
+struct CommandLine {
     line: ShapedLine,
     font_size: f32,
     color: Hsla,
@@ -37,16 +48,7 @@ pub(super) struct CommandLine {
 
 impl EditorView {
     pub(super) fn char_at(&self, position: Point<Pixels>) -> Option<usize> {
-        let bounds = self.viewport.bounds?;
-        if !bounds.contains(&position) {
-            return None;
-        }
-
-        let row = ((position.y - bounds.top()) / px(self.line_height())).floor() as usize;
-        let row = self.viewport.cache.as_ref()?.lines.get(row)?;
-        let byte = row.shape.closest_index_for_x(position.x - row.origin.x);
-
-        Some(row.source.char_for_byte(byte))
+        self.viewport.char_at(position, self.line_height())
     }
 
     pub(super) fn prepare(
@@ -163,12 +165,12 @@ impl EditorView {
             self.theme.secondary
         };
 
-        if self.command_line.as_ref().is_none_or(|c| {
+        if self.viewport.command_line.as_ref().is_none_or(|c| {
             c.line.text.as_ref() != text.as_str()
                 || c.font_size != editor.config.font_size
                 || c.color != color
         }) {
-            self.command_line = Some(CommandLine {
+            self.viewport.command_line = Some(CommandLine {
                 line: shape(window, &text, editor.config.font_size, color),
                 font_size: editor.config.font_size,
                 color,
@@ -177,7 +179,7 @@ impl EditorView {
             });
         }
 
-        let Some(line) = &mut self.command_line else {
+        let Some(line) = &mut self.viewport.command_line else {
             return;
         };
 
@@ -222,7 +224,7 @@ impl EditorView {
     }
 
     pub(super) fn paint_command(&self, window: &mut Window, cx: &mut App) {
-        if let Some(line) = &self.command_line {
+        if let Some(line) = &self.viewport.command_line {
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: line.bounds,
@@ -529,6 +531,7 @@ fn shape(window: &Window, text: &str, font_size: f32, color: Hsla) -> ShapedLine
 }
 
 pub(super) struct TextViewport {
+    command_line: Option<CommandLine>,
     pub(super) bounds: Option<Bounds<Pixels>>,
     pub(super) cell: Pixels,
     pub(super) gutter: f32,
@@ -539,8 +542,27 @@ pub(super) struct TextViewport {
 }
 
 impl TextViewport {
+    pub(super) fn invalidate_appearance(&mut self) {
+        self.cache = None;
+        self.command_line = None;
+    }
+
+    fn char_at(&self, position: Point<Pixels>, line_height: f32) -> Option<usize> {
+        let bounds = self.bounds?;
+        if !bounds.contains(&position) {
+            return None;
+        }
+
+        let row = ((position.y - bounds.top()) / px(line_height)).floor() as usize;
+        let row = self.cache.as_ref()?.lines.get(row)?;
+        let byte = row.shape.closest_index_for_x(position.x - row.origin.x);
+
+        Some(row.source.char_for_byte(byte))
+    }
+
     pub(super) fn new() -> Self {
         Self {
+            command_line: None,
             bounds: None,
             cell: px(10.),
             gutter: GUTTER,
@@ -601,14 +623,10 @@ impl TextViewport {
         }
 
         // Vertical scrolling can reuse overlapping rows if their contents and widths still match.
-        let reusable_rows = self.cache.as_ref().is_some_and(|cache| {
-            cache.document == editor.document_id
-                && cache.epoch == services.epoch
-                && cache.revision == editor.buffer.revision
-                && cache.left == editor.left
-                && cache.columns == columns
-                && cache.search == editor.last_search
-        });
+        let reusable_rows = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches_content(editor, services.epoch, columns));
         let same_viewport = reusable_rows
             && self
                 .cache
@@ -722,7 +740,7 @@ impl TextViewport {
 impl EditorView {
     pub(super) fn platform_range_bounds(&self, r: Range<usize>) -> Option<Bounds<Pixels>> {
         if self.model.editor.mode == Mode::Command {
-            let line = self.command_line.as_ref()?;
+            let line = self.viewport.command_line.as_ref()?;
             // The shaped command line starts with a one-byte prompt (colon or slash).
             let byte = 1 + self
                 .model

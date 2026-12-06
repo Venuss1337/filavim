@@ -75,6 +75,20 @@ shutdown even after ordinary events have been rejected.
 Document tabs, Git status and LSP preferences use `paths::path_key` for lexical
 lookup. File identity and write-conflict checks belong to `files.rs`.
 
+## Native editor maintenance map
+
+The native view uses one GPUI entity for input, worker callbacks and layout.
+Its [coordinator](../src/gui/view.rs) owns the wake subscription and orders search,
+recovery, deferred navigation, service updates and completion after editor changes.
+
+| Follow an interaction | Implementation |
+|---|---|
+| A key or platform text event arrives | [interaction.rs](../src/gui/view/interaction.rs) checks workspace restrictions, manager, prompt and confirmation before popup routing. Search shortcuts, marked text and snippet navigation have explicit places in that order. Committed and marked text reach the per-document Model through separate platform callbacks. |
+| A command schedules a file change | [commands.rs](../src/gui/view/commands.rs) dispatches application commands. [files.rs](../src/gui/view/files.rs) prepares the job, applies its result, and carries close or quit intent through conflict and recovery decisions. |
+| A popup changes selection | [overlays.rs](../src/gui/view/overlays.rs) owns mounted request identity, scroll handles and hit bounds. Services owns the selected row and resolves or accepts it. Mouse callbacks carry the request ID captured by their row. |
+| Scrolling, cursor placement or IME geometry looks wrong | [rendering.rs](../src/gui/view/rendering.rs) owns shaped rows and the content compatibility check. Prepaint positions reused rows before deriving the cursor target. Platform ranges and pointer hit tests use those same shaped lines. |
+| Change window chrome or layout | [layout.rs](../src/gui/view/layout.rs) composes the title bar, document tabs, explorer, canvases and status area. The cursor entity remains a sibling of the cached editor content. |
+
 ## Input, coordinates and rendering
 
 Key events enter `EditorView::key`, pass popup/focus routing, then the active

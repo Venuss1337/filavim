@@ -4,31 +4,32 @@
 //! `prepare` caches visible shaped rows and `paint` draws the editor. Worker wakes
 //! are coalesced through a bounded async channel. Cursor animation is a sibling
 //! entity, not another editing authority or a reason to reshape document text.
+mod commands;
+mod files;
+mod interaction;
+mod layout;
+mod overlays;
+mod rendering;
+mod smoke;
+
 #[cfg(all(test, feature = "gpui-tests"))]
 #[path = "integration_tests.rs"]
 mod integration_tests;
 #[path = "manager_view.rs"]
 mod manager_ui;
-use rendering::{CommandLine, TextViewport};
-mod files;
-mod layout;
-mod rendering;
 #[path = "search_refresh.rs"]
 mod search_refresh;
-use files::FileLifecycle;
-mod overlays;
-use overlays::PopupPresentation;
-mod commands;
-mod interaction;
-mod smoke;
 
 use super::{FONT_FAMILY, input, io, model::Model, theme::Theme, viewport::VisibleLine};
 use crate::{
     editor::{Mode, Request},
     input::Action,
 };
+use files::FileLifecycle;
 use gpui::{prelude::*, *};
 use manager_ui::ManagerUi;
+use overlays::PopupPresentation;
+use rendering::TextViewport;
 use std::{ops::Range, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +84,6 @@ pub struct EditorView {
     wallpaper: Entity<super::wallpaper::Wallpaper>,
 
     viewport: TextViewport,
-    command_line: Option<CommandLine>,
 
     files: FileLifecycle,
     prompt: bool,
@@ -174,7 +174,6 @@ impl EditorView {
             wallpaper,
             focus,
             viewport: TextViewport::new(),
-            command_line: None,
             files: Default::default(),
             prompt: false,
             dragging: false,

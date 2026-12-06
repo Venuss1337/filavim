@@ -224,12 +224,12 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.popup_frames > 0 && !self.popup.popup_bounds.is_empty(),
+            self.popup_frames > 0 && !self.popup.bounds.is_empty(),
             "floating popup was not prepainted"
         );
         let viewport = window.viewport_size();
 
-        for bounds in &self.popup.popup_bounds {
+        for bounds in &self.popup.bounds {
             anyhow::ensure!(
                 bounds.left() >= px(0.)
                     && bounds.right() <= viewport.width
@@ -293,7 +293,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.popup.popup_bounds.is_empty(),
+            !self.popup.bounds.is_empty(),
             "contextual information popup did not prepaint"
         );
         self.dismiss_popup();
@@ -379,7 +379,7 @@ impl EditorView {
             }
             2 => {
                 anyhow::ensure!(
-                    !self.popup.popup_bounds.is_empty(),
+                    !self.popup.bounds.is_empty(),
                     "real completion dropdown did not prepaint"
                 );
                 window.resize(size(px(620.), px(380.)));
@@ -392,7 +392,7 @@ impl EditorView {
                 }
 
                 anyhow::ensure!(
-                    self.popup.documentation_only && !self.popup.popup_bounds.is_empty(),
+                    self.popup.documentation_only && !self.popup.bounds.is_empty(),
                     "completion documentation did not prepaint"
                 );
                 anyhow::ensure!(
@@ -449,10 +449,7 @@ impl EditorView {
                     .to_string()
                     .contains("_wrong = (")
                 {
-                    anyhow::ensure!(
-                        !self.popup.popup_bounds.is_empty(),
-                        "real hover did not prepaint"
-                    );
+                    anyhow::ensure!(!self.popup.bounds.is_empty(), "real hover did not prepaint");
                 }
 
                 if !self.services.diagnostic_reports().any(|report| {
@@ -484,7 +481,7 @@ impl EditorView {
             }
             6 => {
                 anyhow::ensure!(
-                    !self.popup.popup_bounds.is_empty()
+                    !self.popup.bounds.is_empty()
                         && self
                             .services
                             .panel
@@ -499,7 +496,7 @@ impl EditorView {
             }
             7 => {
                 anyhow::ensure!(
-                    !self.popup.popup_bounds.is_empty(),
+                    !self.popup.bounds.is_empty(),
                     "floating command picker missing"
                 );
                 let before = self.model.editor.buffer.text.clone();

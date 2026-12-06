@@ -16,8 +16,11 @@ declarations to determine whether a source file is active in this frontend.
 - `src/buffer.rs`, `editor.rs`, `input.rs`, `pairs.rs`: authoritative text/history,
   modal actions, keymaps and user-typing pairing; do not duplicate these in GPUI.
 - `src/gui/model.rs`, `documents.rs`: per-document input/IME state and tab ownership.
-- `src/gui/view.rs`: input routing, commands, effect dispatch, viewport/layout glue.
-  `src/gui/view/smoke.rs` contains the explicit native smoke scenarios.
+- `src/gui/view.rs` coordinates native editor updates. Under `src/gui/view/`,
+  `interaction.rs` routes keys, pointer and IME events, `commands.rs` dispatches
+  commands, and `files.rs` owns file and shutdown lifecycles. `rendering.rs`,
+  `overlays.rs` and `layout.rs` own shaping, popup presentation and window
+  composition. `smoke.rs` exercises the native window.
 - `src/gui/services.rs` orders editor updates and worker wakes. Its `services/` modules own server synchronization, request tracking, response decoding, document analysis and workspace approval. `src/gui/completion.rs` owns reusable typing sessions and edit rebasing.
 - `src/gui/toast.rs`, `toast_view.rs`: notification lifetimes and independent native
   overlay. Keep application notices separate from Editor's command-feedback channel.

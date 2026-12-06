@@ -97,6 +97,7 @@ impl EditorView {
     ) -> anyhow::Result<()> {
         let e = &self.model.editor;
         let row = self
+            .viewport
             .cache
             .as_ref()
             .and_then(|c| c.lines.iter().find(|r| r.source.row == e.buffer.row()))
@@ -109,6 +110,7 @@ impl EditorView {
             .shape
             .x_for_index(row.source.byte_for_char(e.buffer.cursor));
         let bounds = self
+            .viewport
             .bounds
             .ok_or_else(|| anyhow::anyhow!("missing viewport geometry"))?;
         anyhow::ensure!(
@@ -120,13 +122,13 @@ impl EditorView {
             .ok_or_else(|| anyhow::anyhow!("hit test failed"))?;
         anyhow::ensure!(at == e.buffer.cursor, "hit test / shaped cursor mismatch");
         let top = self.model.editor.top;
-        let before = self.shaped_rows;
-        let reused = self.reused_rows;
-        self.follow_cursor = false;
+        let before = self.viewport.shaped_rows;
+        let reused = self.viewport.reused_rows;
+        self.viewport.follow_cursor = false;
         self.model.editor.top = top + 1;
         self.prepare(bounds, window, cx);
         anyhow::ensure!(
-            self.shaped_rows - before <= 1 && self.reused_rows > reused,
+            self.viewport.shaped_rows - before <= 1 && self.viewport.reused_rows > reused,
             "scroll failed to reuse viewport shapes"
         );
         self.model.editor.top = top;
@@ -556,12 +558,12 @@ impl EditorView {
             self.model.editor.document_id,
             self.model.editor.buffer.text.len_chars(),
             self.model.editor.buffer.text.len_lines(),
-            self.cache.as_ref().map_or(0, |c| c.lines.len()),
+            self.viewport.cache.as_ref().map_or(0, |c| c.lines.len()),
             self.busy,
             self.model.editor.error,
             self.model.editor.message,
-            self.shaped_rows,
-            self.reused_rows,
+            self.viewport.shaped_rows,
+            self.viewport.reused_rows,
             self.cursor.read(cx).frames,
             self.cursor.read(cx).active()
         )

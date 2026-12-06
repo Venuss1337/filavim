@@ -114,15 +114,15 @@ fn gpui_resize_selection_geometry_and_idle_layout_reuse(cx: &mut TestAppContext)
     cx.simulate_resize(size(px(640.), px(420.)));
     cx.run_until_parked();
     let before = view.read_with(cx, |v, _| {
-        let cache = v.cache.as_ref().unwrap();
+        let cache = v.viewport.cache.as_ref().unwrap();
         assert!(cache.lines.len() < 50);
-        v.shaped_rows
+        v.viewport.shaped_rows
     });
     view.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
         assert_eq!(
-            v.shaped_rows, before,
+            v.viewport.shaped_rows, before,
             "unchanged frame must reuse viewport shapes"
         )
     });
@@ -162,7 +162,7 @@ fn gpui_async_toast_preserves_focus_commands_and_editor_cache(cx: &mut TestAppCo
     });
     cx.run_until_parked();
     let editor = host.read_with(cx, |h, _| h.editor.clone());
-    let shaped = editor.read_with(cx, |v, _| v.shaped_rows);
+    let shaped = editor.read_with(cx, |v, _| v.viewport.shaped_rows);
     assert!(
         shaped > 0,
         "exercise the editor viewport rather than the dashboard"
@@ -192,7 +192,7 @@ fn gpui_async_toast_preserves_focus_commands_and_editor_cache(cx: &mut TestAppCo
     editor.read_with(cx, |v, app| {
         assert_eq!(v.toasts.read(app).manager.entries.len(), 1);
         assert_eq!(
-            v.shaped_rows, shaped,
+            v.viewport.shaped_rows, shaped,
             "toast frames must not reshape editor text"
         );
         assert_eq!(v.model.editor.message, "Previous command result");

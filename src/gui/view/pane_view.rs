@@ -12,7 +12,7 @@ impl EditorView {
             && !self.files.quitting
     }
 
-    fn activate_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) -> bool {
+    pub(super) fn activate_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) -> bool {
         if pane == self.model.panes.active() {
             return true;
         }
@@ -43,6 +43,7 @@ impl EditorView {
             self.parked_viewports.insert(old, outgoing);
         }
         self.reconcile_editor_state(cx);
+        self.viewport.follow_cursor = false;
     }
 
     pub(super) fn pane_action(&mut self, action: Action, cx: &mut Context<Self>) {

@@ -193,30 +193,9 @@ impl EditorView {
             "ShrinkPane" => self.pane_action(Action::ShrinkSplit, cx),
             "ClosePane" => self.pane_action(Action::CloseView, cx),
             "OnlyPane" => self.keep_active_pane(cx),
-            "Buffers" => {
-                let rows = self
-                    .model
-                    .order
-                    .iter()
-                    .map(|id| {
-                        let e = self.model.get(*id).unwrap();
-                        crate::gui::services::Row {
-                            label: format!(
-                                "{}{}",
-                                e.buffer
-                                    .path
-                                    .as_ref()
-                                    .map_or_else(|| "Untitled".into(), |p| p.display().to_string()),
-                                if e.buffer.dirty() { " [+]" } else { "" }
-                            ),
-                            detail: String::new(),
-                            choice: crate::gui::services::Choice::Buffer(*id),
-                        }
-                    })
-                    .collect();
-
-                self.services.show(&self.model, "Buffers", rows);
-            }
+            "Buffers" => self.buffer_picker(arg.to_owned(), cx),
+            "SearchResults" => self.reopen_search_results(cx),
+            "JumpBack" | "JumpForward" => self.jump_history(name == "JumpBack", cx),
             "Commands" => {
                 let rows = [
                     "OpenProject",
@@ -239,6 +218,13 @@ impl EditorView {
                     "ClosePane",
                     "OnlyPane",
                     "Files",
+                    "Grep",
+                    "SearchResults",
+                    "JumpBack",
+                    "JumpForward",
+                    "ProjectReplace",
+                    "ProjectReplaceRegex",
+                    "ReplacementPreview",
                     "Diagnostics",
                     "DiagnosticNext",
                     "DiagnosticPrevious",
@@ -270,6 +256,15 @@ impl EditorView {
                 .collect();
                 self.services.show(&self.model, "Commands", rows);
             }
+            "ProjectReplace" | "ProjectReplaceRegex" => {
+                self.prompt_replacement(arg, name == "ProjectReplaceRegex", cx);
+                return;
+            }
+            "ReplaceWith" => {
+                self.scan_replacement(arg.into(), cx);
+                return;
+            }
+            "ReplacementPreview" => self.show_replacements(cx),
             "Files" | "Grep" => {
                 self.project_search(arg.to_owned(), name == "Grep", cx);
                 return;
@@ -446,74 +441,6 @@ impl EditorView {
                 }
 
                 v.reconcile_editor_state(cx);
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn project_search(&mut self, query: String, grep: bool, cx: &mut Context<Self>) {
-        if self.tool_busy {
-            return;
-        }
-
-        let Some(index) = self.explorer.index.clone() else {
-            self.model.editor.notify(
-                "Open a project and wait for its index before :Files or :Grep",
-                true,
-            );
-            return;
-        };
-
-        let config = self.model.editor.config.navigation.clone();
-        let document = self.model.id();
-        let revision = self.model.editor.buffer.revision;
-        self.tool_busy = true;
-        let task = cx.background_executor().spawn(async move {
-            if grep {
-                crate::navigation::grep(&index, &query, &config, || false)
-            } else {
-                crate::navigation::SearchResults {
-                    matches: crate::navigation::rank(
-                        &index.files,
-                        &query,
-                        config.max_results,
-                        || false,
-                    ),
-                    message: String::new(),
-                }
-            }
-        });
-
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |v, cx| {
-                v.tool_busy = false;
-                if v.model.id() != document || v.model.editor.buffer.revision != revision {
-                    return;
-                }
-
-                let rows = result
-                    .matches
-                    .into_iter()
-                    .filter_map(|m| {
-                        m.item.path().map(|path| crate::gui::services::Row {
-                            label: format!("{} {}", m.item.label, m.item.detail),
-                            detail: String::new(),
-                            choice: crate::gui::services::Choice::Location {
-                                path: path.to_path_buf(),
-                                position: lsp_types::Position::new(
-                                    m.item.line as u32,
-                                    m.item.column as u32,
-                                ),
-                                encoding: crate::lsp::Encoding::Utf32,
-                            },
-                        })
-                    })
-                    .collect();
-                v.services
-                    .show(&v.model, if grep { "Project grep" } else { "Files" }, rows);
-                v.model.editor.notify(result.message, false);
-                cx.notify();
             });
         })
         .detach();

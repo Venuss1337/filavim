@@ -43,6 +43,8 @@ pub enum Choice {
         path: PathBuf,
     },
     Command(String),
+    Replacement(usize),
+    ApplyReplacements,
     Location {
         path: PathBuf,
         position: lsp_types::Position,

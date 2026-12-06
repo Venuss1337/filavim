@@ -716,6 +716,126 @@ fn workspace_fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[gpui::test]
+fn gpui_picker_opens_another_pane_and_preserves_navigation_history(cx: &mut TestAppContext) {
+    let (temp, source) = workspace_fixture();
+    let target = source.with_file_name("target.rs");
+    std::fs::write(&target, "fn target() {}").unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let (view, cx) = fixture(cx, "abc", source.to_str());
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.explorer.index =
+            Some(crate::navigation::build_index(root, &Default::default(), || false).into());
+    });
+
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    command(cx, "Files target");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&target));
+        assert_eq!(v.model.panes.documents().count(), 2);
+    });
+
+    command(cx, "JumpBack");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&source))
+    });
+    command(cx, "JumpForward");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&target))
+    });
+    command(cx, "SearchResults");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.services.panel.as_ref().unwrap().rows[0]
+                .label
+                .contains("target.rs")
+        )
+    });
+}
+
+#[gpui::test]
+fn gpui_project_replacement_uses_dirty_buffers_and_rejects_stale_disk(cx: &mut TestAppContext) {
+    let (temp, open) = workspace_fixture();
+    let closed = open.with_file_name("closed.txt");
+    std::fs::write(&open, "α=1\r\n").unwrap();
+    std::fs::write(&closed, "β=2\nβ=3\n").unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let (view, cx) = fixture(cx, "α=1\r\n", open.to_str());
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.explorer.index =
+            Some(crate::navigation::build_index(root, &Default::default(), || false).into());
+        v.model.editor.buffer.disk_state = Some(crate::files::disk_state(&open).unwrap());
+        v.model.editor.buffer.replace(2..3, "9");
+    });
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    let preview = |cx: &mut VisualTestContext| {
+        command(cx, r"ProjectReplaceRegex (\p{L})=(\d)");
+        cx.simulate_input("$2:$1");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let panel = v.services.panel.as_ref().unwrap();
+            assert_eq!(panel.rows.len(), 4);
+            assert!(panel.rows.iter().any(|row| row.detail.contains("9:α")));
+        });
+    };
+
+    preview(cx);
+    std::fs::write(&closed, "external").unwrap();
+    cx.simulate_keystrokes("enter");
+    workspace_finish(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.model
+                .editor
+                .message
+                .contains("changed since the replacement preview"),
+            "{}",
+            v.model.editor.message
+        );
+        assert!(v.model.find(&closed).is_none());
+        assert_eq!(v.model.editor.buffer.text, "α=9\r\n");
+    });
+
+    std::fs::write(&closed, "β=2\nβ=3\n").unwrap();
+    preview(cx);
+    cx.simulate_keystrokes("down space");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.services.panel.as_ref().unwrap().rows[0]
+            .label
+            .clone()),
+        "Apply 2 selected replacement(s)"
+    );
+    cx.simulate_keystrokes("space ctrl-enter");
+    workspace_finish(&view, cx);
+    workspace_finish(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.text, "9:α\r\n");
+        assert_eq!(
+            v.model
+                .get(v.model.find(&closed).unwrap())
+                .unwrap()
+                .buffer
+                .text,
+            "2:β\n3:β\n"
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&open).unwrap(), "α=1\r\n");
+    assert_eq!(std::fs::read_to_string(&closed).unwrap(), "β=2\nβ=3\n");
+    cx.simulate_keystrokes("u");
+    view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.text, "α=9\r\n"));
+}
+
+#[gpui::test]
 fn gpui_restores_split_session_and_keeps_moved_tabs_unavailable(cx: &mut TestAppContext) {
     let (temp, first) = workspace_fixture();
     let second = first.with_file_name("second.lua");

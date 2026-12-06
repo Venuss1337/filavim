@@ -9,6 +9,15 @@ impl EditorView {
     }
 
     pub(super) fn accept_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.accept_popup_target(false, window, cx);
+    }
+
+    fn accept_popup_target(
+        &mut self,
+        other_pane: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .services
             .panel
@@ -32,26 +41,25 @@ impl EditorView {
                     path,
                     position,
                     encoding,
-                } => {
-                    self.destination = Some(NavigationTarget {
-                        path: path.clone(),
+                } => self.navigate_to(
+                    NavigationTarget {
+                        path,
                         position,
                         encoding,
-                    });
-                    self.request(
-                        Request::Open {
-                            path,
-                            revision: self.model.editor.buffer.revision,
-                        },
-                        cx,
-                    );
-                }
+                    },
+                    other_pane,
+                    cx,
+                ),
                 crate::gui::services::Choice::Buffer(id) => {
-                    self.model.switch(id);
+                    self.navigate_buffer(id, other_pane, cx)
                 }
                 crate::gui::services::Choice::Recent { kind, path } => {
                     self.open_recent(kind, path, cx)
                 }
+                crate::gui::services::Choice::Replacement(index) => {
+                    self.toggle_replacement(index, false, cx)
+                }
+                crate::gui::services::Choice::ApplyReplacements => self.apply_replacements(cx),
                 crate::gui::services::Choice::Command(command) => self.command(command, window, cx),
                 _ => {}
             }
@@ -156,11 +164,19 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(panel) = &mut self.services.panel else {
+        let Some(panel) = &self.services.panel else {
             return false;
         };
 
-        if panel.presentation == crate::gui::popup::Presentation::Completion {
+        let presentation = panel.presentation;
+        let selected_has_detail = panel
+            .rows
+            .get(panel.selected)
+            .is_some_and(|row| !row.detail.is_empty());
+        if presentation == crate::gui::popup::Presentation::Completion
+            || self.popup.documentation_only
+            || k.key == "f1" && selected_has_detail
+        {
             if k.key == "f1" || self.popup.documentation_only && k.key == "escape" {
                 self.popup.documentation_only = !self.popup.documentation_only;
                 self.popup.popup_scroll.set_offset(point(px(0.), px(0.)));
@@ -193,10 +209,53 @@ impl EditorView {
             return true;
         }
 
+        if k.key == "enter"
+            && k.modifiers.control
+            && panel.rows.get(panel.selected).is_some_and(|row| {
+                matches!(
+                    row.choice,
+                    crate::gui::services::Choice::Location { .. }
+                        | crate::gui::services::Choice::Buffer(_)
+                        | crate::gui::services::Choice::Position(_, _)
+                )
+            })
+        {
+            self.accept_popup_target(true, window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+
+        if let Some(crate::gui::services::Choice::Replacement(index)) =
+            panel.rows.get(panel.selected).map(|row| &row.choice)
+        {
+            let index = *index;
+            let handled = match k.key.as_str() {
+                "space" => {
+                    self.toggle_replacement(index, false, cx);
+                    true
+                }
+                "f2" => {
+                    self.toggle_replacement(index, true, cx);
+                    true
+                }
+                "enter" if k.modifiers.control => {
+                    self.apply_replacements(cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+                return true;
+            }
+        }
+
         use crate::gui::popup::Route;
         let config = &self.model.editor.config.completion;
         let route = crate::gui::popup::route(
-            panel.presentation,
+            presentation,
             &k.key,
             k.modifiers.control,
             k.modifiers.control || k.modifiers.alt || k.modifiers.platform,
@@ -207,10 +266,15 @@ impl EditorView {
 
         match route {
             Route::Dismiss => self.dismiss_popup(),
-            Route::Next => {
-                panel.selected = (panel.selected + 1).min(panel.rows.len().saturating_sub(1))
+            Route::Next | Route::Previous => {
+                if let Some(panel) = &mut self.services.panel {
+                    panel.selected = if route == Route::Next {
+                        (panel.selected + 1).min(panel.rows.len().saturating_sub(1))
+                    } else {
+                        panel.selected.saturating_sub(1)
+                    };
+                }
             }
-            Route::Previous => panel.selected = panel.selected.saturating_sub(1),
             Route::Accept => self.accept_popup(window, cx),
             Route::Scroll(direction) => {
                 let offset = self.popup.popup_scroll.offset();
@@ -681,7 +745,11 @@ impl EditorView {
         let show_documentation = detail.is_some() && !self.popup.documentation_only;
         let placement = place(bounds, caret, (width, height), show_documentation);
         let title = if self.popup.documentation_only {
-            "Documentation · F1/Esc returns to suggestions".into()
+            if presentation == Presentation::Completion {
+                "Documentation · F1/Esc returns to suggestions".into()
+            } else {
+                "Preview · F1/Esc returns to results".into()
+            }
         } else {
             panel.title.clone()
         };

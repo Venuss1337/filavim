@@ -185,6 +185,13 @@ impl EditorView {
                 cx,
             ),
             RecentKind::Project => {
+                if self.workspace_file_busy() || self.services.workspace_active() {
+                    self.model
+                        .editor
+                        .notify("Wait for the current file operation", true);
+                    return;
+                }
+                self.prompt = true;
                 let task = cx.background_executor().spawn(async move {
                     let resolved = crate::files::resolve_path(&path)?;
                     anyhow::ensure!(
@@ -196,11 +203,14 @@ impl EditorView {
                 });
                 cx.spawn(async move |view, cx| {
                     let result = task.await;
-                    let _ = view.update(cx, |v, cx| match result {
-                        Ok(root) => v.open_project(root, cx),
-                        Err(error) => {
-                            v.model.editor.notify(error.to_string(), true);
-                            cx.notify();
+                    let _ = view.update(cx, |v, cx| {
+                        v.prompt = false;
+                        match result {
+                            Ok(root) => v.open_project(root, cx),
+                            Err(error) => {
+                                v.model.editor.notify(error.to_string(), true);
+                                v.reconcile_editor_state(cx);
+                            }
                         }
                     });
                 })
@@ -212,6 +222,8 @@ impl EditorView {
     pub(super) fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.dismiss_popup();
         self.services.restart();
+        self.replacement.cancel();
+        self.navigation.clear();
         self.services.root = root.clone();
         self.explorer
             .open(root.clone(), self.model.editor.config.navigation.clone());

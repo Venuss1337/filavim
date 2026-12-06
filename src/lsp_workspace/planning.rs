@@ -35,7 +35,7 @@ pub fn plan(
     documents: Vec<OpenDocument>,
     encoding: Encoding,
 ) -> Result<Plan, Failure> {
-    plan_cancellable(value, root, documents, encoding, &NOT_CANCELLED)
+    plan_cancellable(value, root, documents, encoding, &[], &NOT_CANCELLED)
 }
 
 pub(crate) fn plan_cancellable(
@@ -43,9 +43,10 @@ pub(crate) fn plan_cancellable(
     root: &Path,
     documents: Vec<OpenDocument>,
     encoding: Encoding,
+    expected_disk: &[(PathBuf, DiskState)],
     cancel: &AtomicBool,
 ) -> Result<Plan, Failure> {
-    build_plan(value, root, documents, encoding, cancel).map_err(|error| {
+    build_plan(value, root, documents, encoding, expected_disk, cancel).map_err(|error| {
         error.downcast::<Failure>().unwrap_or_else(|error| Failure {
             index: 0,
             reason: format!("{error:#}"),
@@ -58,6 +59,7 @@ fn build_plan(
     root: &Path,
     documents: Vec<OpenDocument>,
     encoding: Encoding,
+    expected_disk: &[(PathBuf, DiskState)],
     cancel: &AtomicBool,
 ) -> Result<Plan> {
     ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
@@ -75,6 +77,7 @@ fn build_plan(
 
     let changes = ordered_changes(value)?;
     let (baseline, nodes) = capture_filesystem(&changes, &root, &documents, cancel)?;
+    baseline.require_file_baselines(expected_disk)?;
     let mut simulation = Simulation::new(
         nodes,
         &documents,
@@ -529,7 +532,13 @@ impl<'a> Simulation<'a> {
                     std::fs::metadata(source)?.len() <= MAX_TEXT_BYTES as u64,
                     "Workspace text exceeds limit"
                 );
-                files::open_tracked(source)?.0
+                let (text, baseline) = files::open_tracked(source)?;
+                ensure!(
+                    matches!(self.nodes.get(&path), Some(State::File(expected)) if expected == &baseline),
+                    "Text source changed while planning: {}",
+                    source.display()
+                );
+                text
             } else {
                 Rope::new()
             };

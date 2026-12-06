@@ -9,9 +9,11 @@ mod explorer_view;
 mod files;
 mod interaction;
 mod layout;
+mod navigation_view;
 mod overlays;
 mod pane_view;
 mod project_state_view;
+mod replacement_view;
 mod rendering;
 mod smoke;
 
@@ -100,6 +102,8 @@ pub struct EditorView {
 
     recovery: Option<crate::recovery::Recovery>,
     project_state: project_state_view::ProjectStateView,
+    replacement: replacement_view::ReplacementView,
+    navigation: navigation_view::NavigationView,
     recovered_sources: std::collections::BTreeMap<u64, PathBuf>,
 
     search_key: Option<search_refresh::Key>,
@@ -193,6 +197,8 @@ impl EditorView {
                 ))
             },
             project_state: Default::default(),
+            replacement: Default::default(),
+            navigation: Default::default(),
             recovered_sources: Default::default(),
             search_key: None,
             search_generation: Default::default(),

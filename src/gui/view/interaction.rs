@@ -74,6 +74,15 @@ impl EditorView {
             return;
         }
 
+        if k.key == "escape"
+            && !self.popup.documentation_only
+            && (self.cancel_replacements(cx) || self.cancel_navigation_search(cx))
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
         if self.route_popup_key(k, window, cx) {
             return;
         }

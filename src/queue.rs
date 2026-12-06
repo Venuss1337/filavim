@@ -66,10 +66,16 @@ impl Metrics {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QueueLimits {
+    messages: usize,
+    payload_bytes: usize,
+}
+
 pub struct Sender<T> {
     tx: mpsc::Sender<(u64, T)>,
     metrics: Metrics,
-    limits: Option<(usize, usize)>,
+    limits: Option<QueueLimits>,
     on_overflow: Option<fn() -> T>,
 }
 
@@ -99,11 +105,15 @@ pub fn bounded<T>(
     bytes: usize,
     on_overflow: Option<fn() -> T>,
 ) -> (Sender<T>, Receiver<T>) {
-    make_channel(Some((depth, bytes)), on_overflow)
+    let limits = QueueLimits {
+        messages: depth,
+        payload_bytes: bytes,
+    };
+    make_channel(Some(limits), on_overflow)
 }
 
 fn make_channel<T>(
-    limits: Option<(usize, usize)>,
+    limits: Option<QueueLimits>,
     on_overflow: Option<fn() -> T>,
 ) -> (Sender<T>, Receiver<T>) {
     let (tx, rx) = mpsc::channel();
@@ -133,8 +143,9 @@ impl<T> Sender<T> {
         if state.overflowed {
             return Err(mpsc::SendError(value));
         }
-        if self.limits.is_some_and(|(max_depth, max_bytes)| {
-            state.pending.len() >= max_depth || state.bytes.saturating_add(bytes) > max_bytes
+        if self.limits.is_some_and(|limits| {
+            state.pending.len() >= limits.messages
+                || state.bytes.saturating_add(bytes) > limits.payload_bytes
         }) {
             state.overflowed = true;
             // Release the lock before send_terminal reacquires it.
@@ -163,7 +174,8 @@ impl<T> Sender<T> {
     fn send_reserved(&self, id: u64, value: T) -> Result<(), mpsc::SendError<T>> {
         self.tx.send((id, value)).map_err(|e| {
             self.metrics.remove(id);
-            mpsc::SendError(e.0.1)
+            let (_, unsent_value) = e.0;
+            mpsc::SendError(unsent_value)
         })
     }
 }

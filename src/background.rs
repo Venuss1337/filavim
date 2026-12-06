@@ -76,7 +76,7 @@ impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
         let worker_current = Arc::clone(&current);
         thread::spawn(move || {
             loop {
-                let job = {
+                let (generation, job) = {
                     let (lock, ready) = &*worker_slot;
                     let mut slot = lock.lock().unwrap();
                     while slot.job.is_none() && !slot.closed {
@@ -89,11 +89,11 @@ impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
                     slot.job.take().unwrap()
                 };
                 let cancel = Cancel {
-                    generation: job.0,
+                    generation,
                     current: Arc::clone(&worker_current),
                 };
-                let result = run(job.1, &cancel);
-                if !cancel.cancelled() && tx.send((job.0, result)).is_err() {
+                let result = run(job, &cancel);
+                if !cancel.cancelled() && tx.send((generation, result)).is_err() {
                     break;
                 }
 

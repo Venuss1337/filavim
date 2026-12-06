@@ -40,6 +40,17 @@ pub enum Event {
     Error(String),
 }
 
+#[derive(PartialEq, Eq)]
+struct ObservedBuffer {
+    undo_state: u64,
+    dirty: bool,
+    path: Option<PathBuf>,
+    baseline: Option<DiskState>,
+}
+
+const SNAPSHOT_DEBOUNCE: Duration = Duration::from_millis(750);
+const MAX_SNAPSHOT_DELAY: Duration = Duration::from_secs(2);
+
 type Pending = Arc<Mutex<BTreeMap<u64, Option<Snapshot>>>>;
 
 /// The UI only clones Rope roots and replaces pending state. The worker coalesces
@@ -49,7 +60,7 @@ pub struct Recovery {
     signal: mpsc::SyncSender<()>,
     pub events: mpsc::Receiver<Event>,
 
-    observed: BTreeMap<u64, (u64, bool, Option<PathBuf>, Option<DiskState>)>,
+    observed: BTreeMap<u64, ObservedBuffer>,
     sources: BTreeMap<u64, PathBuf>,
 
     discard: mpsc::Sender<Vec<PathBuf>>,
@@ -81,7 +92,7 @@ impl Recovery {
                     let mut acknowledgments: Vec<_> = flushes.try_iter().collect();
                     let started = Instant::now();
 
-                    while acknowledgments.is_empty() && started.elapsed() < Duration::from_secs(2) {
+                    while acknowledgments.is_empty() && started.elapsed() < MAX_SNAPSHOT_DELAY {
                         match rx.recv_timeout(snapshot_wait(started.elapsed())) {
                             Ok(()) => {
                                 acknowledgments.extend(flushes.try_iter());
@@ -176,12 +187,12 @@ impl Recovery {
             };
 
             let buffer = &editor.buffer;
-            let state = (
-                buffer.state(),
-                buffer.dirty(),
-                buffer.path.clone(),
-                buffer.disk_state.clone(),
-            );
+            let state = ObservedBuffer {
+                undo_state: buffer.state(),
+                dirty: buffer.dirty(),
+                path: buffer.path.clone(),
+                baseline: buffer.disk_state.clone(),
+            };
             if self.observed.get(id) == Some(&state) {
                 continue;
             }
@@ -314,7 +325,7 @@ fn scan_abandoned_sessions(
 }
 
 fn snapshot_wait(elapsed: Duration) -> Duration {
-    Duration::from_millis(750).min(Duration::from_secs(2).saturating_sub(elapsed))
+    SNAPSHOT_DEBOUNCE.min(MAX_SNAPSHOT_DELAY.saturating_sub(elapsed))
 }
 
 fn report_error(tx: &mpsc::Sender<Event>, message: String) {

@@ -12,6 +12,8 @@ pub mod explorer;
 pub mod io;
 pub mod model;
 pub mod panes;
+#[cfg(feature = "native")]
+mod project_state;
 pub mod popup;
 pub mod services;
 pub mod toast;

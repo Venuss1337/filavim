@@ -11,7 +11,6 @@ mod planning;
 
 pub use execution::{execute, execute_with_progress};
 use filesystem::collect_baselines;
-#[cfg(feature = "native")]
 pub(crate) use filesystem::create_directory;
 pub(crate) use filesystem::directory_identity;
 pub use filesystem::relative_path;

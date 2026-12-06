@@ -716,6 +716,43 @@ fn workspace_fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[gpui::test]
+fn gpui_restores_split_session_and_keeps_moved_tabs_unavailable(cx: &mut TestAppContext) {
+    let (temp, first) = workspace_fixture();
+    let second = first.with_file_name("second.lua");
+    std::fs::write(&second, "left\nright\n").unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let (view, cx) = fixture(cx, "abc", first.to_str());
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    view.update(cx, |v, _| v.services.root = root.clone());
+    command(cx, "VSplit");
+    command(cx, &format!("e {}", second.display()));
+    cx.simulate_keystrokes("end");
+    let previous = view.read_with(cx, |v, _| (v.model.id(), v.model.editor.buffer.cursor));
+    command(cx, "SaveSession");
+    command(cx, "OnlyPane");
+    command(cx, "RestoreSession");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.panes.neighbor(false).is_some());
+        assert_eq!(v.model.order.len(), 2);
+        assert!(v.model.id() > previous.0);
+        assert_eq!(v.model.editor.buffer.cursor, previous.1);
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&second));
+    });
+
+    std::fs::remove_file(&second).unwrap();
+    command(cx, "RestoreSession");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.buffer.path.is_none());
+        assert!(v.model.panes.neighbor(false).is_some());
+        assert!(v.model.find(&first).is_some());
+        assert!(v.model.find(&second).is_none());
+    });
+}
+
+#[gpui::test]
 fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppContext) {
     use crate::gui::services::Choice;
     let temp = tempfile::tempdir().unwrap();

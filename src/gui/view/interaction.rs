@@ -263,6 +263,11 @@ impl EditorView {
 
             match action {
                 Action::ToggleComment | Action::Unindent => {}
+                Action::RecentFiles => self.show_recents(
+                    crate::gui::project_state::RecentKind::File,
+                    String::new(),
+                    cx,
+                ),
                 Action::Buffers => self.command("Buffers".into(), window, cx),
                 Action::Palette => self.command("Commands".into(), window, cx),
                 Action::FindFiles | Action::LiveGrep | Action::RenameSymbol | Action::Settings => {

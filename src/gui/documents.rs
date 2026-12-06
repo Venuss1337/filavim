@@ -60,6 +60,35 @@ impl Documents {
         }
     }
 
+    /// A session replaces the clean tabs while retiring every asynchronous document identity.
+    #[cfg(feature = "native")]
+    pub(super) fn fresh_session(&self) -> anyhow::Result<Self> {
+        let mut documents = Self::new(Model::new(self.editor.config.clone())?);
+        let id = self.last_document_id + 1;
+        documents.active.editor.document_id = id;
+        documents.last_document_id = id;
+        documents.order = vec![id];
+        documents.panes = Panes::new(id);
+        Ok(documents)
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn restore_panes(&mut self, panes: Panes) -> bool {
+        let active = panes.active();
+        let Some(pane) = panes.get(active) else {
+            return false;
+        };
+        let position = pane.position;
+        if !self.switch_model(pane.document) {
+            return false;
+        }
+        self.panes = panes;
+        if let Some(position) = position {
+            Self::apply_position(&mut self.active.editor, position);
+        }
+        true
+    }
+
     fn assign_document_id(&mut self, model: &mut Model) -> u64 {
         self.last_document_id += 1;
         model.editor.document_id = self.last_document_id;

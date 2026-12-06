@@ -37,6 +37,11 @@ pub enum Choice {
     Text,
     Signature(Vec<std::ops::Range<usize>>),
     Buffer(u64),
+    #[cfg(feature = "native")]
+    Recent {
+        kind: super::project_state::RecentKind,
+        path: PathBuf,
+    },
     Command(String),
     Location {
         path: PathBuf,

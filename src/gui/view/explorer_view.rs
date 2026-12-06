@@ -100,10 +100,11 @@ impl EditorView {
         }
 
         let root = self.explorer.root.clone();
-        let base = match selected {
-            Some(row) if create && row.entry.directory => &row.entry.path,
-            Some(row) => row.entry.path.parent().unwrap_or(&root),
-            None => &root,
+        let (base, name) = match (create, name.strip_prefix("./"), selected) {
+            (true, Some(name), _) => (root.as_path(), name),
+            (true, None, Some(row)) if row.entry.directory => (row.entry.path.as_path(), name),
+            (_, _, Some(row)) => (row.entry.path.parent().unwrap_or(&root), name),
+            _ => (root.as_path(), name),
         };
         let destination = if operation == "DeleteEntry" {
             None

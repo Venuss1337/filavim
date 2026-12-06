@@ -11,6 +11,7 @@ mod interaction;
 mod layout;
 mod overlays;
 mod pane_view;
+mod project_state_view;
 mod rendering;
 mod smoke;
 
@@ -98,6 +99,7 @@ pub struct EditorView {
     confirmation: Option<Confirmation>,
 
     recovery: Option<crate::recovery::Recovery>,
+    project_state: project_state_view::ProjectStateView,
     recovered_sources: std::collections::BTreeMap<u64, PathBuf>,
 
     search_key: Option<search_refresh::Key>,
@@ -190,6 +192,7 @@ impl EditorView {
                     crate::config::Config::path().with_file_name("recovery"),
                 ))
             },
+            project_state: Default::default(),
             recovered_sources: Default::default(),
             search_key: None,
             search_generation: Default::default(),

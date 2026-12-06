@@ -49,6 +49,9 @@ impl EditorView {
                 crate::gui::services::Choice::Buffer(id) => {
                     self.model.switch(id);
                 }
+                crate::gui::services::Choice::Recent { kind, path } => {
+                    self.open_recent(kind, path, cx)
+                }
                 crate::gui::services::Choice::Command(command) => self.command(command, window, cx),
                 _ => {}
             }
@@ -178,6 +181,16 @@ impl EditorView {
                 cx.notify();
                 return true;
             }
+        }
+
+        if k.key == "delete"
+            && let Some(crate::gui::services::Choice::Recent { kind, path }) =
+                panel.rows.get(panel.selected).map(|row| row.choice.clone())
+        {
+            self.remove_recent(kind, &path, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return true;
         }
 
         use crate::gui::popup::Route;

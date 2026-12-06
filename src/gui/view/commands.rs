@@ -220,6 +220,11 @@ impl EditorView {
             "Commands" => {
                 let rows = [
                     "OpenProject",
+                    "RecentFiles",
+                    "RecentProjects",
+                    "ClearRecent",
+                    "SaveSession",
+                    "RestoreSession",
                     "Explorer",
                     "ExplorerActions",
                     "ExplorerRefresh",
@@ -329,6 +334,17 @@ impl EditorView {
                     self.explorer.width = width.clamp(140., 600.);
                 }
             }
+            "RecentFiles" | "RecentProjects" => {
+                let kind = if name == "RecentFiles" {
+                    crate::gui::project_state::RecentKind::File
+                } else {
+                    crate::gui::project_state::RecentKind::Project
+                };
+                self.show_recents(kind, arg.into(), cx);
+            }
+            "ClearRecent" => self.clear_recents(cx),
+            "SaveSession" => self.save_project_session(cx),
+            "RestoreSession" => self.restore_project_session(cx),
             "OpenProject" => {
                 self.project_picker(cx);
                 return;

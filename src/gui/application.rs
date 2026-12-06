@@ -141,6 +141,7 @@ fn run_inner(
         .detach();
         let bounds = Bounds::centered(None, size(px(1100.), px(740.)), cx);
         let lsp_smoke = lsp_smoke_tools.is_some();
+        let regular_start = report.is_none();
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -163,7 +164,9 @@ fn run_inner(
                     if let Some(data) = lsp_smoke_tools {
                         view.set_lsp_smoke_storage(data);
                     }
-                    if let Some(path) = path {
+                    if regular_start {
+                        view.start_project_state(path, cx);
+                    } else if let Some(path) = path {
                         view.open_initial(path, cx);
                     }
                 });

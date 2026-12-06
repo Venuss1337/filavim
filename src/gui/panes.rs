@@ -3,15 +3,15 @@ use crate::{buffer::Buffer, editor::Editor};
 use std::collections::BTreeMap;
 
 pub type PaneId = u64;
-const MAX_PANES: usize = 8;
+pub(super) const MAX_PANES: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Axis {
     Rows,
     Columns,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Layout {
     Pane(PaneId),
     Split {
@@ -96,6 +96,30 @@ impl Layout {
         }
     }
 
+    #[cfg(feature = "native")]
+    fn validate_splits(
+        &self,
+        max_id: &mut u64,
+        seen: &mut std::collections::BTreeSet<u64>,
+    ) -> bool {
+        match self {
+            Self::Pane(_) => true,
+            Self::Split {
+                id,
+                fraction,
+                first,
+                second,
+                ..
+            } => {
+                *max_id = (*max_id).max(*id);
+                (0.15..=0.85).contains(fraction)
+                    && seen.insert(*id)
+                    && first.validate_splits(max_id, seen)
+                    && second.validate_splits(max_id, seen)
+            }
+        }
+    }
+
     fn grow(&mut self, pane: PaneId, amount: f32) -> bool {
         let Self::Split {
             fraction,
@@ -123,7 +147,7 @@ pub struct ViewPosition {
     pub left: usize,
     pub cursor: usize,
     pub anchor: Option<usize>,
-    revision: u64,
+    pub(super) revision: u64,
 }
 
 impl ViewPosition {
@@ -144,17 +168,13 @@ impl ViewPosition {
             if let Some(changes) = buffer.changes_since(self.revision) {
                 for edit in changes {
                     let inserted = edit.text.chars().count();
-                    let map = |at: usize| {
-                        if at < edit.range.start {
-                            at
-                        } else if at < edit.range.end {
-                            edit.range.start
-                        } else {
-                            at + inserted - edit.range.len()
+                    for at in std::iter::once(&mut self.cursor).chain(self.anchor.iter_mut()) {
+                        if *at >= edit.range.end {
+                            *at = (*at - edit.range.len()).saturating_add(inserted);
+                        } else if *at >= edit.range.start {
+                            *at = edit.range.start;
                         }
-                    };
-                    self.cursor = map(self.cursor);
-                    self.anchor = self.anchor.map(map);
+                    }
                 }
             } else {
                 self.anchor = None;
@@ -194,6 +214,43 @@ impl Panes {
             )]),
             next_id: 2,
         }
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn restore(
+        layout: Layout,
+        views: BTreeMap<PaneId, Pane>,
+        active: PaneId,
+    ) -> Option<Self> {
+        let mut order = Vec::new();
+        layout.order(&mut order);
+        if order.len() != views.len()
+            || order.len() > MAX_PANES
+            || !views.contains_key(&active)
+            || order.iter().any(|pane| !views.contains_key(pane))
+        {
+            return None;
+        }
+        let visible: std::collections::BTreeSet<_> = order.into_iter().collect();
+        if visible.len() != views.len() {
+            return None;
+        }
+        let mut next_id = *views.keys().next_back()?;
+        if !layout.validate_splits(&mut next_id, &mut Default::default()) {
+            return None;
+        }
+
+        Some(Self {
+            layout,
+            panes: views,
+            active,
+            next_id: next_id.checked_add(1)?,
+        })
+    }
+
+    #[cfg(feature = "native")]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (PaneId, &Pane)> {
+        self.panes.iter().map(|(id, pane)| (*id, pane))
     }
 
     pub fn active(&self) -> PaneId {

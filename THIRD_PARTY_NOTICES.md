@@ -1,6 +1,6 @@
 # Third-party notices and cursor port
 
-Filavim's cursor effect contains a native Rust adaptation of
+The archived terminal cursor effect contains a native Rust adaptation of
 [smear-cursor.nvim](https://github.com/sphamba/smear-cursor.nvim), by
 **Son Pham-Ba (sphamba) and contributors**, licensed under the GNU General Public
 License, version 3. The upstream license is reproduced without modification in
@@ -10,7 +10,7 @@ Filavim is distributed under GPL-3.0-only; see [LICENSE](LICENSE).
 Source inspected and adapted: commit
 `f6cb57c342268177f719acc3968b9d8de3ecc969` (2026-10-22 checkout).
 
-Derivative code lives in `src/smear.rs`: the four-corner spring integrator,
+In the terminal edition, derivative code lives in `src/smear.rs`: the four-corner spring integrator,
 distance-dependent stiffness, anticipation, damping correction, maximum length,
 perpendicular volume reduction, head/tail gradient, edge classification,
 fractional-block and quadrant coverage, legacy diagonal symbol tables, and
@@ -68,8 +68,7 @@ and SHA-256 are retained in `assets/fonts/`. This font is embedded only for
 application text rendering, with no system installation. Its font license
 remains distinct from the application's GPL-3.0-only license.
 
-Historical smear and Neovide notices above apply to the retained terminal
-source files. The native cursor is implemented separately in `src/gui/cursor.rs`.
+Historical smear and Neovide notices above apply to the [archived terminal sources](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup). The native cursor is implemented separately in `src/gui/cursor.rs`.
 
 The native Cyberdream palettes and blend logic derive from Cyberdream.nvim by
 Scott McKendry under the MIT license. See [palette provenance](CYBERDREAM.md) and

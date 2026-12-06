@@ -33,8 +33,6 @@ declarations to determine whether a source file is active in this frontend.
   settings, semantic colors and cached imagery; font assets/licenses are in `assets/`.
 - `tests/`, `src/gui/integration_tests.rs`, `scripts/test.ps1`: regression workflows.
   [docs/TESTING.md](docs/TESTING.md) describes exact commands, coverage and reporting limits.
-- Historical terminal sources remain in `src/`; they are not the native entry path.
-  Do not infer a working GPUI feature just from an old terminal implementation.
 
 ## Implementation boundaries
 

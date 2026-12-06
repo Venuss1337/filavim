@@ -44,7 +44,7 @@ Splits, recent-file history, snippet browsing, and Git hunk controls remain
 outstanding. Font provenance and licenses are in [assets/fonts](assets/fonts/README.md).
 Historical checkpoints [1](GPUI_CHECKPOINT1.md), [2](GPUI_CHECKPOINT2.md), and
 [3–4](GPUI_CHECKPOINTS_3_4.md) record earlier development and validation.
-The retired terminal edition is preserved in Git history at `dbcfd3a`.
+The [pre-cleanup archive](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup) preserves the retired sources and guides. The terminal baseline is `dbcfd3a`.
 
 LSP completion uses a caret-anchored floating menu: type in Insert mode or press
 Ctrl-Space; use arrows/Ctrl-N/P, Enter/Tab, and Escape. Documentation appears beside

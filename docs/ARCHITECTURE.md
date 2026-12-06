@@ -8,19 +8,12 @@ only the relevant flow. [AGENTS.md](../AGENTS.md) defines engineering convention
 ## Active application boundary
 
 [Cargo.toml](../Cargo.toml) is a single package, not a multi-crate workspace.
-Cargo disables automatic test and example discovery and the root build script.
-Use the manifest's explicit targets when locating coverage. In particular,
-`tests/ide.rs` and the terminal examples are historical sources.
-The default `native` feature enables GPUI **0.2.2** and image decoding. The
+Cargo lists its supported tests explicitly. The default `native` feature enables GPUI **0.2.2** and image decoding. The
 `filavim` binary requires `native`; `gpui-tests`, `test-tools` and `perf` are opt-in.
 [src/lib.rs](../src/lib.rs) and [gui/mod.rs](../src/gui/mod.rs) define the active
 module graph. Several `gui` adapters compile without GPUI for headless testing.
 
-Historical terminal sources such as `app.rs`, `runtime.rs`, `ui.rs`, `terminal.rs`,
-`workspace_ui.rs`, `smear.rs`, `pixiedust.rs` and `font/` are **not declared by these
-native entry modules**. Their presence is not evidence of a migrated feature.
-The native application neither embeds a terminal nor invokes Neovim. Keep the
-original terminal worktree separate; do not revive old UI paths to fix native ones.
+The [pre-cleanup archive](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup) preserves the removed terminal sources, tests and guides. The terminal baseline is commit dbcfd3a. Native development starts in this tree.
 
 ```mermaid
 flowchart TD

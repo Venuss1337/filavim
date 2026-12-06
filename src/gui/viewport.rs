@@ -19,20 +19,21 @@ pub struct VisibleLine {
 impl VisibleLine {
     pub fn new(buffer: &Buffer, row: usize, left: usize, columns: usize, tabs: usize) -> Self {
         let line = buffer.line_slice(row);
-        let origin = buffer.text.line_to_char(row);
-        let (offset, mut column) = buffer.display_start(row, left, tabs);
+        let line_start_char = buffer.text.line_to_char(row);
+        let (first_visible_offset, mut column) = buffer.display_start(row, left, tabs);
+        let first_visible_char = line_start_char + first_visible_offset;
         let mut result = Self {
             row,
-            start: origin + offset,
-            end: origin + offset,
+            start: first_visible_char,
+            end: first_visible_char,
             column,
             text: String::new(),
-            boundaries: vec![(origin + offset, 0)],
+            boundaries: vec![(first_visible_char, 0)],
         };
-        let mut document_offset = origin + offset;
+        let mut document_offset = first_visible_char;
         let clip_end = left.saturating_add(columns).saturating_add(2);
 
-        for grapheme in rope_graphemes(line.slice(offset..)) {
+        for grapheme in rope_graphemes(line.slice(first_visible_offset..)) {
             if column >= clip_end {
                 break;
             }
@@ -56,19 +57,19 @@ impl VisibleLine {
         result
     }
 
-    pub fn byte_for_char(&self, at: usize) -> usize {
-        let i = self
+    pub fn byte_for_char(&self, document_char: usize) -> usize {
+        let boundary_index = self
             .boundaries
-            .partition_point(|p| p.0 <= at)
+            .partition_point(|(scalar, _)| *scalar <= document_char)
             .saturating_sub(1);
-        self.boundaries[i].1
+        self.boundaries[boundary_index].1
     }
 
     pub fn char_for_byte(&self, byte: usize) -> usize {
-        let i = self
+        let boundary_index = self
             .boundaries
-            .partition_point(|p| p.1 <= byte)
+            .partition_point(|(_, fragment_byte)| *fragment_byte <= byte)
             .saturating_sub(1);
-        self.boundaries[i].0
+        self.boundaries[boundary_index].0
     }
 }

@@ -134,6 +134,13 @@ pub(super) struct CurrentDiagnostics<'a> {
     pub items: &'a [Diagnostic],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveNotification {
+    Disabled,
+    UriOnly,
+    IncludeText,
+}
+
 struct Server {
     client: lsp::Client,
     ready: bool,
@@ -141,7 +148,7 @@ struct Server {
     documents: BTreeMap<u64, SyncedDocument>,
     stopped: bool,
     resolve: bool,
-    save: Option<bool>,
+    save_notification: SaveNotification,
     id: String,
     root: PathBuf,
     config: lsp::ServerConfig,
@@ -241,13 +248,19 @@ pub struct WorkspaceApproval {
     context: WorkspaceContext,
 }
 
+struct WorkspaceReplyTarget {
+    server_key: String,
+    request_id: Value,
+    server_started: std::time::Instant,
+}
+
 struct WorkspaceContext {
     root: PathBuf,
     token: u64,
     indexed: bool,
     documents: Vec<lsp::workspace::OpenDocument>,
 
-    reply: Option<(String, Value, std::time::Instant)>,
+    reply: Option<WorkspaceReplyTarget>,
     command: Option<(String, Value)>,
     subscriptions: Vec<(String, std::time::Instant, Value)>,
 }
@@ -1207,7 +1220,7 @@ impl Services {
                     documents: BTreeMap::new(),
                     stopped: false,
                     resolve: false,
-                    save: None,
+                    save_notification: SaveNotification::Disabled,
                     id: resolved.id,
                     root: resolved.root,
                     config,
@@ -1922,24 +1935,25 @@ impl Services {
                     encoding,
                     capabilities,
                 } => {
-                    let s = self.servers.get_mut(&key).unwrap();
-                    s.ready = true;
-                    s.client.notify(
+                    let server = self.servers.get_mut(&key).unwrap();
+                    server.ready = true;
+                    server.client.notify(
                         "workspace/didChangeConfiguration",
-                        json!({"settings":s.config.settings}),
+                        json!({"settings":server.config.settings}),
                     );
-                    s.startup = Some(s.started.elapsed());
-                    s.capabilities = capabilities.clone();
+                    server.startup = Some(server.started.elapsed());
+                    server.capabilities = capabilities.clone();
                     let save = &capabilities["textDocumentSync"]["save"];
-                    s.save = if save == true {
-                        Some(false)
-                    } else if save.is_object() {
-                        Some(save["includeText"] == true)
+                    server.save_notification = if save.is_object() && save["includeText"] == true {
+                        SaveNotification::IncludeText
+                    } else if save == true || save.is_object() {
+                        SaveNotification::UriOnly
                     } else {
-                        None
+                        SaveNotification::Disabled
                     };
-                    s.encoding = encoding;
-                    s.resolve = capabilities["completionProvider"]["resolveProvider"].as_bool()
+                    server.encoding = encoding;
+                    server.resolve = capabilities["completionProvider"]["resolveProvider"]
+                        .as_bool()
                         == Some(true);
                     self.automatic_completion(docs);
                     self.notification(
@@ -2013,7 +2027,11 @@ impl Services {
                             docs,
                             params["edit"].clone(),
                             encoding,
-                            Some((key.clone(), id, started)),
+                            Some(WorkspaceReplyTarget {
+                                server_key: key.clone(),
+                                request_id: id,
+                                server_started: started,
+                            }),
                             None,
                         );
                         continue;
@@ -2195,8 +2213,8 @@ impl Services {
         }
 
         // Keep the initiating server alive through its reply and optional follow-up command.
-        if let Some((key, _, _)) = &context.reply {
-            self.workspace_keep.insert(key.clone());
+        if let Some(target) = &context.reply {
+            self.workspace_keep.insert(target.server_key.clone());
         }
         if let Some((key, _)) = &context.command {
             self.workspace_keep.insert(key.clone());
@@ -2258,7 +2276,8 @@ impl Services {
         }
 
         if let Some(worker) = &mut self.preparation {
-            for _ in 0..16 {
+            const MAX_PREPARED_RESULTS_PER_POLL: usize = 16;
+            for _ in 0..MAX_PREPARED_RESULTS_PER_POLL {
                 if let Some(r) = worker.poll() {
                     ready.push(r);
                 } else {
@@ -2836,7 +2855,12 @@ impl Services {
             result.remove("failedChange");
         }
 
-        if let Some((key, id, started)) = &context.reply {
+        if let Some(WorkspaceReplyTarget {
+            server_key: key,
+            request_id: id,
+            server_started: started,
+        }) = &context.reply
+        {
             self.workspace_requests
                 .remove(&format!("{key}:{started:?}:{id}"));
 
@@ -2853,7 +2877,7 @@ impl Services {
         docs: &Documents,
         value: Value,
         encoding: Encoding,
-        reply: Option<(String, Value, std::time::Instant)>,
+        reply: Option<WorkspaceReplyTarget>,
         command: Option<(String, Value)>,
     ) {
         let documents = docs
@@ -2939,15 +2963,13 @@ impl Services {
                 .filter(|e| e.buffer.path.is_some())
                 .count()
                 == approval.context.documents.len();
-        let owner_alive = approval
-            .context
-            .reply
-            .as_ref()
-            .is_none_or(|(key, _, started)| {
-                self.servers.get(key).is_some_and(|s| {
-                    s.started == *started && !s.stopped && !s.client.stopped.load(Ordering::Acquire)
-                })
-            });
+        let owner_alive = approval.context.reply.as_ref().is_none_or(|target| {
+            self.servers.get(&target.server_key).is_some_and(|server| {
+                server.started == target.server_started
+                    && !server.stopped
+                    && !server.client.stopped.load(Ordering::Acquire)
+            })
+        });
 
         if !approved || !valid || !owner_alive || self.file_busy || self.shutting_down {
             let reason = if !approved {
@@ -3338,16 +3360,19 @@ impl Services {
         };
 
         for server in self.servers.values() {
-            if let Some(include) = server.save
+            if server.save_notification != SaveNotification::Disabled
                 && let Some(SyncedDocument { uri, .. }) = server.documents.get(&document)
             {
-                if include && editor.buffer.dirty() {
+                let include_text = server.save_notification == SaveNotification::IncludeText;
+                // A newer dirty buffer would describe different text than the snapshot just saved.
+                if include_text && editor.buffer.dirty() {
                     continue;
                 }
 
-                server
-                    .client
-                    .saved(uri.clone(), include.then(|| editor.buffer.text.clone()));
+                server.client.saved(
+                    uri.clone(),
+                    include_text.then(|| editor.buffer.text.clone()),
+                );
             }
         }
     }
@@ -3383,34 +3408,28 @@ impl Services {
 
     pub fn show_diagnostics(&mut self, docs: &Documents) {
         let rows = self
-            .diagnostics
-            .iter()
-            .filter(|((_, id), _)| *id == docs.id())
-            .flat_map(|((server, _), (revision, encoding, items))| {
-                items
-                    .iter()
-                    .filter(move |_| *revision == docs.editor.buffer.revision)
-                    .take(2000)
-                    .map(move |d| Row {
-                        label: format!(
-                            "{}:{} [{}] {}",
-                            d.range.start.line + 1,
-                            d.range.start.character + 1,
-                            server,
-                            d.message
-                        ),
-                        detail: String::new(),
-                        choice: docs
-                            .editor
-                            .buffer
-                            .path
-                            .clone()
-                            .map_or(Choice::Text, |path| Choice::Location {
-                                path,
-                                position: d.range.start,
-                                encoding: *encoding,
-                            }),
-                    })
+            .current_diagnostics(docs.id(), docs.editor.buffer.revision)
+            .flat_map(|report| {
+                report.items.iter().take(2000).map(move |d| Row {
+                    label: format!(
+                        "{}:{} [{}] {}",
+                        d.range.start.line + 1,
+                        d.range.start.character + 1,
+                        report.server,
+                        d.message
+                    ),
+                    detail: String::new(),
+                    choice: docs
+                        .editor
+                        .buffer
+                        .path
+                        .clone()
+                        .map_or(Choice::Text, |path| Choice::Location {
+                            path,
+                            position: d.range.start,
+                            encoding: report.encoding,
+                        }),
+                })
             })
             .collect();
         self.show(docs, "Diagnostics", rows);

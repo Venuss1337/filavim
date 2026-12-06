@@ -428,12 +428,14 @@ impl Editor {
                     self.set_mode(Mode::Normal);
                 } else if action == Delete {
                     self.buffer.delete();
-                } else if !(self.mode == Mode::Insert
-                    && self.config.pairs.enabled
-                    && self.config.pairs.smart_delete
-                    && self.pairs.delete(&mut self.buffer))
-                {
-                    self.buffer.backspace();
+                } else {
+                    let smart_delete_enabled = self.mode == Mode::Insert
+                        && self.config.pairs.enabled
+                        && self.config.pairs.smart_delete;
+                    let removed_pair = smart_delete_enabled && self.pairs.delete(&mut self.buffer);
+                    if !removed_pair {
+                        self.buffer.backspace();
+                    }
                 }
             }
             DeleteLine => {

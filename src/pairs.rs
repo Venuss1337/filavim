@@ -281,26 +281,31 @@ pub fn closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
         return None;
     }
 
-    let (comment, string) = context(b, &ext);
-    if comment && !config.in_comments || string && !config.in_strings {
-        return None;
+    match lexical_context(b, &ext) {
+        LexicalContext::Comment if !config.in_comments => None,
+        LexicalContext::String if !config.in_strings => None,
+        _ => Some(right),
     }
-
-    Some(right)
 }
 
-fn context(b: &Buffer, ext: &str) -> (bool, bool) {
+enum LexicalContext {
+    Code,
+    Comment,
+    String,
+}
+
+fn lexical_context(b: &Buffer, ext: &str) -> LexicalContext {
     let at = b.cursor;
     let mut start = b.text.line_to_char(b.row().saturating_sub(32));
     if at - start > 8192 {
         start = b.text.line_to_char(b.row());
     }
     if at - start > 8192 {
-        return (true, false);
+        return LexicalContext::Comment;
     }
     // Unknown truncated lexical state is handled conservatively.
     if start > 0 && b.text.char(start - 1) != '\n' {
-        return (true, false);
+        return LexicalContext::Comment;
     }
 
     let mut chars = b.text.slice(start..at).chars().peekable();
@@ -365,7 +370,13 @@ fn context(b: &Buffer, ext: &str) -> (bool, bool) {
         }
     }
 
-    (line || block, quote.is_some())
+    if line || block {
+        LexicalContext::Comment
+    } else if quote.is_some() {
+        LexicalContext::String
+    } else {
+        LexicalContext::Code
+    }
 }
 
 #[cfg(test)]

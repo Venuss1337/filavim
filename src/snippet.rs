@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, ops::Range};
 pub struct Expansion {
     pub text: String,
     pub fields: Vec<Range<usize>>,
+    /// Each tab stop groups its primary occurrence with its mirrors. The final stop is last.
     pub groups: Vec<Vec<Range<usize>>>,
 }
 
@@ -302,11 +303,12 @@ impl Session {
             text,
             buffer.text.slice(range.end..active.end)
         );
-        let cursor = active.start + range.start - active.start + text.chars().count();
+        let cursor = range.start + text.chars().count();
         let length = replacement.chars().count();
         let mut edits = self.groups[self.current].clone();
         edits.sort_by_key(|r| r.start);
 
+        // Replace mirrors from right to left so the remaining edits keep their original offsets.
         for edit in edits.into_iter().rev() {
             let delta = length as isize - (edit.end - edit.start) as isize;
             buffer.replace(edit.clone(), &replacement);

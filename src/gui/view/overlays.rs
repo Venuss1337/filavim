@@ -60,6 +60,7 @@ impl EditorView {
                     self.toggle_replacement(index, false, cx)
                 }
                 crate::gui::services::Choice::ApplyReplacements => self.apply_replacements(cx),
+                crate::gui::services::Choice::Git(choice) => self.git_selection(choice, cx),
                 crate::gui::services::Choice::Command(command) => self.command(command, window, cx),
                 _ => {}
             }

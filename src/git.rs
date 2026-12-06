@@ -34,6 +34,7 @@ pub struct State {
     pub branch: String,
     pub files: BTreeMap<PathBuf, String>,
     pub normalized_files: BTreeMap<String, String>,
+    pub renamed_from: BTreeMap<PathBuf, PathBuf>,
     pub lines: BTreeMap<usize, char>,
     pub lines_unavailable: Option<String>,
     pub path: Option<PathBuf>,
@@ -132,7 +133,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         .context("Git is missing. Install Git and add it to PATH.")?;
     let mut c = Command::new(executable);
     c.current_dir(root)
-        .args(["-c", "core.quotepath=false"])
+        .args(["--literal-pathspecs", "-c", "core.quotepath=false"])
         .args(args);
     crate::setup::run_data(
         c,
@@ -145,7 +146,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     )
 }
 
-fn relative(root: &Path, path: &Path) -> Result<String> {
+fn relative_path(root: &Path, path: &Path) -> Result<String> {
     let root = crate::paths::display_path(root);
     let path = crate::paths::display_path(path);
     Path::new(&path)
@@ -186,11 +187,15 @@ fn inspect_cached(
             state.branch = branch.split("...").next().unwrap_or(branch).into();
         } else if entry.len() > 3 {
             let status = entry[..2].to_owned();
-            state.files.insert(repo.join(&entry[3..]), status.clone());
+            let path = repo.join(&entry[3..]);
             // With porcelain -z, the original name follows a rename/copy as a separate field.
-            if status.contains('R') || status.contains('C') {
-                entries.next();
+            if (status.contains('R') || status.contains('C'))
+                && let Some(original) = entries.next()
+                && status.starts_with('R')
+            {
+                state.renamed_from.insert(path.clone(), repo.join(original));
             }
+            state.files.insert(path, status);
         }
     }
 
@@ -201,7 +206,7 @@ fn inspect_cached(
         .collect();
 
     if let Some(path) = path {
-        let relative = relative(&repo, path)?;
+        let relative = relative_path(&repo, path)?;
         let baseline = if state.files.get(path).is_some_and(|s| s == "??") {
             String::new()
         } else {
@@ -355,6 +360,21 @@ pub fn apply_hunk(root: &Path, patch: &str, undo: bool) -> Result<()> {
     Ok(())
 }
 
+fn diff_arguments(staged: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "--unified=3",
+    ];
+    if staged {
+        args.push("--cached");
+    }
+    args
+}
+
 pub fn execute(job: Job) -> Result<Event> {
     match job {
         Job::Refresh {
@@ -372,11 +392,8 @@ pub fn execute(job: Job) -> Result<Event> {
         }),
         Job::Diff { root, path, staged } => {
             let mut state = inspect(&root, Some(&path), None)?;
-            let relative = relative(&state.root, &path)?;
-            let mut args = vec!["diff", "--no-ext-diff", "--no-color", "--unified=3"];
-            if staged {
-                args.push("--cached")
-            }
+            let relative = relative_path(&state.root, &path)?;
+            let mut args = diff_arguments(staged);
             args.extend(["--", &relative]);
             let patch = git(&state.root, &args)?;
             state.hunks = split_hunks(&patch);
@@ -386,11 +403,24 @@ pub fn execute(job: Job) -> Result<Event> {
         }
         Job::Stage { root, path, undo } => {
             let state = inspect(&root, None, None)?;
-            let relative = relative(&state.root, &path)?;
+            let relative = relative_path(&state.root, &path)?;
 
             if undo {
                 if git(&state.root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                    git(&state.root, &["restore", "--staged", "--", &relative])?;
+                    let mut args = vec!["restore", "--staged", "--", &relative];
+                    let previous = state
+                        .renamed_from
+                        .iter()
+                        .find_map(|(current, original)| {
+                            (crate::paths::path_key(current) == crate::paths::path_key(&path))
+                                .then_some(original)
+                        })
+                        .map(|original| relative_path(&state.root, original))
+                        .transpose()?;
+                    if let Some(previous) = &previous {
+                        args.push(previous);
+                    }
+                    git(&state.root, &args)?;
                 } else {
                     git(&state.root, &["rm", "--cached", "--", &relative])?;
                 }
@@ -409,15 +439,12 @@ pub fn execute(job: Job) -> Result<Event> {
             undo,
         } => {
             let state = inspect(&root, None, None)?;
-            let relative = relative(&state.root, &path)?;
-            let mut args = vec!["diff", "--no-ext-diff", "--no-color", "--unified=3"];
-            if undo {
-                args.push("--cached")
-            }
+            let relative = relative_path(&state.root, &path)?;
+            let mut args = diff_arguments(undo);
             args.extend(["--", &relative]);
             let current = git(&state.root, &args)?;
             if !split_hunks(&current).iter().any(|h| h.patch == patch) {
-                bail!("Hunk changed; refresh the diff before staging")
+                bail!("Hunk changed; refresh the diff before updating the index")
             };
             apply_hunk(&state.root, &patch, undo)?;
 
@@ -425,7 +452,7 @@ pub fn execute(job: Job) -> Result<Event> {
         }
         Job::Previous { root, path } => {
             let state = inspect(&root, None, None)?;
-            let relative = relative(&state.root, &path)?;
+            let relative = relative_path(&state.root, &path)?;
             let text = git(&state.root, &["show", &format!("HEAD:{relative}")])?;
             Ok(Event::Previous { path, text })
         }

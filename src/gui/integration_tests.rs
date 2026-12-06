@@ -873,6 +873,108 @@ fn gpui_restores_split_session_and_keeps_moved_tabs_unavailable(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn gpui_git_hunks_preserve_the_editor_buffer_and_unrelated_index_entries(cx: &mut TestAppContext) {
+    let executable =
+        crate::setup::executable("git").expect("Git is required for repository fixtures");
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new(&executable)
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "FilaVim Fixture"]);
+    git(&["config", "user.email", "fixture@localhost"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
+
+    let edited = root.join("code.txt");
+    let other = root.join("other.txt");
+    let baseline = format!("first\n{}last\n", "context\n".repeat(12));
+    let working = baseline
+        .replace("first", "changed-first")
+        .replace("last", "changed-last");
+    std::fs::write(&edited, &baseline).unwrap();
+    std::fs::write(&other, "initial\n").unwrap();
+    git(&["add", "--", "code.txt", "other.txt"]);
+    git(&["commit", "-qm", "Initial"]);
+    std::fs::write(&edited, &working).unwrap();
+    std::fs::write(&other, "separately staged\n").unwrap();
+    git(&["add", "--", "other.txt"]);
+
+    let (view, cx) = fixture(cx, &working, edited.to_str());
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.model.editor.buffer.replace(0..0, "UNSAVED ");
+    });
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+
+    command(cx, "GitChanges");
+    cx.simulate_keystrokes("enter enter");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.services.panel.as_ref().unwrap().rows[0]
+                .label
+                .starts_with("Stage @@")
+        );
+    });
+    std::fs::write(&edited, working.replace("changed-first", "external-first")).unwrap();
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.message.contains("Hunk changed"))
+    });
+    assert_eq!(git(&["show", ":code.txt"]), baseline);
+    std::fs::write(&edited, &working).unwrap();
+
+    command(cx, "GitDiff");
+    cx.simulate_keystrokes("enter");
+    let staged = git(&["show", ":code.txt"]);
+    assert!(staged.contains("changed-first"));
+    assert!(!staged.contains("changed-last"));
+    assert_eq!(git(&["show", ":other.txt"]), "separately staged\n");
+    command(cx, "GitDiff staged");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(git(&["show", ":code.txt"]), baseline);
+
+    command(cx, "GitStage");
+    assert_eq!(git(&["show", ":code.txt"]), working);
+    command(cx, "GitUnstage");
+    assert_eq!(git(&["show", ":code.txt"]), baseline);
+    command(cx, "GitCommit Commit the other file");
+    assert_eq!(
+        git(&["log", "-1", "--format=%s"]).trim(),
+        "Commit the other file"
+    );
+    assert_eq!(git(&["show", "HEAD:code.txt"]), baseline);
+    assert_eq!(git(&["show", "HEAD:other.txt"]), "separately staged\n");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.buffer.dirty());
+        assert!(
+            v.model
+                .editor
+                .buffer
+                .text
+                .to_string()
+                .starts_with("UNSAVED ")
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), working);
+}
+
+#[gpui::test]
 fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppContext) {
     use crate::gui::services::Choice;
     let temp = tempfile::tempdir().unwrap();

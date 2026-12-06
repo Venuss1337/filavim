@@ -242,7 +242,9 @@ impl EditorView {
                     "LspManager",
                     "LspInfo",
                     "LspRestart",
+                    "GitChanges",
                     "GitStatus",
+                    "GitCommit",
                     "GitDiff",
                     "GitStage",
                     "GitUnstage",
@@ -269,7 +271,7 @@ impl EditorView {
                 self.project_search(arg.to_owned(), name == "Grep", cx);
                 return;
             }
-            "GitStatus" | "GitDiff" | "GitStage" | "GitUnstage" | "GitCommit" => {
+            "GitChanges" | "GitStatus" | "GitDiff" | "GitStage" | "GitUnstage" | "GitCommit" => {
                 self.git(name, arg, cx);
                 return;
             }
@@ -441,96 +443,6 @@ impl EditorView {
                 }
 
                 v.reconcile_editor_state(cx);
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn git(&mut self, name: &str, arg: &str, cx: &mut Context<Self>) {
-        if self.tool_busy {
-            return;
-        }
-        if !self.model.editor.config.git.enabled {
-            self.model
-                .editor
-                .notify("Git is disabled in configuration", true);
-            return;
-        }
-
-        if name == "GitStage" && self.model.editor.buffer.dirty() {
-            self.model.editor.notify(
-                "Save this document before staging its on-disk contents",
-                true,
-            );
-            return;
-        }
-
-        let root = self.services.root.clone();
-        let e = &self.model.editor;
-        let path = e.buffer.path.clone();
-        let document = self.model.id();
-        let revision = e.buffer.revision;
-        let job = match name {
-            "GitStatus" => crate::git::Job::Refresh {
-                root,
-                path,
-                text: Some(e.buffer.text.clone()),
-                revision,
-            },
-            "GitCommit" => crate::git::Job::Commit {
-                root,
-                message: arg.into(),
-            },
-            _ => {
-                let Some(path) = path else {
-                    self.model.editor.notify("Save this document first", true);
-                    return;
-                };
-
-                if name == "GitDiff" {
-                    crate::git::Job::Diff {
-                        root,
-                        path,
-                        staged: arg == "staged",
-                    }
-                } else {
-                    crate::git::Job::Stage {
-                        root,
-                        path,
-                        undo: name == "GitUnstage",
-                    }
-                }
-            }
-        };
-
-        self.tool_busy = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { crate::git::execute(job).map(crate::gui::services::git_rows) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |v, cx| {
-                v.tool_busy = false;
-
-                match result {
-                    Ok((title, rows))
-                        if v.model.id() == document
-                            && v.model.editor.buffer.revision == revision =>
-                    {
-                        if rows.is_empty() {
-                            v.model.editor.notify(title, false);
-                        } else {
-                            v.services.show(&v.model, &title, rows);
-                        }
-                    }
-                    Ok(_) => v.model.editor.notify(
-                        "Git job completed; document changed, reopen Git results to refresh",
-                        false,
-                    ),
-                    Err(e) => v.model.editor.notify(format!("{e:#}"), true),
-                }
-
-                cx.notify();
             });
         })
         .detach();

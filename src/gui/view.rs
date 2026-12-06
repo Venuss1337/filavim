@@ -7,6 +7,7 @@
 mod commands;
 mod explorer_view;
 mod files;
+mod git_view;
 mod interaction;
 mod layout;
 mod navigation_view;

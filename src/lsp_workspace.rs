@@ -16,7 +16,7 @@ use std::{
 };
 
 const MAX_ENTRIES: usize = 10000;
-const MAX_TEXT: usize = 32 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct OpenDocument {
@@ -39,7 +39,10 @@ fn unsafe_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
     }
     #[cfg(not(windows))]
     {
@@ -53,7 +56,7 @@ pub(crate) fn directory_identity(path: &Path) -> Result<Option<[u64; 2]>> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x02000000);
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
     }
     files::file_identity(&options.open(path)?)
 }
@@ -83,11 +86,17 @@ fn same_object(expected: &State, actual: &State) -> bool {
                 && expected_digest == actual_digest
                 && expected_modified == actual_modified
         }
-        (State::Directory(a, ai), State::Directory(b, bi)) => {
-            ai == bi
-                && a.len() == b.len()
-                && a.iter()
-                    .all(|(name, state)| b.get(name).is_some_and(|other| same_object(state, other)))
+        (
+            State::Directory(expected_children, expected_id),
+            State::Directory(actual_children, actual_id),
+        ) => {
+            expected_id == actual_id
+                && expected_children.len() == actual_children.len()
+                && expected_children.iter().all(|(name, state)| {
+                    actual_children
+                        .get(name)
+                        .is_some_and(|other| same_object(state, other))
+                })
         }
         _ => matches_state(expected, actual),
     }
@@ -259,11 +268,16 @@ fn matches_state(expected: &State, actual: &State) -> bool {
     match (expected, actual) {
         (State::EmptyFile, State::File(DiskState::Present { bytes: 0, .. })) => true,
         (State::File(DiskState::Missing), State::Missing) => true,
-        (State::Directory(a, ai), State::Directory(b, bi)) => {
-            ai == bi
-                && a.len() == b.len()
-                && a.iter().all(|(name, state)| {
-                    b.get(name).is_some_and(|other| matches_state(state, other))
+        (
+            State::Directory(expected_children, expected_id),
+            State::Directory(actual_children, actual_id),
+        ) => {
+            expected_id == actual_id
+                && expected_children.len() == actual_children.len()
+                && expected_children.iter().all(|(name, state)| {
+                    actual_children
+                        .get(name)
+                        .is_some_and(|other| matches_state(state, other))
                 })
         }
         _ => expected == actual,
@@ -362,11 +376,20 @@ pub struct Step {
     pub index: usize,
     pub summary: String,
     pub operation: Operation,
+    // The target comes first. A rename also records its destination before the move.
     expected: Vec<(PathBuf, State)>,
     parents: Vec<(PathBuf, Option<[u64; 2]>)>,
 }
 
 impl Step {
+    fn target_state(&self) -> &State {
+        &self.expected[0].1
+    }
+
+    fn rename_destination_state(&self) -> &State {
+        &self.expected[1].1
+    }
+
     pub fn touches(&self, path: &Path) -> bool {
         match &self.operation {
             Operation::Text { path: target, .. }
@@ -540,8 +563,8 @@ fn build_plan(
     ensure!(changes.len() <= MAX_ENTRIES, "Too many workspace changes");
     let mut initial = BTreeMap::new();
     let mut parents = BTreeMap::new();
-    let mut nodes = BTreeMap::new();
-    let mut count = 0;
+    let mut planned_filesystem = BTreeMap::new();
+    let mut scanned_entries = 0;
 
     for (index, change) in changes.iter().enumerate() {
         ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
@@ -575,13 +598,13 @@ fn build_plan(
                 })?;
 
             if !initial.contains_key(&path) {
-                let state = scan_cancellable(&path, &mut count, cancel).map_err(|e| {
+                let state = scan_cancellable(&path, &mut scanned_entries, cancel).map_err(|e| {
                     anyhow::anyhow!(Failure {
                         index,
                         reason: format!("{e:#}")
                     })
                 })?;
-                flatten(&path, &state, &mut nodes);
+                flatten(&path, &state, &mut planned_filesystem);
                 initial.insert(path.clone(), state);
 
                 for parent in path.ancestors().skip(1) {
@@ -589,7 +612,7 @@ fn build_plan(
                         parents
                             .entry(parent.to_path_buf())
                             .or_insert(directory_identity(parent)?);
-                        nodes.entry(parent.into()).or_insert_with(|| {
+                        planned_filesystem.entry(parent.into()).or_insert_with(|| {
                             State::Directory(
                                 BTreeMap::new(),
                                 directory_identity(parent).ok().flatten(),
@@ -602,8 +625,9 @@ fn build_plan(
     }
 
     for document in &documents {
-        if !nodes.contains_key(&document.path) && initial.contains_key(&document.path) {
-            nodes.insert(document.path.clone(), State::File(DiskState::Missing));
+        if !planned_filesystem.contains_key(&document.path) && initial.contains_key(&document.path)
+        {
+            planned_filesystem.insert(document.path.clone(), State::File(DiskState::Missing));
         }
     }
 
@@ -626,7 +650,9 @@ fn build_plan(
             )
         })
         .collect();
-    let mut sources: BTreeMap<PathBuf, Option<PathBuf>> = nodes
+    // Renames move these keys while their values still locate the original text on disk.
+    // A file created by the plan starts empty and has no original path.
+    let mut original_file_paths: BTreeMap<PathBuf, Option<PathBuf>> = planned_filesystem
         .iter()
         .filter(|(_, state)| matches!(state, State::File(_)))
         .map(|(p, _)| (p.clone(), Some(p.clone())))
@@ -637,7 +663,7 @@ fn build_plan(
     for (index, change) in changes.iter().enumerate() {
         ensure!(!cancel.load(Ordering::Relaxed), "Workspace edit cancelled");
         let step = (|| -> Result<Step> {
-            let reason_start = confirmations.len();
+            let first_step_confirmation = confirmations.len();
             annotation(change, &value["changeAnnotations"], &mut confirmations)?;
             let mut expected = Vec::new();
             let operation;
@@ -655,10 +681,10 @@ fn build_plan(
                     } else {
                         &change["uri"]
                     })?,
-                    &nodes,
+                    &planned_filesystem,
                 );
 
-                let before = match tree(&path, &nodes) {
+                let before = match tree(&path, &planned_filesystem) {
                     State::File(DiskState::Missing) => State::Missing,
                     state => state,
                 };
@@ -674,7 +700,7 @@ fn build_plan(
                         );
                         ensure!(
                             matches!(
-                                nodes.get(path.parent().unwrap()),
+                                planned_filesystem.get(path.parent().unwrap()),
                                 Some(State::Directory(..))
                             ),
                             "Create parent does not exist"
@@ -698,8 +724,8 @@ fn build_plan(
                                 virtual_docs.remove(&path);
                             }
 
-                            nodes.insert(path.clone(), State::EmptyFile);
-                            sources.insert(path.clone(), None);
+                            planned_filesystem.insert(path.clone(), State::EmptyFile);
+                            original_file_paths.insert(path.clone(), None);
                             operation = Operation::Create {
                                 path: path.clone(),
                                 overwrite,
@@ -729,14 +755,18 @@ fn build_plan(
                                 || (path != to && !to.starts_with(&path) && !path.starts_with(&to)),
                             "Overlapping/self rename rejected"
                         );
-                        let destination = tree(&logical_path(canonical_to, &nodes), &nodes);
+                        let destination = tree(
+                            &logical_path(canonical_to, &planned_filesystem),
+                            &planned_filesystem,
+                        );
                         expected.push((to.clone(), destination.clone()));
                         let overwrite = flag(options, "overwrite")?;
                         let ignore = flag(options, "ignoreIfExists")?;
                         ensure!(before != State::Missing, "Rename source missing");
                         ensure!(
                             matches!(
-                                nodes.get(to.parent().context("Missing rename parent")?),
+                                planned_filesystem
+                                    .get(to.parent().context("Missing rename parent")?),
                                 Some(State::Directory(..))
                             ),
                             "Rename parent missing"
@@ -765,9 +795,9 @@ fn build_plan(
                                     ""
                                 }
                             ));
-                            remap(&mut nodes, &path, &to);
+                            remap(&mut planned_filesystem, &path, &to);
                             remap(&mut virtual_docs, &path, &to);
-                            remap(&mut sources, &path, &to);
+                            remap(&mut original_file_paths, &path, &to);
                             operation = Operation::Rename {
                                 from: path.clone(),
                                 to: to.clone(),
@@ -798,8 +828,8 @@ fn build_plan(
                                 "Delete {} (backup retained; open buffers kept untitled)",
                                 path.display()
                             ));
-                            nodes.retain(|p, _| !p.starts_with(&path));
-                            sources.retain(|p, _| !p.starts_with(&path));
+                            planned_filesystem.retain(|p, _| !p.starts_with(&path));
+                            original_file_paths.retain(|p, _| !p.starts_with(&path));
                             virtual_docs.retain(|p, _| !p.starts_with(&path));
                             operation = Operation::Delete { path: path.clone() };
                         }
@@ -813,16 +843,20 @@ fn build_plan(
                     confirmations.push(format!("Outside workspace: {}", path.display()));
                 }
             } else {
-                let path = logical_path(target(&change["textDocument"]["uri"])?, &nodes);
+                let path =
+                    logical_path(target(&change["textDocument"]["uri"])?, &planned_filesystem);
                 ensure!(
-                    matches!(nodes.get(&path), Some(State::File(_) | State::EmptyFile)),
+                    matches!(
+                        planned_filesystem.get(&path),
+                        Some(State::File(_) | State::EmptyFile)
+                    ),
                     "Text target does not exist or is not a file"
                 );
 
                 if !virtual_docs.contains_key(&path) {
-                    let text = if let Some(Some(source)) = sources.get(&path) {
+                    let text = if let Some(Some(source)) = original_file_paths.get(&path) {
                         ensure!(
-                            std::fs::metadata(source)?.len() <= MAX_TEXT as u64,
+                            std::fs::metadata(source)?.len() <= MAX_TEXT_BYTES as u64,
                             "Workspace text exceeds limit"
                         );
                         files::open_tracked(source)?.0
@@ -871,8 +905,11 @@ fn build_plan(
                     text.insert(range.start, replacement);
                 }
 
-                ensure!(text.len_bytes() <= MAX_TEXT, "Edited text exceeds limit");
-                expected.push((path.clone(), tree(&path, &nodes)));
+                ensure!(
+                    text.len_bytes() <= MAX_TEXT_BYTES,
+                    "Edited text exceeds limit"
+                );
+                expected.push((path.clone(), tree(&path, &planned_filesystem)));
                 if !path.starts_with(&root) {
                     confirmations.push(format!("Outside workspace: {}", path.display()));
                 }
@@ -887,12 +924,12 @@ fn build_plan(
             let step_parents = expected
                 .iter()
                 .filter_map(|(p, _)| p.parent())
-                .filter_map(|p| match nodes.get(p) {
+                .filter_map(|p| match planned_filesystem.get(p) {
                     Some(State::Directory(_, id)) => Some((p.to_path_buf(), *id)),
                     _ => None,
                 })
                 .collect();
-            for reason in &mut confirmations[reason_start..] {
+            for reason in &mut confirmations[first_step_confirmation..] {
                 *reason = format!("Change {}: {reason}", index + 1);
             }
             let summary = annotated_summary(index, &summary, change, &value["changeAnnotations"]);
@@ -1149,7 +1186,7 @@ pub fn notifications(outcome: &Outcome, options: &Value) -> Vec<(String, Value)>
             Operation::Delete { path } => {
                 let mut files = BTreeMap::new();
                 if directory {
-                    collect_baselines(path, &applied.step.expected[0].1, &mut files);
+                    collect_baselines(path, applied.step.target_state(), &mut files);
                 }
                 if files.is_empty() {
                     watched.push(json!({"uri":super::uri(path).unwrap_or_default(),"type":3}));
@@ -1500,7 +1537,7 @@ pub fn execute_with_progress(
         return outcome;
     }
 
-    let mut created: BTreeMap<PathBuf, DiskState> = BTreeMap::new();
+    let mut committed_baselines: BTreeMap<PathBuf, DiskState> = BTreeMap::new();
 
     for step in plan.steps {
         if cancel.load(Ordering::Relaxed) {
@@ -1511,7 +1548,7 @@ pub fn execute_with_progress(
             break;
         }
 
-        let mut committed = false;
+        let mut operation_committed = false;
         let displaced_start = outcome.displaced.len();
         let result = (|| -> Result<BTreeMap<PathBuf, DiskState>> {
             for (path, id) in &step.parents {
@@ -1523,10 +1560,10 @@ pub fn execute_with_progress(
                 );
             }
 
-            let _guards = commit_guards(step.expected.iter().map(|(path, _)| path.clone()))?;
+            let _commit_guards = commit_guards(step.expected.iter().map(|(path, _)| path.clone()))?;
 
             for (path, state) in &step.expected {
-                let moved = if let Some(baseline) = created.get(path) {
+                let has_committed_baseline = if let Some(baseline) = committed_baselines.get(path) {
                     files::verify_state_cancellable(path, baseline, || {
                         cancel.load(Ordering::Relaxed)
                     })?;
@@ -1541,7 +1578,7 @@ pub fn execute_with_progress(
                     let mut baselines = BTreeMap::new();
                     collect_baselines(path, &actual, &mut baselines);
 
-                    for (child, baseline) in created
+                    for (child, baseline) in committed_baselines
                         .iter()
                         .filter(|(child, _)| relative_path(child, path).is_some())
                     {
@@ -1554,7 +1591,7 @@ pub fn execute_with_progress(
                 }
 
                 ensure!(
-                    if moved {
+                    if has_committed_baseline {
                         same_object(state, &actual)
                     } else {
                         matches_state(state, &actual)
@@ -1577,7 +1614,7 @@ pub fn execute_with_progress(
                     if path.exists() {
                         backup(
                             path,
-                            &step.expected[0].1,
+                            step.target_state(),
                             &moving_directories,
                             &mut outcome.backups,
                             &mut outcome.displaced,
@@ -1593,7 +1630,7 @@ pub fn execute_with_progress(
                     temporary.persist_noclobber(path).map_err(|error| {
                         anyhow::anyhow!("Atomic create failed: {}", error.error)
                     })?;
-                    committed = true;
+                    operation_committed = true;
                     let baseline = files::disk_state(path)?;
                     ensure!(
                         matches!(baseline, DiskState::Present { bytes: 0, .. }),
@@ -1613,7 +1650,7 @@ pub fn execute_with_progress(
                     if *case_only {
                         backup(
                             from,
-                            &step.expected[0].1,
+                            step.target_state(),
                             &moving_directories,
                             &mut outcome.backups,
                             &mut outcome.displaced,
@@ -1632,7 +1669,7 @@ pub fn execute_with_progress(
                         if to.exists() {
                             backup(
                                 to,
-                                &step.expected[1].1,
+                                step.rename_destination_state(),
                                 &moving_directories,
                                 &mut outcome.backups,
                                 &mut outcome.displaced,
@@ -1647,10 +1684,10 @@ pub fn execute_with_progress(
                         rename_no_replace(from, to)?;
                     }
 
-                    committed = true;
+                    operation_committed = true;
                     let after = scan_cancellable(to, &mut 0, cancel)?;
                     ensure!(
-                        same_object(&step.expected[0].1, &after),
+                        same_object(step.target_state(), &after),
                         "Renamed object changed at commit boundary; retained at destination"
                     );
                     collect_baselines(to, &after, &mut baselines);
@@ -1659,13 +1696,13 @@ pub fn execute_with_progress(
                     writable(path)?;
                     backup(
                         path,
-                        &step.expected[0].1,
+                        step.target_state(),
                         &moving_directories,
                         &mut outcome.backups,
                         &mut outcome.displaced,
                         cancel,
                     )?;
-                    committed = true;
+                    operation_committed = true;
                 }
                 Operation::Ignore => (),
             }
@@ -1676,12 +1713,14 @@ pub fn execute_with_progress(
         match result {
             Ok(baselines) => {
                 match &step.operation {
-                    Operation::Rename { from, to, .. } => remap(&mut created, from, to),
-                    Operation::Delete { path } => created.retain(|p, _| !p.starts_with(path)),
+                    Operation::Rename { from, to, .. } => remap(&mut committed_baselines, from, to),
+                    Operation::Delete { path } => {
+                        committed_baselines.retain(|p, _| !p.starts_with(path))
+                    }
                     _ => (),
                 }
 
-                created.extend(baselines.clone());
+                committed_baselines.extend(baselines.clone());
                 let completed = step.index + 1;
                 outcome.applied.push(Applied {
                     step,
@@ -1698,9 +1737,9 @@ pub fn execute_with_progress(
 
                 // A failed operation may already have moved an original into a backup.
                 // Reconcile that displacement even if the requested operation never committed.
-                if committed || outcome.displaced.len() > displaced_start {
+                if operation_committed || outcome.displaced.len() > displaced_start {
                     let mut step = step;
-                    if !committed {
+                    if !operation_committed {
                         step.operation = Operation::Ignore;
                     }
                     outcome.applied.push(Applied {

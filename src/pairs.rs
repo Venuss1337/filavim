@@ -229,7 +229,10 @@ pub fn surround_closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
             | "bash"
             | "java"
             | "html"
+            | "htm"
             | "css"
+            | "scss"
+            | "less"
             | "vue"
             | "md"
     );
@@ -250,7 +253,7 @@ pub fn surround_closer(b: &Buffer, c: char, config: &Config) -> Option<char> {
             '\'' if ext != "json" => '\'',
             '`' if matches!(
                 ext.as_str(),
-                "js" | "jsx" | "ts" | "tsx" | "vue" | "md" | "sh" | "bash"
+                "js" | "jsx" | "ts" | "tsx" | "vue" | "md" | "sh" | "bash" | "go"
             ) =>
             {
                 '`'
@@ -314,6 +317,11 @@ fn lexical_context(b: &Buffer, ext: &str) -> LexicalContext {
     let mut block = false;
     let mut line = false;
     let mut previous = None;
+    let slash_line = !matches!(
+        ext,
+        "html" | "htm" | "css" | "lua" | "yaml" | "yml" | "toml"
+    );
+    let slash_block = slash_line || ext == "css";
     let hash = matches!(ext, "py" | "pyw" | "toml" | "yaml" | "yml" | "sh" | "bash");
 
     while let Some(c) = chars.next() {
@@ -338,7 +346,7 @@ fn lexical_context(b: &Buffer, ext: &str) -> LexicalContext {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == '\\' && !(ext == "go" && q == '`') {
                 escaped = true;
             } else if c == q {
                 quote = None;
@@ -347,10 +355,10 @@ fn lexical_context(b: &Buffer, ext: &str) -> LexicalContext {
             continue;
         }
 
-        if c == '/' && chars.peek() == Some(&'/') {
+        if slash_line && c == '/' && chars.peek() == Some(&'/') {
             line = true;
             chars.next();
-        } else if c == '/' && chars.peek() == Some(&'*') {
+        } else if slash_block && c == '/' && chars.peek() == Some(&'*') {
             block = true;
             chars.next();
         } else if hash && c == '#' {

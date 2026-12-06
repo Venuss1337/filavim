@@ -74,6 +74,15 @@ impl EditorView {
             return;
         }
 
+        if k.key == "escape"
+            && !self.popup.documentation_only
+            && (self.cancel_replacements(cx) || self.cancel_navigation_search(cx))
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
         if self.route_popup_key(k, window, cx) {
             return;
         }
@@ -89,26 +98,46 @@ impl EditorView {
     }
 
     fn explorer_key(&mut self, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        match k.key.as_str() {
-            "escape" => self.explorer.focused = false,
-            "up" | "w" => self.explorer.selected = self.explorer.selected.saturating_sub(1),
-            "down" | "s" => {
+        let action = match k.key.as_str() {
+            "f5" => Some(Action::Refresh),
+            "f2" => Some(Action::RenameFile),
+            _ => input::translate(k).and_then(|key| self.model.keymap.resolve(Mode::Explorer, key)),
+        };
+
+        match action {
+            Some(Action::Normal) => self.explorer.focused = false,
+            Some(Action::Up | Action::PageUp) => {
+                let step = if action == Some(Action::PageUp) { 8 } else { 1 };
+                self.explorer.selected = self.explorer.selected.saturating_sub(step);
+            }
+            Some(Action::Down | Action::PageDown) => {
+                let step = if action == Some(Action::PageDown) {
+                    8
+                } else {
+                    1
+                };
                 self.explorer.selected =
-                    (self.explorer.selected + 1).min(self.explorer.rows.len().saturating_sub(1))
+                    (self.explorer.selected + step).min(self.explorer.rows.len().saturating_sub(1));
             }
-            "enter" | "right" => {
-                if let Some(path) = self.explorer.activate(self.explorer.selected) {
-                    self.explorer.focused = false;
-                    self.request(
-                        Request::Open {
-                            path,
-                            revision: self.model.editor.buffer.revision,
-                        },
-                        cx,
-                    );
-                }
+            Some(Action::Submit) => self.open_explorer_entry(self.explorer.selected, cx),
+            Some(Action::Right) => self.explorer.move_tree(true),
+            Some(Action::FindFiles) => {
+                self.explorer.focused = false;
+                self.model.editor.set_mode(Mode::Command);
+                self.model.editor.command = "Files ".into();
+                self.reconcile_editor_state(cx);
             }
-            _ => {}
+            Some(Action::Palette | Action::Explorer) => {
+                self.explorer.focused = false;
+                let command = if action == Some(Action::Palette) {
+                    "Commands"
+                } else {
+                    "Explorer"
+                };
+                self.command(command.into(), window, cx);
+            }
+            Some(action) => self.explorer_action(action, cx),
+            None => {}
         }
 
         self.explorer_scroll
@@ -267,6 +296,20 @@ impl EditorView {
 
             match action {
                 Action::ToggleComment | Action::Unindent => {}
+                Action::RecentFiles => self.show_recents(
+                    crate::gui::project_state::RecentKind::File,
+                    String::new(),
+                    cx,
+                ),
+                Action::Refresh
+                | Action::CreateFile
+                | Action::CreateDirectory
+                | Action::RenameFile
+                | Action::DeleteFile
+                | Action::ParentDirectory => {
+                    self.explorer_action(action, cx);
+                }
+                Action::Snippets => self.snippet_picker(String::new(), cx),
                 Action::Buffers => self.command("Buffers".into(), window, cx),
                 Action::Palette => self.command("Commands".into(), window, cx),
                 Action::FindFiles | Action::LiveGrep | Action::RenameSymbol | Action::Settings => {
@@ -288,6 +331,13 @@ impl EditorView {
                 Action::SignatureHelp => self.services.request(&self.model, Kind::Signature, None),
                 Action::LspInfo => self.services.info(&self.model),
                 Action::Projects => self.project_picker(cx),
+                Action::SplitVertical
+                | Action::SplitHorizontal
+                | Action::FocusNext
+                | Action::FocusPrevious
+                | Action::GrowSplit
+                | Action::ShrinkSplit
+                | Action::CloseView => self.pane_action(action, cx),
                 Action::NextBuffer => self.model.cycle(false),
                 Action::PreviousBuffer => self.model.cycle(true),
                 Action::CloseBuffer => self.close_document(self.model.id(), window, cx),
@@ -322,8 +372,16 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.confirmation.is_some() || self.services.workspace_executing() || self.files.quitting
+        {
+            return;
+        }
+
         self.dismiss_popup();
-        self.explorer.focused = false;
+        if self.explorer.focused {
+            self.model.keymap.clear();
+            self.explorer.focused = false;
+        }
         self.focus(window, cx);
         if self.prompt || self.manager_ui.open || self.model.editor.mode == Mode::Command {
             return;
@@ -380,33 +438,7 @@ impl EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_popup();
-        let delta = event.delta.pixel_delta(px(self.line_height()));
-        let mut x: f32 = delta.x.into();
-        let mut y: f32 = delta.y.into();
-        if event.modifiers.shift && x == 0. {
-            std::mem::swap(&mut x, &mut y);
-        }
-        self.scroll_y -= y / self.line_height();
-        self.scroll_x -= x / f32::from(self.viewport.cell).max(1.);
-        let whole_rows = self.scroll_y.trunc() as isize;
-        let whole_columns = self.scroll_x.trunc() as isize;
-        self.scroll_y -= whole_rows as f32;
-        self.scroll_x -= whole_columns as f32;
-
-        if whole_columns != 0 || whole_rows != 0 {
-            let editor = &mut self.model.editor;
-            editor.top = editor
-                .top
-                .saturating_add_signed(whole_rows)
-                .min(editor.buffer.text.len_lines().saturating_sub(1));
-            editor.left = editor
-                .left
-                .saturating_add_signed(whole_columns)
-                .min(10_000_000);
-            self.viewport.follow_cursor = false;
-            cx.notify();
-        }
+        self.scroll_pane(self.model.panes.active(), event, cx);
     }
 
     pub(super) fn input_enabled(&self) -> bool {

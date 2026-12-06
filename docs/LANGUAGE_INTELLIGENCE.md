@@ -170,8 +170,15 @@ Older editor versions predate this lease protocol. npm uses temporary download c
 
 ## Features and current limits
 
-Incremental syntax parsing includes Rust, Python, JS/JSX, TS/TSX, C/C++, JSON/JSONC
-independently of LSP installation. Completion retains revision-aware popup sessions.
+Native syntax parsing runs independently of language servers. HTML, CSS, SCSS,
+Less, YAML, TOML, Lua and Go join the existing Rust, Python, JS/JSX, TS/TSX, C/C++
+and JSON/JSONC grammars. SCSS and Less use dedicated grammars. The HTML parser
+highlights ordinary inline JavaScript and CSS bodies on the background worker,
+up to 32 bodies and 256 KiB combined per document, with a 128 KiB per-body
+limit. Linked code, typed script variants, template languages and style
+attributes stay outside embedded parsing. The outer HTML tree remains incremental.
+
+Completion retains revision-aware popup sessions.
 Snippets support numbered/default/nested fields, mirrors, forward/reverse Tab and
 final stop. Variables, choices and transformations are explicitly unsupported;
 IME composition and conflicting edits cancel sessions safely.
@@ -302,5 +309,33 @@ not download or exercise these upstream packages.
 HTML and CSS did not advertise formatting in the tested configuration. Tombi's
 workspace file watcher registration is outside the current client's dynamic
 registration support; reopen or restart after changing external Tombi config.
-Tailwind v4 and ESLint JSX/TSX parser setups were outside this real-package run.
+Tailwind v4 and ESLint JSX/TSX parser setups were outside the Milestone 4.3 real-package run.
 See [TESTING.md](TESTING.md) for reproduction commands.
+
+
+## Language services in splits
+
+Two panes showing one file share its document ID, revision, parser and LSP
+synchronization. Completion, signature help and other document-scoped popups
+follow the focused pane. Switching focus cancels the previous pane's pending
+popup work. Restoring a workspace session does not grant project trust.
+
+## Milestone 4.3.1 acceptance
+
+On Windows x64, Tailwind Language Server 0.16.0 with project Tailwind 4.3.5
+discovered an `@import "tailwindcss"` CSS entrypoint without a legacy config.
+The editor inserted a utility generated from the entrypoint's custom theme,
+showed its hover and published conflicting-utility diagnostics. HTML
+completion remained available alongside Tailwind. The fixture exercised
+individual Stop and Restart, trust revocation and an unrelated trusted project.
+Run the opt-in fixture in [TESTING.md](TESTING.md) to reproduce it.
+
+The Windows x64 ecosystem rerun also verified Tailwind 3.4.19 configuration
+discovery and completion. ESLint 9.39.1 with the TypeScript ESLint parser 8.48.1
+parsed a real TSX fixture with type annotations and JSX. The editor applied and
+undid an ESLint fix while a separate TypeScript diagnostic remained available.
+
+The grammar fixtures exercise the native editor's background syntax worker
+without starting language servers. They check exact token categories and
+UTF-8 spans and compare incremental results after multiline Unicode edits
+against a fresh parse.

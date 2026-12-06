@@ -1071,7 +1071,6 @@ impl Services {
         self.diagnostics.retire_reports(&mut self.preparation);
         self.panel = None;
         self.preparation.cancel_all();
-        self.epoch += 1;
     }
 
     pub fn shutdown(&mut self) {

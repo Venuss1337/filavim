@@ -20,7 +20,7 @@ use super::documents::Documents;
 use crate::lsp::Encoding;
 use analysis::{DiagnosticStore, DocumentSyntax};
 use requests::PendingRequests;
-use responses::{Prepared, ResponseWorker, clean};
+use responses::{Prepared, ResponseWorker};
 use serde_json::Value;
 use servers::ServerRuntimes;
 use std::{collections::BTreeSet, path::PathBuf};
@@ -37,7 +37,16 @@ pub enum Choice {
     Text,
     Signature(Vec<std::ops::Range<usize>>),
     Buffer(u64),
+    #[cfg(feature = "native")]
+    Recent {
+        kind: super::project_state::RecentKind,
+        path: PathBuf,
+    },
     Command(String),
+    Git(GitChoice),
+    Snippet(String),
+    Replacement(usize),
+    ApplyReplacements,
     Location {
         path: PathBuf,
         position: lsp_types::Position,
@@ -47,6 +56,29 @@ pub enum Choice {
     Completion(Value),
     Edit(Value),
     Action(RoutedAction),
+}
+
+#[derive(Clone)]
+pub enum GitChoice {
+    Refresh,
+    Commit,
+    File {
+        path: PathBuf,
+        status: String,
+    },
+    Diff {
+        path: PathBuf,
+        staged: bool,
+    },
+    Stage {
+        path: PathBuf,
+        undo: bool,
+    },
+    Hunk {
+        path: PathBuf,
+        patch: std::sync::Arc<str>,
+        undo: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -86,6 +118,7 @@ pub struct Services {
     workspace: WorkspaceEdits,
     pub file_busy: bool,
     pub workspace_changed: bool,
+    pub renamed_paths: Vec<(PathBuf, PathBuf)>,
 
     pub notifications: std::collections::VecDeque<super::toast::Notification>,
     manager_notified: bool,
@@ -100,7 +133,6 @@ pub struct Services {
     preparation: ResponseWorker,
 
     serial: u64,
-    pub epoch: u64,
     pub message: Option<String>,
 
     shutting_down: bool,
@@ -119,6 +151,7 @@ impl Services {
             workspace: Default::default(),
             file_busy: false,
             workspace_changed: false,
+            renamed_paths: Vec::new(),
             notifications: Default::default(),
             manager_notified: false,
             manager: crate::lsp_manager::Manager::new(root.clone()),
@@ -130,7 +163,6 @@ impl Services {
             diagnostics: Default::default(),
             panel: None,
             serial: 0,
-            epoch: 0,
             message: None,
             shutting_down: false,
             completion: None,
@@ -159,7 +191,9 @@ impl Services {
         self.syntax.retain_documents(&live);
         self.diagnostics
             .retain_documents(&live, &mut self.preparation);
-        self.syntax.schedule(&docs.editor, &live);
+        for editor in docs.panes.documents().filter_map(|id| docs.get(id)) {
+            self.syntax.schedule(editor);
+        }
         self.reconcile_language_ui(docs);
 
         self.synchronize_servers(docs, &live);
@@ -172,7 +206,7 @@ impl Services {
         let reaped = self.runtimes.reap_stopped(&mut self.preparation);
 
         let mut changed = self.poll_manager(docs);
-        changed |= self.syntax.poll(docs, &mut self.epoch);
+        changed |= self.syntax.poll(docs);
         let transport = self.poll_language_servers(docs);
         changed |= transport.changed;
         changed |= self.publish_prepared(docs);
@@ -237,56 +271,6 @@ impl Services {
             kind: Kind::Hover,
             mode: docs.editor.mode,
         });
-    }
-}
-
-/// Format potentially large Git results on the same background task that executes Git.
-pub fn git_rows(event: crate::git::Event) -> (String, Vec<Row>) {
-    match event {
-        crate::git::Event::Message(message) => (clean(&message, 8192), Vec::new()),
-        crate::git::Event::State { state, .. } => {
-            let count = state.files.len();
-            (
-                format!(
-                    "Git · {} · {} files{}",
-                    state.branch,
-                    count,
-                    if count > 2000 {
-                        " (first 2000 shown)"
-                    } else {
-                        ""
-                    }
-                ),
-                state
-                    .files
-                    .into_iter()
-                    .take(2000)
-                    .map(|(path, status)| Row {
-                        label: format!("{} {}", status, clean(&path.to_string_lossy(), 1024)),
-                        detail: String::new(),
-                        choice: Choice::Location {
-                            path,
-                            position: lsp_types::Position::new(0, 0),
-                            encoding: Encoding::Utf16,
-                        },
-                    })
-                    .collect(),
-            )
-        }
-        crate::git::Event::Diff(state) => (
-            "Git diff (bounded preview)".into(),
-            state
-                .hunks
-                .into_iter()
-                .take(200)
-                .map(|h| Row {
-                    label: clean(&h.patch, 8192),
-                    detail: String::new(),
-                    choice: Choice::Text,
-                })
-                .collect(),
-        ),
-        _ => ("Git operation completed".into(), Vec::new()),
     }
 }
 

@@ -229,18 +229,18 @@ impl Editor {
 
     /// Intentional single-character input only. Paste, IME and programmatic edits bypass this path.
     pub fn type_character(&mut self, c: char) {
-        let range = self
-            .selection()
-            .unwrap_or(self.buffer.cursor..self.buffer.cursor);
-        if self.replace_snippet(range, &c.to_string()) {
-            return;
-        }
-
         self.type_character_with_context(c, None);
     }
 
     pub fn type_character_with_context(&mut self, c: char, token: Option<crate::syntax::Token>) {
         if self.mode != Mode::Insert && self.mode != Mode::Visual {
+            return;
+        }
+
+        let range = self
+            .selection()
+            .unwrap_or(self.buffer.cursor..self.buffer.cursor);
+        if self.replace_snippet(range, &c.to_string()) {
             return;
         }
 
@@ -562,18 +562,23 @@ impl Editor {
             .slice(start..self.buffer.cursor)
             .to_string();
 
-        let extension = self
+        let language = self
             .buffer
             .path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let opens_python_suite = matches!(extension, "py" | "pyw")
-            && prefix.trim_end().ends_with(':')
-            && !prefix.trim_start().starts_with('#');
-        let opens_block = self.config.auto_indent
-            && (prefix.trim_end().ends_with(['{', '[', '(']) || opens_python_suite);
+            .as_deref()
+            .and_then(crate::language::language_id);
+        let content = prefix.trim();
+        let opens_suite = match language {
+            Some("python" | "yaml") => content.ends_with(':') && !content.starts_with('#'),
+            Some("lua") if !content.starts_with("--") => {
+                matches!(content, "repeat" | "else" | "do")
+                    || content.ends_with(" then")
+                    || content.ends_with(" do")
+            }
+            _ => false,
+        };
+        let opens_block =
+            self.config.auto_indent && (content.ends_with(['{', '[', '(']) || opens_suite);
 
         self.buffer.newline(self.config.auto_indent);
         if opens_block {

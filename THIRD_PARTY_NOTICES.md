@@ -78,3 +78,19 @@ The source repository references Cargo dependencies by version and lockfile.
 Binary packages must include applicable dependency notices and source offers,
 including the MPL-2.0 source for `nucleo` and `nucleo-matcher`. The repository
 contains no bundled SDK, language-server binary, or proprietary font file.
+
+
+## Language-editing grammars
+
+The bundled Tree-sitter grammars for
+[HTML](https://github.com/tree-sitter/tree-sitter-html),
+[CSS](https://github.com/tree-sitter/tree-sitter-css),
+[SCSS](https://github.com/tree-sitter-grammars/tree-sitter-scss),
+[Less](https://github.com/jimliang/tree-sitter-less),
+[YAML](https://github.com/tree-sitter-grammars/tree-sitter-yaml),
+[TOML](https://github.com/tree-sitter-grammars/tree-sitter-toml),
+[Lua](https://github.com/tree-sitter-grammars/tree-sitter-lua) and
+[Go](https://github.com/tree-sitter/tree-sitter-go) are MIT-licensed. Cargo
+compiles their C parsers and any scanners on the build host. The SCSS grammar
+is pinned to the [upstream MSVC build fix](https://github.com/tree-sitter-grammars/tree-sitter-scss/commit/9ab738d22bb248771d42e8678d1a307d14990df1),
+which keeps the 1.0.0 parser and scanner. The locked grammars use ABI 14 or 15.

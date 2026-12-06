@@ -408,17 +408,9 @@ impl Action {
         use Action::*;
 
         match self {
-            SplitVertical | SplitHorizontal | FocusNext | FocusPrevious | GrowSplit
-            | ShrinkSplit => Some("Split editors are not available in the native application yet"),
             Terminal => Some("The native terminal is planned for a later milestone"),
-            Snippets => Some("The native snippet browser is not available yet"),
-            RecentFiles => Some("Native recent-file history is not available yet"),
             NewTab | NextTab | PreviousTab => {
                 Some("Tab-page actions are not available; use document buffer actions")
-            }
-            CloseView | Refresh | CreateFile | CreateDirectory | RenameFile | DeleteFile
-            | ParentDirectory => {
-                Some("This action has no native keyboard implementation; use the explorer controls")
             }
             ToggleComment | Unindent | ClearInput | Complete | Hover | Definition
             | Implementation | References | RenameSymbol | CodeActions | FormatDocument
@@ -428,7 +420,9 @@ impl Action {
             | Delete | Backspace | DeleteLine | Newline | OpenBelow | Tab | Undo | Redo | Copy
             | Cut | Paste | Save | Quit | New | Help | Submit | SearchNext | Noop | FindFiles
             | LiveGrep | Buffers | Palette | Projects | Explorer | CloseBuffer | NextBuffer
-            | PreviousBuffer => None,
+            | PreviousBuffer | SplitVertical | SplitHorizontal | FocusNext | FocusPrevious
+            | GrowSplit | ShrinkSplit | CloseView | RecentFiles | Snippets | Refresh
+            | CreateFile | CreateDirectory | RenameFile | DeleteFile | ParentDirectory => None,
         }
     }
 }
@@ -589,9 +583,12 @@ impl Keymap {
             ("a", Action::ParentDirectory),
             ("left", Action::ParentDirectory),
             ("d", Action::Submit),
-            ("right", Action::Submit),
+            ("right", Action::Right),
             ("i", Action::CreateFile),
             ("shift-i", Action::CreateDirectory),
+            ("n", Action::CreateFile),
+            ("shift-n", Action::CreateDirectory),
+            ("delete", Action::DeleteFile),
             ("r", Action::RenameFile),
             ("x", Action::DeleteFile),
             ("ctrl-r", Action::Refresh),
@@ -791,13 +788,7 @@ mod availability_tests {
     fn explicit_unavailable_actions_explain_the_missing_feature() {
         let mut editor = crate::editor::Editor::new(Config::default());
 
-        for action in [
-            Action::Terminal,
-            Action::SplitVertical,
-            Action::Snippets,
-            Action::RecentFiles,
-            Action::NewTab,
-        ] {
+        for action in [Action::Terminal, Action::NewTab] {
             assert!(action.unavailable_reason().is_some());
             editor.act(action);
             assert!(editor.error);

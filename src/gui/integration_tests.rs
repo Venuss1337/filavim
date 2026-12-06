@@ -84,6 +84,54 @@ fn gpui_completion_persists_navigates_accepts_and_keeps_focus(cx: &mut TestAppCo
     });
 }
 #[gpui::test]
+fn gpui_panes_share_edits_and_keep_dirty_tabs(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "one", None);
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+
+    let original = view.read_with(cx, |v, _| (v.model.id(), v.model.panes.active()));
+    command(cx, "VSplit");
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("é");
+    cx.simulate_keystrokes("escape");
+    command(cx, "PreviousPane");
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.model.id(), v.model.panes.active()), original);
+        assert_eq!(v.model.editor.buffer.text.to_string(), "éone");
+        assert!(v.viewport.cache.is_some());
+        assert_eq!(v.parked_viewports.len(), 1);
+    });
+    cx.simulate_keystrokes("u");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.text.to_string(), "one")
+    });
+
+    command(cx, "Split");
+    let other = view.update(cx, |v, cx| {
+        let id = v.model.add(Buffer::new(Rope::new(), None), true).unwrap();
+        v.reconcile_editor_state(cx);
+        id
+    });
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("dirty second tab");
+    cx.simulate_keystrokes("escape");
+    command(cx, "ClosePane");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.id(), original.0);
+        let editor = v.model.get(other).unwrap();
+        assert_eq!(editor.buffer.text.to_string(), "dirty second tab");
+        assert!(editor.buffer.dirty());
+    });
+    command(cx, "OnlyPane");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.panes.neighbor(false).is_none());
+        assert_eq!(v.model.order.len(), 2);
+    });
+}
+
+#[gpui::test]
 fn gpui_async_save_preserves_newer_edits(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("saved.txt");
@@ -665,6 +713,394 @@ fn workspace_fixture() -> (tempfile::TempDir, PathBuf) {
     // The headless fixture constructs the document directly, so do the same here.
     let path = crate::files::resolve_path(&path).unwrap();
     (temp, path)
+}
+
+#[gpui::test]
+fn gpui_picker_opens_another_pane_and_preserves_navigation_history(cx: &mut TestAppContext) {
+    let (temp, source) = workspace_fixture();
+    let target = source.with_file_name("target.rs");
+    std::fs::write(&target, "fn target() {}").unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let (view, cx) = fixture(cx, "abc", source.to_str());
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.explorer.index =
+            Some(crate::navigation::build_index(root, &Default::default(), || false).into());
+    });
+
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    command(cx, "Files target");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&target));
+        assert_eq!(v.model.panes.documents().count(), 2);
+    });
+
+    command(cx, "JumpBack");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&source))
+    });
+    command(cx, "JumpForward");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&target))
+    });
+    command(cx, "SearchResults");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.services.panel.as_ref().unwrap().rows[0]
+                .label
+                .contains("target.rs")
+        )
+    });
+}
+
+#[gpui::test]
+fn gpui_project_replacement_uses_dirty_buffers_and_rejects_stale_disk(cx: &mut TestAppContext) {
+    let (temp, open) = workspace_fixture();
+    let closed = open.with_file_name("closed.txt");
+    std::fs::write(&open, "α=1\r\n").unwrap();
+    std::fs::write(&closed, "β=2\nβ=3\n").unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let (view, cx) = fixture(cx, "α=1\r\n", open.to_str());
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.explorer.index =
+            Some(crate::navigation::build_index(root, &Default::default(), || false).into());
+        v.model.editor.buffer.disk_state = Some(crate::files::disk_state(&open).unwrap());
+        v.model.editor.buffer.replace(2..3, "9");
+    });
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    let preview = |cx: &mut VisualTestContext| {
+        command(cx, r"ProjectReplaceRegex (\p{L})=(\d)");
+        cx.simulate_input("$2:$1");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            let panel = v.services.panel.as_ref().unwrap();
+            assert_eq!(panel.rows.len(), 4);
+            assert!(panel.rows.iter().any(|row| row.detail.contains("9:α")));
+        });
+    };
+
+    preview(cx);
+    std::fs::write(&closed, "external").unwrap();
+    cx.simulate_keystrokes("enter");
+    workspace_finish(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.model
+                .editor
+                .message
+                .contains("changed since the replacement preview"),
+            "{}",
+            v.model.editor.message
+        );
+        assert!(v.model.find(&closed).is_none());
+        assert_eq!(v.model.editor.buffer.text, "α=9\r\n");
+    });
+
+    std::fs::write(&closed, "β=2\nβ=3\n").unwrap();
+    preview(cx);
+    cx.simulate_keystrokes("down space");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.services.panel.as_ref().unwrap().rows[0]
+            .label
+            .clone()),
+        "Apply 2 selected replacement(s)"
+    );
+    cx.simulate_keystrokes("space ctrl-enter");
+    workspace_finish(&view, cx);
+    workspace_finish(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.text, "9:α\r\n");
+        assert_eq!(
+            v.model
+                .get(v.model.find(&closed).unwrap())
+                .unwrap()
+                .buffer
+                .text,
+            "2:β\n3:β\n"
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&open).unwrap(), "α=1\r\n");
+    assert_eq!(std::fs::read_to_string(&closed).unwrap(), "β=2\nβ=3\n");
+    cx.simulate_keystrokes("u");
+    view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.text, "α=9\r\n"));
+}
+
+#[gpui::test]
+fn gpui_restores_split_session_and_keeps_moved_tabs_unavailable(cx: &mut TestAppContext) {
+    let (temp, first) = workspace_fixture();
+    let second = first.with_file_name("second.lua");
+    std::fs::write(&second, "left\nright\n").unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let (view, cx) = fixture(cx, "abc", first.to_str());
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    view.update(cx, |v, _| v.services.root = root.clone());
+    command(cx, "VSplit");
+    command(cx, &format!("e {}", second.display()));
+    cx.simulate_keystrokes("end");
+    let previous = view.read_with(cx, |v, _| (v.model.id(), v.model.editor.buffer.cursor));
+    command(cx, "SaveSession");
+    command(cx, "OnlyPane");
+    command(cx, "RestoreSession");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.panes.neighbor(false).is_some());
+        assert_eq!(v.model.order.len(), 2);
+        assert!(v.model.id() > previous.0);
+        assert_eq!(v.model.editor.buffer.cursor, previous.1);
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&second));
+    });
+
+    std::fs::remove_file(&second).unwrap();
+    command(cx, "RestoreSession");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.buffer.path.is_none());
+        assert!(v.model.panes.neighbor(false).is_some());
+        assert!(v.model.find(&first).is_some());
+        assert!(v.model.find(&second).is_none());
+    });
+}
+
+#[gpui::test]
+fn gpui_git_hunks_preserve_the_editor_buffer_and_unrelated_index_entries(cx: &mut TestAppContext) {
+    let executable =
+        crate::setup::executable("git").expect("Git is required for repository fixtures");
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new(&executable)
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "FilaVim Fixture"]);
+    git(&["config", "user.email", "fixture@localhost"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
+
+    let edited = root.join("code.txt");
+    let other = root.join("other.txt");
+    let baseline = format!("first\n{}last\n", "context\n".repeat(12));
+    let working = baseline
+        .replace("first", "changed-first")
+        .replace("last", "changed-last");
+    std::fs::write(&edited, &baseline).unwrap();
+    std::fs::write(&other, "initial\n").unwrap();
+    git(&["add", "--", "code.txt", "other.txt"]);
+    git(&["commit", "-qm", "Initial"]);
+    std::fs::write(&edited, &working).unwrap();
+    std::fs::write(&other, "separately staged\n").unwrap();
+    git(&["add", "--", "other.txt"]);
+
+    let (view, cx) = fixture(cx, &working, edited.to_str());
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.model.editor.buffer.replace(0..0, "UNSAVED ");
+    });
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+
+    command(cx, "GitChanges");
+    cx.simulate_keystrokes("enter enter");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.services.panel.as_ref().unwrap().rows[0]
+                .label
+                .starts_with("Stage @@")
+        );
+    });
+    std::fs::write(&edited, working.replace("changed-first", "external-first")).unwrap();
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.message.contains("Hunk changed"))
+    });
+    assert_eq!(git(&["show", ":code.txt"]), baseline);
+    std::fs::write(&edited, &working).unwrap();
+
+    command(cx, "GitDiff");
+    cx.simulate_keystrokes("enter");
+    let staged = git(&["show", ":code.txt"]);
+    assert!(staged.contains("changed-first"));
+    assert!(!staged.contains("changed-last"));
+    assert_eq!(git(&["show", ":other.txt"]), "separately staged\n");
+    command(cx, "GitDiff staged");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(git(&["show", ":code.txt"]), baseline);
+
+    command(cx, "GitStage");
+    assert_eq!(git(&["show", ":code.txt"]), working);
+    command(cx, "GitUnstage");
+    assert_eq!(git(&["show", ":code.txt"]), baseline);
+    command(cx, "GitCommit Commit the other file");
+    assert_eq!(
+        git(&["log", "-1", "--format=%s"]).trim(),
+        "Commit the other file"
+    );
+    assert_eq!(git(&["show", "HEAD:code.txt"]), baseline);
+    assert_eq!(git(&["show", "HEAD:other.txt"]), "separately staged\n");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.buffer.dirty());
+        assert!(
+            v.model
+                .editor
+                .buffer
+                .text
+                .to_string()
+                .starts_with("UNSAVED ")
+        );
+    });
+    assert_eq!(std::fs::read_to_string(&edited).unwrap(), working);
+}
+
+#[gpui::test]
+fn gpui_local_snippet_picker_inserts_a_real_placeholder_session(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "", Some("fixture.html"));
+    view.update(cx, |v, cx| v.snippet_picker("section".into(), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.mode, Mode::Insert);
+        assert_eq!(v.model.editor.selection(), Some(13..17));
+        assert!(v.model.editor.buffer.text.to_string().contains("<section"));
+    });
+    cx.simulate_input("café");
+    cx.simulate_keystrokes("tab");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.snippet.is_none());
+        assert!(
+            v.model
+                .editor
+                .buffer
+                .text
+                .to_string()
+                .contains("id=\"café\"")
+        );
+    });
+    cx.simulate_keystrokes("escape u u");
+    view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.text, ""));
+}
+
+#[gpui::test]
+fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppContext) {
+    use crate::gui::services::Choice;
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let parent = root.join("source");
+    let file = parent.join("fixture.lua");
+    let renamed = root.join("renamed");
+    let (view, cx) = fixture(cx, "", None);
+
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    let select = |cx: &mut VisualTestContext, label: &str| {
+        view.update(cx, |v, cx| {
+            let index = crate::navigation::build_index(root.clone(), &Default::default(), || false);
+            v.explorer.rows = index
+                .entries
+                .into_iter()
+                .filter(|entry| entry.relative.components().count() == 1)
+                .map(|entry| crate::navigation::TreeRow {
+                    entry,
+                    depth: 0,
+                    expanded: false,
+                })
+                .collect();
+            v.explorer.selected = v
+                .explorer
+                .rows
+                .iter()
+                .position(|row| row.entry.label == label)
+                .unwrap();
+            cx.notify();
+        });
+    };
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.explorer.root = root.clone();
+    });
+
+    command(cx, "NewDirectory source");
+    assert!(parent.is_dir());
+    select(cx, "source");
+    command(cx, "NewFile fixture.lua");
+    workspace_finish(&view, cx);
+    if !file.exists() {
+        workspace_finish(&view, cx);
+    }
+    assert!(file.is_file());
+
+    view.update(cx, |v, cx| {
+        v.explorer.focused = false;
+        v.request(
+            Request::Open {
+                path: file.clone(),
+                revision: v.model.editor.buffer.revision,
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("return 42");
+    cx.simulate_keystrokes("escape");
+    command(cx, "VSplit");
+    command(cx, "ExplorerActions");
+    view.read_with(cx, |v, _| {
+        assert!(v.services.panel.as_ref().unwrap().rows.iter().any(
+            |row| matches!(&row.choice, Choice::Command(command) if command == "RenameEntry")
+        ));
+    });
+    cx.simulate_keystrokes("escape");
+    command(cx, "RenameEntry renamed");
+    workspace_finish(&view, cx);
+    cx.simulate_keystrokes("left enter");
+    workspace_finish(&view, cx);
+    let renamed_file = renamed.join("fixture.lua");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.find(&renamed_file), Some(v.model.id()));
+        assert!(v.model.editor.buffer.dirty());
+        assert_eq!(
+            v.model.panes.documents().collect::<Vec<_>>(),
+            vec![v.model.id(); 2]
+        );
+    });
+
+    select(cx, "renamed");
+    command(cx, "DeleteEntry");
+    workspace_finish(&view, cx);
+    cx.simulate_keystrokes("left enter");
+    workspace_finish(&view, cx);
+    assert!(!renamed.exists());
+    view.read_with(cx, |v, _| {
+        let buffer = &v.model.editor.buffer;
+        assert!(buffer.path.is_none());
+        assert!(buffer.dirty());
+        assert_eq!(buffer.text, "return 42");
+    });
 }
 
 #[gpui::test]

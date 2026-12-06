@@ -374,12 +374,12 @@ fn language_ecosystems_acceptance() {
 
     std::fs::write(
         root.join("tsconfig.json"),
-        r#"{"compilerOptions":{"strict":true},"files":["main.ts"]}"#,
+        r#"{"compilerOptions":{"strict":true,"jsx":"preserve"},"include":["*.ts","*.tsx"]}"#,
     )
     .unwrap();
     std::fs::write(
         root.join("eslint.config.cjs"),
-        "module.exports = [{ files: ['**/*.ts'], rules: { semi: ['error', 'always'] } }];\n",
+        "module.exports = [{ files: ['**/*.ts', '**/*.tsx'], languageOptions: { parser: require('@typescript-eslint/parser') }, rules: { semi: ['error', 'always'] } }];\n",
     )
     .unwrap();
     let ts =
@@ -398,7 +398,16 @@ fn language_ecosystems_acceptance() {
     assert!(editor.services.runtime("eslint").is_empty());
     eprintln!("REAL ESLint: missing project dependency surfaced in manager");
 
-    project_dependencies(&data, &root, &["eslint@9.39.1", "tailwindcss@3.4.19"]);
+    project_dependencies(
+        &data,
+        &root,
+        &[
+            "eslint@9.39.1",
+            "@typescript-eslint/parser@8.48.1",
+            "typescript@5.9.3",
+            "tailwindcss@3.4.19",
+        ],
+    );
     std::fs::write(
         root.join("tailwind.config.cjs"),
         "module.exports = { content: ['./*.html'], theme: { extend: {} }, plugins: [] };\n",
@@ -465,6 +474,35 @@ fn language_ecosystems_acceptance() {
     assert_eq!(editor.documents.editor.buffer.text.to_string(), ts);
     eprintln!(
         "REAL ESLint: applied and undid quick fix, isolated diagnostic clearing/stop/restart, retained TS completion"
+    );
+
+    let tsx = "const title: string = 'example'\nconst wrong: string = 42;\nexport const view = <section>{title}</section>;\n";
+    editor.open("sample.tsx", tsx, tsx.find('\n').unwrap(), Mode::Normal);
+    editor.services.control("eslint", true, true);
+    editor.ready("eslint");
+    editor.wait("TSX diagnostics from ESLint and TypeScript", |fixture| {
+        fixture.diagnostic("eslint", "Missing semicolon")
+            && fixture.diagnostic("typescript-language-server", "not assignable")
+    });
+    editor.request(Kind::Actions);
+    editor.select(Kind::Actions, |row| {
+        row.label.to_lowercase().contains("semi")
+            && matches!(&row.choice, Choice::Action(action) if action.server.starts_with("eslint@"))
+    });
+    editor.accept_edit();
+    assert!(
+        editor
+            .documents
+            .editor
+            .buffer
+            .text
+            .to_string()
+            .starts_with("const title: string = 'example';")
+    );
+    assert!(editor.documents.editor.buffer.undo());
+    assert_eq!(editor.documents.editor.buffer.text.to_string(), tsx);
+    eprintln!(
+        "REAL ESLint TSX: TypeScript parser 8.48.1, JSX and types parsed, fix accepted and undone"
     );
 
     let html = "<div class=\"flex-co\"></div>";
@@ -546,4 +584,86 @@ fn missing_go_toolchain_acceptance() {
     });
     eprintln!("REAL Go prerequisite: manager status and install both reported missing Go");
     editor.shutdown();
+}
+
+#[test]
+#[ignore = "opt-in real Tailwind v4 language server and npm project fixture"]
+fn tailwind_v4_css_entrypoint_acceptance() {
+    let temporary = tempfile::tempdir().unwrap();
+    let data = std::env::var_os("FILAVIM_ECOSYSTEM_TOOLS")
+        .map_or_else(|| temporary.path().join("tools"), PathBuf::from);
+    let root = temporary.path().join("css-first");
+    let plain = temporary.path().join("plain");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&plain).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"private":true}"#).unwrap();
+
+    for id in ["html-language-server", "tailwindcss"] {
+        if !load(&data).unwrap().installed.contains_key(id) {
+            operation(&data, &root, Operation::Install(id.into()));
+        }
+        eprintln!("REAL {id} {}", load(&data).unwrap().installed[id].version);
+    }
+    project_dependencies(&data, &root, &["tailwindcss@4.3.5"]);
+    std::fs::write(
+        root.join("app.css"),
+        "@import \"tailwindcss\";\n@theme { --color-filavim-lime: #abc123; }\n",
+    )
+    .unwrap();
+
+    let mut editor = EditorFixture::new(&data, &root);
+    let source = "<main class=\"flex grid bg-filavim-l\">Demo</main>";
+    let prefix = source.find("bg-filavim-l").unwrap() + "bg-filavim-l".len();
+    editor.open("index.html", source, prefix, Mode::Insert);
+    editor.wait("untrusted workspace resolved", |fixture| {
+        fixture.services.manager.has_snapshot
+    });
+    assert!(editor.services.runtime("tailwindcss").is_empty());
+    assert!(editor.services.runtime("html-language-server").is_empty());
+
+    editor.trust(true);
+    editor.ready("html-language-server");
+    editor.ready("tailwindcss");
+    editor.wait(
+        "Tailwind conflict diagnostic from the CSS-first project",
+        |fixture| fixture.diagnostic("tailwindcss", "same CSS properties"),
+    );
+    editor.completion("bg-filavim-lime", "bg-filavim-lime", "tailwindcss");
+    editor.documents.editor.set_mode(Mode::Normal);
+    editor.documents.editor.buffer.cursor = source.find("bg-filavim-l").unwrap() + 4;
+    editor.services.update(&editor.documents);
+    editor.request(Kind::Hover);
+    editor.select(Kind::Hover, |row| {
+        row.label.contains("--color-filavim-lime")
+    });
+    editor.open("ordinary.html", "<but", 4, Mode::Insert);
+    editor.completion("button", "<button", "html-language-server");
+
+    editor.services.control("tailwindcss", false, false);
+    editor.services.update(&editor.documents);
+    assert!(editor.services.runtime("tailwindcss").is_empty());
+    assert!(editor.services.completion_ready(&editor.documents));
+    editor.services.control("tailwindcss", true, true);
+    editor.services.update(&editor.documents);
+    editor.ready("tailwindcss");
+    editor.open("restart.html", source, prefix, Mode::Insert);
+    editor.wait("Tailwind project reloaded", |fixture| {
+        fixture.diagnostic("tailwindcss", "same CSS properties")
+    });
+    editor.completion("bg-filavim-lime", "bg-filavim-lime", "tailwindcss");
+    editor.trust(false);
+    assert!(editor.services.runtime("tailwindcss").is_empty());
+    assert!(editor.services.runtime("html-language-server").is_empty());
+
+    operation(&data, &plain, Operation::TrustWorkspace(true));
+    editor.root = plain.clone();
+    editor.services.root = plain;
+    editor.open("index.html", "<but", 4, Mode::Insert);
+    editor.ready("html-language-server");
+    assert!(editor.services.runtime("tailwindcss").is_empty());
+    editor.completion("button", "<button", "html-language-server");
+    editor.shutdown();
+    eprintln!(
+        "REAL Tailwind 4.3.5: CSS-first utility completion, hover, conflict diagnostics, HTML completion, stop/restart, trust and project switching"
+    );
 }

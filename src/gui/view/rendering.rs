@@ -1,5 +1,6 @@
 //! Visible-row shaping, hit testing, painting and cursor targets. Animation runs in CursorView.
 use super::*;
+use crate::gui::panes::{PaneId, ViewPosition};
 
 const GUTTER: f32 = 68.0;
 const PADDING: f32 = 12.0;
@@ -17,7 +18,7 @@ pub(super) struct Row {
 pub(super) struct Cache {
     document: u64,
     revision: u64,
-    epoch: u64,
+    syntax_generation: Option<u64>,
     top: usize,
     left: usize,
     columns: usize,
@@ -28,11 +29,17 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    fn matches_content(&self, editor: &crate::editor::Editor, epoch: u64, columns: usize) -> bool {
+    fn matches_content(
+        &self,
+        editor: &crate::editor::Editor,
+        left: usize,
+        syntax_generation: Option<u64>,
+        columns: usize,
+    ) -> bool {
         self.document == editor.document_id
-            && self.epoch == epoch
+            && self.syntax_generation == syntax_generation
             && self.revision == editor.buffer.revision
-            && self.left == editor.left
+            && self.left == left
             && self.columns == columns
             && self.search == editor.last_search
     }
@@ -47,6 +54,20 @@ struct CommandLine {
 }
 
 impl EditorView {
+    pub(super) fn invalidate_document_rows(&mut self, document: u64) {
+        for viewport in
+            std::iter::once(&mut self.viewport).chain(self.parked_viewports.values_mut())
+        {
+            if viewport
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.document == document)
+            {
+                viewport.cache = None;
+            }
+        }
+    }
+
     pub(super) fn char_at(&self, position: Point<Pixels>) -> Option<usize> {
         self.viewport.char_at(position, self.line_height())
     }
@@ -57,15 +78,22 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut position = ViewPosition::capture(&self.model.editor);
         let line_height = self.line_height();
-        self.viewport.prepare_rows(
+        let page_height = self.viewport.prepare_rows(
             bounds,
-            line_height,
-            &mut self.model.editor,
+            ViewportSource {
+                editor: &self.model.editor,
+                position: &mut position,
+                line_height,
+            },
             &self.services,
             &self.theme,
             window,
         );
+        self.model.editor.top = position.top;
+        self.model.editor.left = position.left;
+        self.model.editor.page_height = page_height;
         self.prepare_editor_cursor(bounds, window, cx);
     }
 
@@ -270,12 +298,132 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.painted_frames += 1;
-        let editor = &self.model.editor;
-        let Some(cache) = &self.viewport.cache else {
+        self.viewport.paint_rows(
+            bounds,
+            PanePaint {
+                editor: &self.model.editor,
+                cursor: Some(self.model.editor.buffer.cursor),
+                selection: self.model.selection(),
+                marked: self.model.marked.as_ref(),
+                services: &self.services,
+                theme: &self.theme,
+                line_height: self.line_height(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn prepare_pane(
+        &mut self,
+        id: PaneId,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == self.model.panes.active() {
+            self.prepare(bounds, window, cx);
+            return;
+        }
+
+        let Some((document, position)) = self.model.parked_view(id) else {
+            return;
+        };
+        let Some(editor) = self.model.get(document) else {
+            return;
+        };
+        let mut position = position.unwrap_or_else(|| ViewPosition::capture(editor));
+        position.rebase(&editor.buffer);
+        let line_height = self.line_height();
+        let viewport = self
+            .parked_viewports
+            .entry(id)
+            .or_insert_with(TextViewport::new);
+        viewport.follow_cursor = false;
+        viewport.prepare_rows(
+            bounds,
+            ViewportSource {
+                editor,
+                position: &mut position,
+                line_height,
+            },
+            &self.services,
+            &self.theme,
+            window,
+        );
+        self.model.panes.get_mut(id).unwrap().position = Some(position);
+    }
+
+    pub(super) fn paint_pane(
+        &mut self,
+        id: PaneId,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == self.model.panes.active() {
+            self.paint(bounds, window, cx);
+            return;
+        }
+
+        let Some(pane) = self.model.panes.get(id) else {
+            return;
+        };
+        let Some(editor) = self.model.get(pane.document) else {
+            return;
+        };
+        let Some(viewport) = self.parked_viewports.get(&id) else {
+            return;
+        };
+        let selection = pane
+            .position
+            .and_then(|position| {
+                let anchor = position.anchor?;
+                let end = anchor.max(position.cursor);
+                Some(anchor.min(position.cursor)..editor.buffer.next(end))
+            })
+            .unwrap_or(0..0);
+        viewport.paint_rows(
+            bounds,
+            PanePaint {
+                editor,
+                cursor: None,
+                selection,
+                marked: None,
+                services: &self.services,
+                theme: &self.theme,
+                line_height: self.line_height(),
+            },
+            window,
+            cx,
+        );
+    }
+}
+
+struct PanePaint<'a> {
+    editor: &'a crate::editor::Editor,
+    cursor: Option<usize>,
+    selection: Range<usize>,
+    marked: Option<&'a Range<usize>>,
+    services: &'a crate::gui::services::Services,
+    theme: &'a Theme,
+    line_height: f32,
+}
+
+impl TextViewport {
+    fn paint_rows(
+        &self,
+        bounds: Bounds<Pixels>,
+        pane: PanePaint<'_>,
+        window: &mut Window,
+        cx: &mut Context<EditorView>,
+    ) {
+        let editor = pane.editor;
+        let Some(cache) = &self.cache else {
             return;
         };
 
-        let gutter = self.viewport.gutter;
+        let gutter = self.gutter;
         let mask = ContentMask {
             bounds: Bounds::new(
                 point(bounds.left() + px(gutter), bounds.top()),
@@ -285,29 +433,32 @@ impl EditorView {
                 ),
             ),
         };
-        let selection = self.model.selection();
-        let cursor = editor.buffer.cursor;
+        let selection = pane.selection;
+        let cursor = pane.cursor;
+        let cursor_row = cursor.map(|at| editor.buffer.text.char_to_line(at));
         let active_match = editor.search_revision == editor.buffer.revision
-            && editor
-                .search_ranges
-                .binary_search_by_key(&cursor, |range| range.start)
-                .is_ok();
+            && cursor.is_some_and(|at| {
+                editor
+                    .search_ranges
+                    .binary_search_by_key(&at, |range| range.start)
+                    .is_ok()
+            });
 
         window.with_content_mask(Some(mask), |window| {
             for row in &cache.lines {
-                if editor.buffer.row() == row.source.row {
+                if cursor_row == Some(row.source.row) {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(bounds.left(), row.origin.y),
-                            size(bounds.size.width, px(self.line_height())),
+                            size(bounds.size.width, px(pane.line_height)),
                         ),
-                        self.theme.active_line,
+                        pane.theme.active_line,
                     ));
                 }
 
-                let active_match_byte = (active_match
-                    && (row.source.start..=row.source.end).contains(&cursor))
-                .then(|| row.source.byte_for_char(cursor));
+                let active_match_byte = cursor
+                    .filter(|at| active_match && (row.source.start..=row.source.end).contains(at))
+                    .map(|at| row.source.byte_for_char(at));
 
                 for range in &row.search_bytes {
                     let left = row.shape.x_for_index(range.start);
@@ -315,12 +466,12 @@ impl EditorView {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(row.origin.x + left, row.origin.y),
-                            size((right - left).max(px(1.)), px(self.line_height())),
+                            size((right - left).max(px(1.)), px(pane.line_height)),
                         ),
                         if active_match_byte == Some(range.start) {
-                            self.theme.selection
+                            pane.theme.selection
                         } else {
-                            self.theme.search
+                            pane.theme.search
                         },
                     ));
                 }
@@ -334,7 +485,7 @@ impl EditorView {
                             .byte_for_char(selection.start.max(row.source.start)),
                     );
                     let end = if selection.end > row.source.end {
-                        row.shape.width + self.viewport.cell
+                        row.shape.width + self.cell
                     } else {
                         row.shape
                             .x_for_index(row.source.byte_for_char(selection.end))
@@ -343,13 +494,13 @@ impl EditorView {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(row.origin.x + start, row.origin.y),
-                            size((end - start).max(px(1.)), px(self.line_height())),
+                            size((end - start).max(px(1.)), px(pane.line_height)),
                         ),
-                        self.theme.selection,
+                        pane.theme.selection,
                     ));
                 }
 
-                if let Some(marked) = &self.model.marked
+                if let Some(marked) = pane.marked
                     && marked.end > row.source.start
                     && marked.start <= row.source.end
                 {
@@ -361,17 +512,17 @@ impl EditorView {
                         Bounds::new(
                             point(
                                 row.origin.x + start,
-                                row.origin.y + px(self.line_height() - 2.),
+                                row.origin.y + px(pane.line_height - 2.),
                             ),
                             size((end - start).max(px(1.)), px(1.)),
                         ),
-                        self.theme.accent,
+                        pane.theme.accent,
                     ));
                 }
 
                 if let Err(error) = row
                     .shape
-                    .paint(row.origin, px(self.line_height()), window, cx)
+                    .paint(row.origin, px(pane.line_height), window, cx)
                 {
                     eprintln!("Text paint: {error}");
                 }
@@ -380,7 +531,7 @@ impl EditorView {
 
         if editor.config.line_numbers {
             for row in &cache.lines {
-                let diagnostic = self
+                let diagnostic = pane
                     .services
                     .current_diagnostics(editor.document_id, editor.buffer.revision)
                     .find_map(|report| {
@@ -398,11 +549,11 @@ impl EditorView {
                             point(bounds.left() + px(4.), row.origin.y + px(6.)),
                             size(px(4.), px(10.)),
                         ),
-                        self.theme.diagnostic(diagnostic.severity),
+                        pane.theme.diagnostic(diagnostic.severity),
                     ));
                 }
 
-                let active = editor.buffer.row() == row.source.row;
+                let active = cursor_row == Some(row.source.row);
                 let number = if active {
                     &row.active_number
                 } else {
@@ -417,7 +568,7 @@ impl EditorView {
                     },
                     row.origin.y,
                 );
-                if let Err(error) = number.paint(origin, px(self.line_height()), window, cx) {
+                if let Err(error) = number.paint(origin, px(pane.line_height), window, cx) {
                     eprintln!("Gutter paint: {error}");
                 }
             }
@@ -425,13 +576,12 @@ impl EditorView {
             for index in cache.lines.len()..cache.rows {
                 let origin = point(
                     bounds.left() + px(14.),
-                    bounds.top() + index as f32 * px(self.line_height()),
+                    bounds.top() + index as f32 * px(pane.line_height),
                 );
 
-                if let Err(error) =
-                    cache
-                        .end_marker
-                        .paint(origin, px(self.line_height()), window, cx)
+                if let Err(error) = cache
+                    .end_marker
+                    .paint(origin, px(pane.line_height), window, cx)
                 {
                     eprintln!("End-of-file gutter paint: {error}");
                 }
@@ -530,6 +680,12 @@ fn shape(window: &Window, text: &str, font_size: f32, color: Hsla) -> ShapedLine
     )
 }
 
+struct ViewportSource<'a> {
+    editor: &'a crate::editor::Editor,
+    position: &'a mut ViewPosition,
+    line_height: f32,
+}
+
 pub(super) struct TextViewport {
     command_line: Option<CommandLine>,
     pub(super) bounds: Option<Bounds<Pixels>>,
@@ -537,6 +693,8 @@ pub(super) struct TextViewport {
     pub(super) gutter: f32,
     pub(super) cache: Option<Cache>,
     pub(super) follow_cursor: bool,
+    scroll_x: f32,
+    scroll_y: f32,
     pub(super) shaped_rows: u64,
     pub(super) reused_rows: u64,
 }
@@ -568,19 +726,46 @@ impl TextViewport {
             gutter: GUTTER,
             cache: None,
             follow_cursor: true,
+            scroll_x: 0.,
+            scroll_y: 0.,
             shaped_rows: 0,
             reused_rows: 0,
         }
     }
+    pub(super) fn scroll_delta(
+        &mut self,
+        event: &ScrollWheelEvent,
+        line_height: f32,
+    ) -> (isize, isize) {
+        let delta = event.delta.pixel_delta(px(line_height));
+        let (mut x, mut y) = (f32::from(delta.x), f32::from(delta.y));
+        if event.modifiers.shift && x == 0. {
+            std::mem::swap(&mut x, &mut y);
+        }
+        self.scroll_y -= y / line_height;
+        self.scroll_x -= x / f32::from(self.cell).max(1.);
+
+        let rows = self.scroll_y.trunc() as isize;
+        let columns = self.scroll_x.trunc() as isize;
+        self.scroll_y -= rows as f32;
+        self.scroll_x -= columns as f32;
+        self.follow_cursor = false;
+        (rows, columns)
+    }
+
     fn prepare_rows(
         &mut self,
         bounds: Bounds<Pixels>,
-        line_height: f32,
-        editor: &mut crate::editor::Editor,
+        source: ViewportSource<'_>,
         services: &crate::gui::services::Services,
         theme: &Theme,
         window: &Window,
-    ) {
+    ) -> usize {
+        let ViewportSource {
+            editor,
+            position,
+            line_height,
+        } = source;
         let font = font(FONT_FAMILY);
         let font_id = window.text_system().resolve_font(&font);
         self.cell = window
@@ -600,45 +785,50 @@ impl TextViewport {
         let columns = ((bounds.size.width - px(gutter + PADDING)) / self.cell)
             .floor()
             .max(1.) as usize;
-        editor.page_height = rows.saturating_sub(1).max(1);
+        let page_height = rows.saturating_sub(1).max(1);
+        position.top = position
+            .top
+            .min(editor.buffer.text.len_lines().saturating_sub(1));
 
         if self.follow_cursor {
             let row = editor.buffer.row();
 
-            if row < editor.top {
-                editor.top = row;
-            } else if row >= editor.top + editor.page_height {
-                editor.top = row + 1 - editor.page_height;
+            if row < position.top {
+                position.top = row;
+            } else if row >= position.top + page_height {
+                position.top = row + 1 - page_height;
             }
 
             let column = editor.buffer.column(editor.config.tab_width);
 
-            if column < editor.left {
-                editor.left = column;
-            } else if column >= editor.left + columns.saturating_sub(2).max(1) {
-                editor.left = column.saturating_sub(columns.saturating_sub(3));
+            if column < position.left {
+                position.left = column;
+            } else if column >= position.left + columns.saturating_sub(2).max(1) {
+                position.left = column.saturating_sub(columns.saturating_sub(3));
             }
 
             self.follow_cursor = false;
         }
 
+        let syntax_generation = services
+            .syntax_snapshot(editor.document_id)
+            .map(|snapshot| snapshot.generation);
         // Vertical scrolling can reuse overlapping rows if their contents and widths still match.
-        let reusable_rows = self
-            .cache
-            .as_ref()
-            .is_some_and(|cache| cache.matches_content(editor, services.epoch, columns));
+        let reusable_rows = self.cache.as_ref().is_some_and(|cache| {
+            cache.matches_content(editor, position.left, syntax_generation, columns)
+        });
         let same_viewport = reusable_rows
             && self
                 .cache
                 .as_ref()
-                .is_some_and(|cache| cache.top == editor.top && cache.rows == rows);
+                .is_some_and(|cache| cache.top == position.top && cache.rows == rows);
 
         if !same_viewport {
             let reusable = self.cache.take().filter(|_| reusable_rows);
             let mut previous = reusable.into_iter().flat_map(|c| c.lines).peekable();
             let mut lines = Vec::with_capacity(rows);
 
-            for row in editor.top..(editor.top + rows).min(editor.buffer.text.len_lines()) {
+            for row in position.top..(position.top + rows).min(editor.buffer.text.len_lines()) {
                 while previous.peek().is_some_and(|r| r.source.row < row) {
                     previous.next();
                 }
@@ -654,7 +844,7 @@ impl TextViewport {
                 let source = VisibleLine::new(
                     &editor.buffer,
                     row,
-                    editor.left,
+                    position.left,
                     columns,
                     editor.config.tab_width,
                 );
@@ -711,9 +901,9 @@ impl TextViewport {
             self.cache = Some(Cache {
                 document: editor.document_id,
                 revision: editor.buffer.revision,
-                epoch: services.epoch,
-                top: editor.top,
-                left: editor.left,
+                syntax_generation,
+                top: position.top,
+                left: position.left,
                 columns,
                 rows,
                 lines,
@@ -727,13 +917,14 @@ impl TextViewport {
                 row.origin = point(
                     bounds.left()
                         + px(gutter)
-                        + (row.source.column as f32 - editor.left as f32) * self.cell,
+                        + (row.source.column as f32 - position.left as f32) * self.cell,
                     bounds.top() + i as f32 * px(line_height),
                 );
             }
         }
 
         self.bounds = Some(bounds);
+        page_height
     }
 }
 

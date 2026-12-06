@@ -57,6 +57,16 @@ domain data, explicit units and logical whitespace. Prefer local readability to
 extra layers. Reuse existing feedback and diagnostics; collect only the identities
 needed to explain a decision. See [debugging workflows](docs/DEBUGGING.md).
 
+Before each implementation commit, reread the changed production source and trace
+its main success and error paths. Check the owner of new state and simplify
+indirection or duplicated decisions. Use descriptive Rust names and blank lines
+to separate distinct operations inside substantial functions.
+
+Before each substantive commit, reread the actual production diff. Trace the
+operation and its error and cleanup paths across owners. Make new state explicit
+and simplify avoidable control flow or forwarding even when the tests pass.
+Keep functional state separate from native presentation.
+
 ## Validation and preservation
 
 Preserve existing uncommitted work. Do not reset, commit unrelated changes, or alter

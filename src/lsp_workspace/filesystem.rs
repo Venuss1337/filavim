@@ -204,6 +204,58 @@ pub(super) fn target(uri: &Value) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Create one project directory using the same path rules as ordered resource edits.
+pub(crate) fn create_directory(root: &Path, requested: &Path) -> Result<()> {
+    let path = target(&Value::String(crate::lsp::uri(requested)?))?;
+    let root = target(&Value::String(crate::lsp::uri(root)?))?;
+    ensure!(
+        path != root && relative_path(&path, &root).is_some(),
+        "Directory destination is outside the project"
+    );
+
+    let parent = path.parent().context("Directory has no parent")?;
+    let identity = directory_identity(parent)?;
+    let _guards = commit_guards(std::iter::once(path.clone()))?;
+    check_components(&path)?;
+    ensure!(
+        directory_identity(parent)? == identity,
+        "Directory parent changed before creation"
+    );
+    mkdir_at(parent, &path, identity)
+        .with_context(|| format!("Cannot create directory {}", path.display()))
+}
+
+#[cfg(unix)]
+fn mkdir_at(parent: &Path, path: &Path, expected: Option<[u64; 2]>) -> Result<()> {
+    use std::os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    };
+
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent)?;
+    ensure!(
+        files::file_identity(&directory)? == expected,
+        "Directory parent changed before creation"
+    );
+    let name = path
+        .file_name()
+        .context("Directory has no final component")?;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // The verified directory handle anchors creation if a pathname is redirected.
+    if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mkdir_at(_parent: &Path, path: &Path, _expected: Option<[u64; 2]>) -> Result<()> {
+    Ok(std::fs::create_dir(path)?)
+}
+
 pub(super) fn scan_cancellable(
     path: &Path,
     count: &mut usize,

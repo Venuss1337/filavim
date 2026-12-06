@@ -364,7 +364,16 @@ pub fn defaults(language: &str) -> Vec<(&'static str, &'static str)> {
             ("const", "const ${1:name} = ${2:value};$0"),
         ],
         "go" => vec![("func", "func ${1:name}(${2}) {\n    $0\n}")],
-        _ => vec![("for", "for (${1}) {\n    $0\n}")],
+        "html" => vec![("section", "<section id=\"${1:name}\">\n    $0\n</section>")],
+        "css" | "scss" | "less" => vec![(
+            "rule",
+            "${1:.selector} {\n    ${2:color}: ${3:inherit};\n    $0\n}",
+        )],
+        "yaml" => vec![("list", "${1:key}:\n  - ${2:value}\n$0")],
+        "toml" => vec![("table", "[${1:table}]\n${2:key} = \"${3:value}\"\n$0")],
+        "lua" => vec![("function", "local function ${1:name}(${2})\n    $0\nend")],
+        "c" | "cpp" => vec![("for", "for (${1}) {\n    $0\n}")],
+        _ => Vec::new(),
     }
 }
 

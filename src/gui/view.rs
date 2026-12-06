@@ -5,12 +5,19 @@
 //! are coalesced through a bounded async channel. Cursor animation is a sibling
 //! entity, not another editing authority or a reason to reshape document text.
 mod commands;
+mod explorer_view;
 mod files;
+mod git_view;
 mod interaction;
 mod layout;
+mod navigation_view;
 mod overlays;
+mod pane_view;
+mod project_state_view;
 mod rendering;
+mod replacement_view;
 mod smoke;
+mod snippet_view;
 
 #[cfg(all(test, feature = "gpui-tests"))]
 #[path = "integration_tests.rs"]
@@ -84,19 +91,22 @@ pub struct EditorView {
     wallpaper: Entity<super::wallpaper::Wallpaper>,
 
     viewport: TextViewport,
+    parked_viewports: std::collections::BTreeMap<super::panes::PaneId, TextViewport>,
+    split_bounds: std::collections::BTreeMap<u64, Bounds<Pixels>>,
+    dragging_split: Option<(u64, super::panes::Axis)>,
 
     files: FileLifecycle,
     prompt: bool,
     dragging: bool,
-    // Wheel events can move less than one row or column. Carry the remainder to the next event.
-    scroll_y: f32,
-    scroll_x: f32,
-
     pub painted_frames: u64,
 
     confirmation: Option<Confirmation>,
 
     recovery: Option<crate::recovery::Recovery>,
+    project_state: project_state_view::ProjectStateView,
+    replacement: replacement_view::ReplacementView,
+    navigation: navigation_view::NavigationView,
+    snippet_request: u64,
     recovered_sources: std::collections::BTreeMap<u64, PathBuf>,
 
     search_key: Option<search_refresh::Key>,
@@ -174,11 +184,12 @@ impl EditorView {
             wallpaper,
             focus,
             viewport: TextViewport::new(),
+            parked_viewports: Default::default(),
+            split_bounds: Default::default(),
+            dragging_split: None,
             files: Default::default(),
             prompt: false,
             dragging: false,
-            scroll_y: 0.,
-            scroll_x: 0.,
             painted_frames: 0,
             confirmation: None,
             recovery: if cfg!(test) {
@@ -188,6 +199,10 @@ impl EditorView {
                     crate::config::Config::path().with_file_name("recovery"),
                 ))
             },
+            project_state: Default::default(),
+            replacement: Default::default(),
+            navigation: Default::default(),
+            snippet_request: 0,
             recovered_sources: Default::default(),
             search_key: None,
             search_generation: Default::default(),
@@ -202,6 +217,9 @@ impl EditorView {
 
         if self.services.workspace_changed {
             self.services.workspace_changed = false;
+            for (from, to) in self.services.renamed_paths.drain(..) {
+                self.explorer.rename_path(&from, &to);
+            }
             self.explorer
                 .refresh(self.model.editor.config.navigation.clone());
         }
@@ -209,6 +227,11 @@ impl EditorView {
         self.workspace_confirmation(cx);
         self.service_notifications(cx);
         self.poll_recovery(cx);
+        if explorer_changed && self.explorer.focused && !self.explorer.rows.is_empty() {
+            self.explorer_scroll
+                .scroll_to_item(self.explorer.selected, ScrollStrategy::Top);
+        }
+
         if services_changed || explorer_changed {
             self.reconcile_editor_state(cx);
         }

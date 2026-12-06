@@ -117,6 +117,28 @@ back into editing or reshape the document just because a corner moved.
 
 ## Asynchronous lifecycles
 
+### Project workflows
+
+The [explorer](../src/gui/explorer.rs) owns indexed paths, expansion and tree
+selection. File creation, rename and deletion use the ordered workspace edit
+planner and reconcile open documents through the same path as server edits.
+Directory creation uses the workspace path checks and the serialized file job.
+
+[Project state](../src/gui/project_state.rs) persists bounded recents and one
+session. It stores tab and pane metadata with no buffer text. Startup reads
+tracked disk snapshots on the executor and gives restored documents fresh IDs.
+Recovery owns unsaved text, and the language manager continues to own trust.
+
+[Navigation](../src/gui/view/navigation_view.rs) retains bounded result rows
+and history locations and cancels superseded search jobs. [Project
+replacement](../src/gui/project_replace.rs) retains only bounded match edits
+and their source identities. The workspace planner verifies captured
+baselines before interpreting positions and revalidates them at execution.
+[Git](../src/git.rs) owns subprocess arguments and index operations, while
+the [Git view](../src/gui/view/git_view.rs) maps rows to explicit actions.
+[Snippet insertion](../src/gui/view/snippet_view.rs) reuses the LSP expansion
+and numbered field session.
+
 ### File operations and documents
 
 `Editor::act`/commands return typed `Request`s. `EditorView::request` handles
@@ -125,6 +147,21 @@ executor. The view admits one file job at a time, while editing can continue. Do
 search has its own debounced generation/task and never holds the file busy flag.
 Ordinary Open adds or switches a document; reload uses document/revision validation.
 Save/search results route to their owning document, including inactive tabs.
+
+[Documents](../src/gui/documents.rs) owns one model per live tab. A
+[pane](../src/gui/panes.rs) holds the ID of a displayed document and its parked
+cursor, selection and scroll position. Focus parks the outgoing position and
+projects the next one through the document's bounded edit journal. All edits,
+undo history, revisions, saving, recovery and LSP identity belong to the document.
+Closing or collapsing panes changes the layout alone. Closing a tab reconciles
+every pane showing it.
+
+[Pane rendering](../src/gui/view/pane_view.rs) uses one viewport cache per visible
+pane. The focused cache owns current hit testing and input geometry. Parked
+caches shape visible rows from the same authoritative buffers. Parsed syntax
+generations invalidate only the matching document's visible caches. The focused
+pane owns completion and other document-scoped popups. Changing pane focus
+cancels the outgoing pending requests before synchronizing the next view.
 
 File-backed Buffers retain the disk state returned by a verified open or save.
 `files::DiskState` combines streaming SHA-256 content verification with creation
@@ -206,6 +243,12 @@ Signature help has its own panel state so completion and parameter assistance ca
 coexist. Hover/diagnostics/actions use existing native floating presentations.
 Request routing belongs in Services, placement in `popup.rs`, styling in
 `floating.rs`; do not make the status line another interactive selection model.
+
+The shared [file association table](../src/language.rs) supplies LSP language IDs,
+the syntax grammar selector, and language-aware editing. The syntax worker
+retains the outer document tree for incremental edits. HTML can add bounded
+inline script and style spans from Tree-sitter included ranges without retaining
+a second document buffer.
 
 Syntax jobs/results carry document, revision and generation. Services validates all
 three, retains live-document state, and requests viewport projection of old spans

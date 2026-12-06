@@ -508,6 +508,10 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                         signature.0
                     };
 
+                    if pending.kind == Kind::Hover && pending.parent != 0 && text.is_empty() {
+                        return Prepared::Panel(pending, rows);
+                    }
+
                     rows.push(Row {
                         label: if text.is_empty() {
                             "No information".into()

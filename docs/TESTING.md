@@ -22,9 +22,10 @@ The ecosystem fixtures use the same editor services and wait on worker events.
 Run with Go on PATH for full acceptance. The second fixture requires a separate
 process with Go omitted from PATH. On an interactive Windows desktop, the HTML
 smoke opens a GPUI window, installs the shared package in temporary storage,
-renders a real completion popup and accepts `button` through the Enter handler.
+renders a real completion popup in a split and accepts `button` through the Enter handler.
 
 ```powershell
+cargo test --locked --no-default-features --lib tailwind_v4_css_entrypoint_acceptance -- --ignored --nocapture --test-threads=1
 cargo test --locked --no-default-features --lib language_ecosystems_acceptance -- --ignored --nocapture --test-threads=1
 cargo test --locked --no-default-features --lib missing_go_toolchain_acceptance -- --ignored --nocapture --test-threads=1
 # Use an isolated directory and an HTML fixture containing exactly <but
@@ -98,6 +99,7 @@ Nested support files are not standalone Cargo targets.
 | `tests/editor.rs` | Buffer/modal editing and keymap public behavior |
 | `tests/file_safety.rs` | Real temporary files, save jobs and editing/save/conflict combinations |
 | `tests/checkpoint2.rs`, `lsp_manager.rs` | Documents, mock protocol, services, workspace edits and ownership |
+| `src/gui/integration_tests.rs` | Pane sharing and undo, dirty explorer operations, session restore, verified replacement previews, real temporary Git repository, snippet picker |
 | `src/gui/integration_tests.rs` | Actual EditorView handlers on GPUI TestWindow; no desktop window |
 | `tests/properties.rs` | Independent String/grapheme oracles and generated valid edits/replacements |
 | `tests/performance.rs` | Ignored operation timings, resource observations, synthetic workloads |
@@ -206,3 +208,11 @@ The existing CI already runs core suites on Linux/macOS and headless Full on
 Windows, followed by normal native compilation. No workflow, paid service,
 external server, network test requirement or graphical session was added. Local
 Windows success does not prove other platforms or remote CI execution.
+
+
+The Windows GUI smoke posts pointer messages to the real editor window to drag
+a divider and click a pane. It exercises nested splits, keyboard focus, edits
+and undo through the window's handlers. The headless GPUI tests additionally
+assert explorer rename/delete, session replacement, stale search rejection,
+Git index contents and snippet fields. The opt-in real language-server runs
+remain separate from both suites.

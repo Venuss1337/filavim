@@ -77,6 +77,7 @@ enum WorkspaceJob {
         root: PathBuf,
         context: WorkspaceContext,
         encoding: Encoding,
+        expected_disk: Vec<(PathBuf, crate::files::DiskState)>,
     },
     Commit {
         plan: lsp::workspace::Plan,
@@ -160,12 +161,14 @@ impl WorkspaceEdits {
                     root,
                     context,
                     encoding,
+                    expected_disk,
                 } => {
                     let result = lsp::workspace::plan_cancellable(
                         &value,
                         &root,
                         context.documents.clone(),
                         encoding,
+                        &expected_disk,
                         &cancel,
                     );
                     WorkspaceResult::Planned(context, result)
@@ -237,7 +240,16 @@ impl Services {
         encoding: Encoding,
         command: Option<(String, Value)>,
     ) {
-        self.workspace_plan(docs, value, encoding, None, command);
+        self.workspace_plan(docs, value, encoding, None, command, Vec::new());
+    }
+
+    pub fn workspace_edit_from_preview(
+        &mut self,
+        docs: &Documents,
+        value: Value,
+        expected_disk: Vec<(PathBuf, crate::files::DiskState)>,
+    ) {
+        self.workspace_plan(docs, value, Encoding::Utf32, None, None, expected_disk);
     }
 
     pub(super) fn receive_workspace_edit(
@@ -266,6 +278,7 @@ impl Services {
                 server_started: started,
             }),
             None,
+            Vec::new(),
         );
     }
 
@@ -276,6 +289,7 @@ impl Services {
         encoding: Encoding,
         reply: Option<WorkspaceReplyTarget>,
         command: Option<(String, Value)>,
+        expected_disk: Vec<(PathBuf, crate::files::DiskState)>,
     ) {
         let documents = docs
             .order
@@ -329,6 +343,7 @@ impl Services {
             root: self.root.clone(),
             context,
             encoding,
+            expected_disk,
         });
     }
 
@@ -509,6 +524,18 @@ impl Services {
         self.update(docs);
         self.workspace_reply(&context, outcome.response());
         self.workspace_changed = outcome.applied.iter().any(|a| a.changed_disk());
+        self.renamed_paths
+            .extend(
+                outcome
+                    .applied
+                    .iter()
+                    .filter_map(|change| match &change.step.operation {
+                        lsp::workspace::Operation::Rename { from, to, .. } => {
+                            Some((from.clone(), to.clone()))
+                        }
+                        _ => None,
+                    }),
+            );
         let message = outcome.summary();
         self.notification(
             if outcome.failure.is_some() {

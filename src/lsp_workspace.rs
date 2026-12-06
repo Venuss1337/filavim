@@ -11,6 +11,7 @@ mod planning;
 
 pub use execution::{execute, execute_with_progress};
 use filesystem::collect_baselines;
+pub(crate) use filesystem::create_directory;
 pub(crate) use filesystem::directory_identity;
 pub use filesystem::relative_path;
 pub(super) use planning::annotation;
@@ -138,6 +139,30 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub confirmations: Vec<String>,
     baseline: ApprovalBaseline,
+}
+
+impl ApprovalBaseline {
+    /// Search previews authorize the specific file states that produced their text ranges.
+    pub(crate) fn require_file_baselines(
+        &self,
+        expected: &[(PathBuf, DiskState)],
+    ) -> Result<(), Failure> {
+        for (path, baseline) in expected {
+            let resource = self.resources.iter().find(|(actual, _)| {
+                relative_path(actual, path).is_some_and(|suffix| suffix.as_os_str().is_empty())
+            });
+            if !matches!(resource, Some((_, State::File(actual))) if actual == baseline) {
+                return Err(Failure {
+                    index: 0,
+                    reason: format!(
+                        "File changed since the replacement preview: {}",
+                        path.display()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

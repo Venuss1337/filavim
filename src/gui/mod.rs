@@ -11,7 +11,12 @@ pub mod documents;
 pub mod explorer;
 pub mod io;
 pub mod model;
+pub mod panes;
 pub mod popup;
+#[cfg(feature = "native")]
+mod project_replace;
+#[cfg(feature = "native")]
+mod project_state;
 pub mod services;
 pub mod toast;
 pub mod viewport;

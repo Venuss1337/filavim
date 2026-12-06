@@ -2,6 +2,89 @@
 
 The GPUI application preserves the modal editor. This guide describes its native commands.
 
+## Project file operations
+
+Right-click an explorer row or run `:ExplorerActions` for file and directory
+commands. With explorer focus, Enter opens a file or toggles a directory, Left
+collapses or selects the parent, and Right expands or selects the first child.
+N creates a file, Shift-N creates a directory, F2 renames, Delete requests
+deletion, and F5 refreshes. `:ExplorerReveal` expands the ancestors of the
+current project file. `:NewFile`, `:NewDirectory`, `:RenameEntry`, and
+`:DeleteEntry` act on the explorer selection. New entries are created inside a
+selected directory or alongside a selected file. Use `:NewFile ./name` or
+`:NewDirectory ./name` to create an entry at the project root.
+
+Rename and deletion use the ordered workspace edit approval and revalidate
+filesystem identity before execution. Deletion retains the original resource
+in a backup and keeps affected open documents as untitled buffers. A directory deletion includes its children and goes through the same
+confirmation.
+
+## Recents, sessions and navigation
+
+`:RecentFiles [query]` and `:RecentProjects [query]` rank local paths by name.
+Unavailable paths are identified in the preview. Delete removes the selected
+entry and `:ClearRecent` clears both lists. Each list holds up to 64 entries.
+
+`:SaveSession` records the current project and arrangement, and a normal quit
+records them automatically. `:RestoreSession` reopens the saved project and up
+to 64 named tabs, restores panes, and clamps cursor positions to current file
+contents. A pane whose file is unavailable shows an untitled buffer. Launching
+with an explicit file or directory takes precedence over automatic restoration.
+Sessions store paths and view positions in `project-state.json` beside the
+native configuration. Recovery continues to own unsaved contents and prompts
+separately. Project trust is evaluated normally after restoration.
+
+`:Files [query]`, `:Grep regex`, `:Buffers [query]`, `:DocumentSymbols`, and
+`:WorkspaceSymbols [query]` use Enter for the current pane and Ctrl-Enter for the
+next pane. Ctrl-Enter creates a vertical split when the editor has one pane.
+`:SearchResults` reopens the last file, grep, or buffer result list for this
+project. `:JumpBack` and `:JumpForward` follow recent picker jumps.
+
+## Project replacement
+
+Use `:ProjectReplace pattern` for literals or `:ProjectReplaceRegex pattern`
+for captures such as `$1`. Enter the replacement in the next command prompt.
+An empty replacement removes the matches. `:search-case on|off` and
+`:search-word on|off` control case and whole-word matching. In the preview,
+Space toggles a match, F2 toggles the file, F1 opens a before-and-after preview,
+and Ctrl-Enter applies the selected matches. Escape cancels. Reopen a dismissed
+preview with `:ReplacementPreview`.
+
+Preview matching reads dirty open buffers and tracked snapshots for other files
+within the project index. Application rechecks document identity, revision and
+disk state. Changed sources require a new preview. The picker marks incomplete
+results and reports unread or oversized files. It retains up to the configured
+result limit, capped at 1,000 matches and 2 MiB of replacement output. Applied
+changes remain unsaved and undoable in each affected tab. Save each document to
+write it to disk.
+
+## Git
+
+`:GitChanges` shows the branch and both status columns. Open a file row to view
+staged or working-tree hunks, stage the saved file, or unstage it. In a diff, F1
+opens the selected hunk preview. Enter stages a working-tree hunk or unstages a
+staged hunk. Changed patches must be refreshed before applying. Binary files
+and metadata-only changes may have no text hunks and can be staged as files.
+
+`:GitCommit` prompts for a message and commits the current Git index. Git commands
+operate on the index and saved files. Unsaved editor text remains in the buffer
+until explicitly saved. `:GitStatus`, `:GitDiff [staged]`, `:GitStage`, and
+`:GitUnstage` remain available.
+
+## Snippets
+
+Use `:Snippets [query]` or `Space c s`. F1 previews the expansion and Enter
+inserts it. Tab and Shift-Tab move between fields, and Escape returns to Normal.
+Built-ins include examples for Rust, Python, TypeScript, HTML, CSS/SCSS/Less,
+YAML, TOML, Lua, Go, and C/C++.
+
+Add local snippets in `snippets.json` beside the native configuration. Each
+JSON property names a snippet and has a `prefix` string or array and a `body`
+string or array of lines. Optional `scope` is a comma-separated list of LSP
+language IDs. An omitted scope applies to every document language. Optional
+`description` appears in the preview. This supports numbered fields, mirrors,
+nested defaults and `$0`. Variables, choices and transformations are unsupported.
+
 ## File safety
 
 Opening a missing filename resolves its existing parent and creates an in-memory
@@ -91,11 +174,14 @@ Search/replace uses the existing command bar rather than a separate form panel.
 
 ## Comments and indentation
 
-Ctrl-/ or `:Comment` toggles current/selected lines. Rust, JS/JSX, TS/TSX, C/C++ and
-Python have line comment support. Standard JSON is rejected; `.jsonc` explicitly
-allows `//`. Blank lines are preserved. A mixed selection is commented throughout;
-an entirely commented selection is uncommented, removing at most one separator
-space per marker. A selection change is one undo operation.
+Ctrl-/ or `:Comment` toggles the current line or selected lines. YAML, TOML and
+Python use `#`. Lua uses `--`. Go, SCSS and Less use `//`, alongside Rust,
+JavaScript, TypeScript, C, C++ and JSONC. HTML and CSS wrap the selected
+nonblank text in their respective block comments. Apply or remove a block from
+complete constructs, since selections inside an existing attribute, string,
+or comment can change the surrounding syntax. A selection containing
+incompatible comment delimiters is rejected. Standard JSON rejects comments.
+A toggle is one undo operation.
 
 Tab indents selected lines; Shift-Tab unindents current/selected lines. `:Indent`
 and `:Unindent` expose the same operations. Existing file indentation is detected
@@ -103,7 +189,7 @@ on the background open job. Spaces use a conservative common-width estimate;
 tabs retain the configured tab stop. Global `tab_width` and `expand_tabs` are the
 fallbacks. Set `detect_indentation = false` to force those global settings.
 Enter preserves leading indentation and adds one level after common open block
-delimiters or Python colons. Existing owned-pair newline behavior is preserved.
+delimiters, Python and YAML colons, or basic Lua block openers. Existing owned-pair newline behavior is preserved.
 This is conservative indentation, not a language formatter.
 
 ## Availability

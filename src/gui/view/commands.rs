@@ -185,36 +185,48 @@ impl EditorView {
             "new" | "enew" | "new!" => {
                 let _ = self.model.add(crate::buffer::Buffer::default(), true);
             }
-            "Buffers" => {
-                let rows = self
-                    .model
-                    .order
-                    .iter()
-                    .map(|id| {
-                        let e = self.model.get(*id).unwrap();
-                        crate::gui::services::Row {
-                            label: format!(
-                                "{}{}",
-                                e.buffer
-                                    .path
-                                    .as_ref()
-                                    .map_or_else(|| "Untitled".into(), |p| p.display().to_string()),
-                                if e.buffer.dirty() { " [+]" } else { "" }
-                            ),
-                            detail: String::new(),
-                            choice: crate::gui::services::Choice::Buffer(*id),
-                        }
-                    })
-                    .collect();
-
-                self.services.show(&self.model, "Buffers", rows);
-            }
+            "VSplit" => self.pane_action(Action::SplitVertical, cx),
+            "Split" => self.pane_action(Action::SplitHorizontal, cx),
+            "NextPane" => self.pane_action(Action::FocusNext, cx),
+            "PreviousPane" => self.pane_action(Action::FocusPrevious, cx),
+            "GrowPane" => self.pane_action(Action::GrowSplit, cx),
+            "ShrinkPane" => self.pane_action(Action::ShrinkSplit, cx),
+            "ClosePane" => self.pane_action(Action::CloseView, cx),
+            "OnlyPane" => self.keep_active_pane(cx),
+            "Snippets" => self.snippet_picker(arg.into(), cx),
+            "Buffers" => self.buffer_picker(arg.to_owned(), cx),
+            "SearchResults" => self.reopen_search_results(cx),
+            "JumpBack" | "JumpForward" => self.jump_history(name == "JumpBack", cx),
             "Commands" => {
                 let rows = [
                     "OpenProject",
+                    "RecentFiles",
+                    "RecentProjects",
+                    "ClearRecent",
+                    "SaveSession",
+                    "RestoreSession",
                     "Explorer",
+                    "ExplorerActions",
+                    "ExplorerRefresh",
+                    "ExplorerReveal",
                     "Buffers",
+                    "Snippets",
+                    "Split",
+                    "VSplit",
+                    "NextPane",
+                    "PreviousPane",
+                    "GrowPane",
+                    "ShrinkPane",
+                    "ClosePane",
+                    "OnlyPane",
                     "Files",
+                    "Grep",
+                    "SearchResults",
+                    "JumpBack",
+                    "JumpForward",
+                    "ProjectReplace",
+                    "ProjectReplaceRegex",
+                    "ReplacementPreview",
                     "Diagnostics",
                     "DiagnosticNext",
                     "DiagnosticPrevious",
@@ -232,7 +244,9 @@ impl EditorView {
                     "LspManager",
                     "LspInfo",
                     "LspRestart",
+                    "GitChanges",
                     "GitStatus",
+                    "GitCommit",
                     "GitDiff",
                     "GitStage",
                     "GitUnstage",
@@ -246,11 +260,20 @@ impl EditorView {
                 .collect();
                 self.services.show(&self.model, "Commands", rows);
             }
+            "ProjectReplace" | "ProjectReplaceRegex" => {
+                self.prompt_replacement(arg, name == "ProjectReplaceRegex", cx);
+                return;
+            }
+            "ReplaceWith" => {
+                self.scan_replacement(arg.into(), cx);
+                return;
+            }
+            "ReplacementPreview" => self.show_replacements(cx),
             "Files" | "Grep" => {
                 self.project_search(arg.to_owned(), name == "Grep", cx);
                 return;
             }
-            "GitStatus" | "GitDiff" | "GitStage" | "GitUnstage" | "GitCommit" => {
+            "GitChanges" | "GitStatus" | "GitDiff" | "GitStage" | "GitUnstage" | "GitCommit" => {
                 self.git(name, arg, cx);
                 return;
             }
@@ -288,6 +311,12 @@ impl EditorView {
                     );
                 }
             }
+            "ExplorerActions" => self.explorer_actions(cx),
+            "ExplorerRefresh" => self.refresh_explorer(),
+            "ExplorerReveal" => self.reveal_document(),
+            "NewFile" | "NewDirectory" | "RenameEntry" | "DeleteEntry" => {
+                self.explorer_operation(name, arg, cx);
+            }
             "ExplorerFocus" => {
                 if self.explorer.index.is_none() {
                     self.explorer.open(
@@ -304,6 +333,17 @@ impl EditorView {
                     self.explorer.width = width.clamp(140., 600.);
                 }
             }
+            "RecentFiles" | "RecentProjects" => {
+                let kind = if name == "RecentFiles" {
+                    crate::gui::project_state::RecentKind::File
+                } else {
+                    crate::gui::project_state::RecentKind::Project
+                };
+                self.show_recents(kind, arg.into(), cx);
+            }
+            "ClearRecent" => self.clear_recents(cx),
+            "SaveSession" => self.save_project_session(cx),
+            "RestoreSession" => self.restore_project_session(cx),
             "OpenProject" => {
                 self.project_picker(cx);
                 return;
@@ -371,6 +411,9 @@ impl EditorView {
 
                         if appearance {
                             v.viewport.invalidate_appearance();
+                            for viewport in v.parked_viewports.values_mut() {
+                                viewport.invalidate_appearance();
+                            }
                             v.wallpaper.update(cx, |wallpaper, cx| {
                                 wallpaper.configure(&config, v.theme, false, cx)
                             });
@@ -402,164 +445,6 @@ impl EditorView {
                 }
 
                 v.reconcile_editor_state(cx);
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn project_search(&mut self, query: String, grep: bool, cx: &mut Context<Self>) {
-        if self.tool_busy {
-            return;
-        }
-
-        let Some(index) = self.explorer.index.clone() else {
-            self.model.editor.notify(
-                "Open a project and wait for its index before :Files or :Grep",
-                true,
-            );
-            return;
-        };
-
-        let config = self.model.editor.config.navigation.clone();
-        let document = self.model.id();
-        let revision = self.model.editor.buffer.revision;
-        self.tool_busy = true;
-        let task = cx.background_executor().spawn(async move {
-            if grep {
-                crate::navigation::grep(&index, &query, &config, || false)
-            } else {
-                crate::navigation::SearchResults {
-                    matches: crate::navigation::rank(
-                        &index.files,
-                        &query,
-                        config.max_results,
-                        || false,
-                    ),
-                    message: String::new(),
-                }
-            }
-        });
-
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |v, cx| {
-                v.tool_busy = false;
-                if v.model.id() != document || v.model.editor.buffer.revision != revision {
-                    return;
-                }
-
-                let rows = result
-                    .matches
-                    .into_iter()
-                    .filter_map(|m| {
-                        m.item.path().map(|path| crate::gui::services::Row {
-                            label: format!("{} {}", m.item.label, m.item.detail),
-                            detail: String::new(),
-                            choice: crate::gui::services::Choice::Location {
-                                path: path.to_path_buf(),
-                                position: lsp_types::Position::new(
-                                    m.item.line as u32,
-                                    m.item.column as u32,
-                                ),
-                                encoding: crate::lsp::Encoding::Utf32,
-                            },
-                        })
-                    })
-                    .collect();
-                v.services
-                    .show(&v.model, if grep { "Project grep" } else { "Files" }, rows);
-                v.model.editor.notify(result.message, false);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn git(&mut self, name: &str, arg: &str, cx: &mut Context<Self>) {
-        if self.tool_busy {
-            return;
-        }
-        if !self.model.editor.config.git.enabled {
-            self.model
-                .editor
-                .notify("Git is disabled in configuration", true);
-            return;
-        }
-
-        if name == "GitStage" && self.model.editor.buffer.dirty() {
-            self.model.editor.notify(
-                "Save this document before staging its on-disk contents",
-                true,
-            );
-            return;
-        }
-
-        let root = self.services.root.clone();
-        let e = &self.model.editor;
-        let path = e.buffer.path.clone();
-        let document = self.model.id();
-        let revision = e.buffer.revision;
-        let job = match name {
-            "GitStatus" => crate::git::Job::Refresh {
-                root,
-                path,
-                text: Some(e.buffer.text.clone()),
-                revision,
-            },
-            "GitCommit" => crate::git::Job::Commit {
-                root,
-                message: arg.into(),
-            },
-            _ => {
-                let Some(path) = path else {
-                    self.model.editor.notify("Save this document first", true);
-                    return;
-                };
-
-                if name == "GitDiff" {
-                    crate::git::Job::Diff {
-                        root,
-                        path,
-                        staged: arg == "staged",
-                    }
-                } else {
-                    crate::git::Job::Stage {
-                        root,
-                        path,
-                        undo: name == "GitUnstage",
-                    }
-                }
-            }
-        };
-
-        self.tool_busy = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { crate::git::execute(job).map(crate::gui::services::git_rows) });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |v, cx| {
-                v.tool_busy = false;
-
-                match result {
-                    Ok((title, rows))
-                        if v.model.id() == document
-                            && v.model.editor.buffer.revision == revision =>
-                    {
-                        if rows.is_empty() {
-                            v.model.editor.notify(title, false);
-                        } else {
-                            v.services.show(&v.model, &title, rows);
-                        }
-                    }
-                    Ok(_) => v.model.editor.notify(
-                        "Git job completed; document changed, reopen Git results to refresh",
-                        false,
-                    ),
-                    Err(e) => v.model.editor.notify(format!("{e:#}"), true),
-                }
-
-                cx.notify();
             });
         })
         .detach();

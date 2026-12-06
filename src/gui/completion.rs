@@ -37,12 +37,27 @@ struct RankedCandidate<'a> {
 
 const MAX_PREFIX_CHARS: usize = 256;
 
+fn hyphenated_prefix(buffer: &Buffer) -> bool {
+    matches!(
+        buffer
+            .path
+            .as_deref()
+            .and_then(crate::language::language_id),
+        Some("html" | "css" | "scss" | "less")
+    )
+}
+
+fn prefix_character(c: char, hyphenated: bool) -> bool {
+    identifier(c) || (hyphenated && c == '-')
+}
+
 pub fn prefix(buffer: &Buffer) -> usize {
     let mut start = buffer.cursor;
+    let hyphenated = hyphenated_prefix(buffer);
 
     while start > 0 && buffer.cursor - start < MAX_PREFIX_CHARS {
         let c = buffer.text.char(start - 1);
-        if !identifier(c) {
+        if !prefix_character(c, hyphenated) {
             break;
         }
 
@@ -144,11 +159,12 @@ impl Session {
 
         // Each journal range refers to the document just before that edit.
         let mut prefix_end = self.cursor;
+        let hyphenated = hyphenated_prefix(buffer);
 
         for change in changes {
             if change.range.start < self.anchor
                 || change.range.end > prefix_end
-                || !change.text.chars().all(identifier)
+                || !change.text.chars().all(|c| prefix_character(c, hyphenated))
             {
                 return false;
             }
@@ -430,7 +446,10 @@ fn primary_edit_range(
         // must cover the whole identifier or leave the document untouched.
         if editor.buffer.cursor - start == MAX_PREFIX_CHARS && start > 0 {
             anyhow::ensure!(
-                !identifier(editor.buffer.text.char(start - 1)),
+                !prefix_character(
+                    editor.buffer.text.char(start - 1),
+                    hyphenated_prefix(&editor.buffer)
+                ),
                 "Completion prefix exceeds 256 characters"
             );
         }

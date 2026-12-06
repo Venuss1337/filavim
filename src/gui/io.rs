@@ -13,6 +13,11 @@ use ropey::Rope;
 use std::path::PathBuf;
 
 pub enum Job {
+    CreateDirectory {
+        root: PathBuf,
+        path: PathBuf,
+        document: u64,
+    },
     Open {
         path: PathBuf,
         document: u64,
@@ -41,6 +46,9 @@ pub enum Job {
 }
 
 pub enum Done {
+    CreateDirectory {
+        path: PathBuf,
+    },
     Conflict {
         path: PathBuf,
         actual: files::DiskState,
@@ -116,6 +124,10 @@ impl Job {
 
     pub fn run_cancellable(self, cancelled: impl Fn() -> bool) -> anyhow::Result<Done> {
         Ok(match self {
+            Self::CreateDirectory { root, path, .. } => {
+                crate::lsp::workspace::create_directory(&root, &path)?;
+                Done::CreateDirectory { path }
+            }
             Self::Open {
                 path,
                 document,

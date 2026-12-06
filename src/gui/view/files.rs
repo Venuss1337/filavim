@@ -20,16 +20,12 @@ impl EditorView {
         cx.spawn(async move |view, cx| {
             let (directory, root, path) = task.await;
             let _ = view.update(cx, |v, cx| {
-                v.services.root = root.clone();
-                v.explorer.root = root;
-
                 if directory {
-                    v.services.restart();
-                    v.services.root = path.clone();
-                    v.explorer
-                        .open(path, v.model.editor.config.navigation.clone());
-                    v.reconcile_editor_state(cx);
+                    v.open_project(path, cx);
                 } else {
+                    v.services.root = root.clone();
+                    v.explorer.root = root.clone();
+                    v.record_recent(crate::gui::project_state::RecentKind::Project, root, cx);
                     v.request(
                         Request::Open {
                             path,
@@ -44,7 +40,7 @@ impl EditorView {
     }
 
     pub(super) fn poll_recovery(&mut self, cx: &mut Context<Self>) {
-        if self.confirmation.is_some() {
+        if self.confirmation.is_some() || self.prompt {
             return;
         }
 
@@ -113,6 +109,9 @@ impl EditorView {
             && let Some(id) = self.model.find(path)
         {
             self.model.switch(id);
+            if let Some(path) = self.model.editor.buffer.path.clone() {
+                self.record_recent(crate::gui::project_state::RecentKind::File, path, cx);
+            }
             self.reconcile_editor_state(cx);
             return;
         }
@@ -151,19 +150,23 @@ impl EditorView {
                 self.reconcile_editor_state(cx);
             }
             r => {
-                let Some(mut job) = io::Job::from_request(r, self.model.editor.document_id) else {
+                let Some(job) = io::Job::from_request(r, self.model.editor.document_id) else {
                     return;
                 };
 
-                self.files.begin_job(&mut job, &self.model);
-                let task = cx.background_executor().spawn(async move { job.run() });
-                cx.spawn(async move |view, cx| {
-                    let result = task.await;
-                    let _ = view.update(cx, |view, cx| view.finish_file_job(result, cx));
-                })
-                .detach();
+                self.run_file_job(job, cx);
             }
         }
+    }
+
+    pub(super) fn run_file_job(&mut self, mut job: io::Job, cx: &mut Context<Self>) {
+        self.files.begin_job(&mut job, &self.model);
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| view.finish_file_job(result, cx));
+        })
+        .detach();
     }
 
     pub(super) fn finish_file_job(
@@ -174,6 +177,13 @@ impl EditorView {
         self.files.job_document = None;
 
         match result {
+            Ok(io::Done::CreateDirectory { path }) => {
+                self.model
+                    .editor
+                    .notify(format!("Created {}", path.display()), false);
+                self.refresh_explorer();
+                self.explorer.reveal(&path);
+            }
             Ok(io::Done::Conflict {
                 path,
                 actual,
@@ -204,6 +214,28 @@ impl EditorView {
                 indentation,
                 ..
             }) => {
+                if disk_state == crate::files::DiskState::Missing
+                    && self
+                        .destination
+                        .take_if(|target| {
+                            crate::paths::path_key(&target.path) == crate::paths::path_key(&path)
+                        })
+                        .is_some()
+                {
+                    self.model.editor.notify(
+                        format!("Navigation path is unavailable: {}", path.display()),
+                        true,
+                    );
+                    self.continue_quit(cx);
+                    self.reconcile_editor_state(cx);
+                    return;
+                }
+
+                self.record_recent(
+                    crate::gui::project_state::RecentKind::File,
+                    path.clone(),
+                    cx,
+                );
                 let mut buffer = crate::buffer::Buffer::new(text, Some(path));
                 buffer.disk_state = Some(disk_state);
                 buffer.indentation = indentation;
@@ -234,6 +266,9 @@ impl EditorView {
                 }
                 if saved {
                     self.services.saved(&self.model, id);
+                    if let Some(path) = self.model.get(id).and_then(|e| e.buffer.path.clone()) {
+                        self.record_recent(crate::gui::project_state::RecentKind::File, path, cx);
+                    }
                 }
                 self.files.finish_pending_close(id, &mut self.model);
             }
@@ -347,6 +382,8 @@ impl EditorView {
         }
 
         self.files.quitting = true;
+        self.prepare_session_on_close();
+        let state_written = self.persist_project_state();
         let recovery_flush = self.recovery.as_mut().map(|recovery| {
             recovery.sync(&self.model);
             recovery.flush()
@@ -367,6 +404,13 @@ impl EditorView {
             }
 
             recovery_task.await;
+            if let Some(written) = state_written {
+                match written.recv().await {
+                    Ok(Err(error)) => eprintln!("Cannot persist project session: {error:#}"),
+                    Err(error) => eprintln!("Project session persistence ended: {error}"),
+                    Ok(Ok(())) => {}
+                }
+            }
             let _ = view.update(cx, |_, cx| cx.quit());
         })
         .detach();
@@ -393,6 +437,9 @@ impl EditorView {
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.manager_ui.open = false;
+        if !self.files.quit_when_clean {
+            self.capture_session_on_close();
+        }
         self.files.quit_when_clean = true;
         self.files.quit_window = window.window_handle().downcast();
         let dirty_documents = self.model.dirty_ids();
@@ -618,11 +665,7 @@ impl EditorView {
                 if let Ok(Ok(Some(paths))) = result
                     && let Some(root) = paths.into_iter().next()
                 {
-                    v.services.restart();
-                    v.services.root = root.clone();
-                    v.explorer
-                        .open(root, v.model.editor.config.navigation.clone());
-                    v.reconcile_editor_state(cx);
+                    v.open_recent(crate::gui::project_state::RecentKind::Project, root, cx);
                 }
             });
         })
@@ -666,6 +709,10 @@ impl EditorView {
             {
                 self.model.editor.buffer.cursor = at;
                 self.model.editor.buffer.snap_cursor();
+            } else {
+                self.model
+                    .editor
+                    .notify("The original result position is no longer available", true);
             }
 
             self.destination = None;
@@ -733,6 +780,7 @@ impl FileLifecycle {
 
         self.job_document = Some(match job {
             io::Job::Open { document, .. }
+            | io::Job::CreateDirectory { document, .. }
             | io::Job::Save { document, .. }
             | io::Job::Search { document, .. } => *document,
         });

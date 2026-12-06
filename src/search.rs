@@ -60,23 +60,7 @@ pub fn run_cancellable(
         });
     }
 
-    let pattern = if options.regex {
-        query.to_owned()
-    } else {
-        regex::escape(query)
-    };
-
-    let pattern = if options.whole_word {
-        format!(r"\b(?:{pattern})\b")
-    } else {
-        pattern
-    };
-
-    let regex = RegexBuilder::new(&pattern)
-        .case_insensitive(options.ignore_case)
-        .multi_line(true)
-        .crlf(true)
-        .build()?;
+    let regex = matcher(query, options)?;
     let source = text.to_string();
     check()?;
     let mut ranges = Vec::new();
@@ -121,11 +105,7 @@ pub fn run_cancellable(
             let matched = captures.get(0).unwrap();
             output.push_str(&source[copied_through_byte..matched.start()]);
 
-            if options.regex {
-                captures.expand(replacement, &mut output);
-            } else {
-                output.push_str(replacement);
-            }
+            expand_replacement(&captures, replacement, options.regex, &mut output);
 
             copied_through_byte = matched.end();
             result.replaced += 1;
@@ -143,6 +123,39 @@ pub fn run_cancellable(
     }
 
     Ok(result)
+}
+
+pub(crate) fn matcher(query: &str, options: Options) -> Result<regex::Regex> {
+    let pattern = if options.regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+
+    let pattern = if options.whole_word {
+        format!(r"\b(?:{pattern})\b")
+    } else {
+        pattern
+    };
+
+    Ok(RegexBuilder::new(&pattern)
+        .case_insensitive(options.ignore_case)
+        .multi_line(true)
+        .crlf(true)
+        .build()?)
+}
+
+pub(crate) fn expand_replacement(
+    captures: &regex::Captures<'_>,
+    replacement: &str,
+    regex: bool,
+    output: &mut String,
+) {
+    if regex {
+        captures.expand(replacement, output);
+    } else {
+        output.push_str(replacement);
+    }
 }
 
 /// Preserve small, unaffected highlight sets during debounce. These are visual

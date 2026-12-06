@@ -129,29 +129,7 @@ impl Default for Config {
     }
 }
 
-pub fn language(path: &Path) -> Option<&'static str> {
-    match path.extension()?.to_str()? {
-        "rs" => Some("rust"),
-        "py" | "pyi" | "pyw" => Some("python"),
-        "ts" | "mts" | "cts" => Some("typescript"),
-        "tsx" => Some("typescriptreact"),
-        "js" | "mjs" | "cjs" => Some("javascript"),
-        "jsx" => Some("javascriptreact"),
-        "c" | "h" => Some("c"),
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => Some("cpp"),
-        "go" => Some("go"),
-        "html" | "htm" => Some("html"),
-        "css" => Some("css"),
-        "scss" => Some("scss"),
-        "less" => Some("less"),
-        "yaml" | "yml" => Some("yaml"),
-        "toml" => Some("toml"),
-        "lua" => Some("lua"),
-        "json" => Some("json"),
-        "jsonc" => Some("jsonc"),
-        _ => None,
-    }
-}
+pub use crate::language::language_id as language;
 
 pub fn uri(path: &Path) -> Result<String> {
     url::Url::from_file_path(Path::new(&crate::paths::display_path(path)))

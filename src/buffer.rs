@@ -22,6 +22,19 @@ struct Snapshot {
     state: u64,
 }
 
+const DISPLAY_CHECKPOINT_INTERVAL_CHARS: usize = 1024;
+const MAX_UNDO_SNAPSHOTS: usize = 512;
+const MAX_JOURNAL_EDITS: usize = 256;
+const MAX_JOURNAL_TEXT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct CachedColumn {
+    revision: u64,
+    cursor: usize,
+    tab_width: usize,
+    column: usize,
+}
+
 #[derive(Default)]
 struct DisplayLine {
     row: usize,
@@ -70,7 +83,7 @@ pub struct Buffer {
     changes: VecDeque<TextChange>,
     change_bytes: usize,
 
-    column_cache: Cell<Option<(u64, usize, usize, usize)>>,
+    column_cache: Cell<Option<CachedColumn>>,
     display_lines: RefCell<VecDeque<DisplayLine>>,
 }
 
@@ -165,15 +178,21 @@ impl Buffer {
     }
 
     pub fn column(&self, tab_width: usize) -> usize {
-        if let Some((revision, cursor, tabs, column)) = self.column_cache.get()
-            && (revision, cursor, tabs) == (self.revision, self.cursor, tab_width)
+        if let Some(cached) = self.column_cache.get()
+            && cached.revision == self.revision
+            && cached.cursor == self.cursor
+            && cached.tab_width == tab_width
         {
-            return column;
+            return cached.column;
         }
 
         let column = self.column_at(self.cursor, tab_width);
-        self.column_cache
-            .set(Some((self.revision, self.cursor, tab_width, column)));
+        self.column_cache.set(Some(CachedColumn {
+            revision: self.revision,
+            cursor: self.cursor,
+            tab_width,
+            column,
+        }));
         column
     }
 
@@ -195,27 +214,27 @@ impl Buffer {
     fn display_position(
         &self,
         row: usize,
-        character: usize,
-        column: usize,
+        char_limit: usize,
+        column_limit: usize,
         tabs: usize,
     ) -> (usize, usize) {
         let text = self.line_slice(row);
 
-        if text.len_chars() <= 1024 {
-            let (mut ch, mut col) = (0, 0);
+        if text.len_chars() <= DISPLAY_CHECKPOINT_INTERVAL_CHARS {
+            let (mut char_offset, mut display_column) = (0, 0);
 
-            for g in rope_graphemes(text) {
-                let next = ch + g.chars().count();
-                let width = grapheme_width(&g, col, tabs);
-                if next > character || col + width > column {
+            for grapheme in rope_graphemes(text) {
+                let next = char_offset + grapheme.chars().count();
+                let width = grapheme_width(&grapheme, display_column, tabs);
+                if next > char_limit || display_column + width > column_limit {
                     break;
                 }
 
-                ch = next;
-                col += width;
+                char_offset = next;
+                display_column += width;
             }
 
-            return (ch, col);
+            return (char_offset, display_column);
         }
 
         let mut lines = self.display_lines.borrow_mut();
@@ -229,22 +248,24 @@ impl Buffer {
             });
         let index = line
             .points
-            .partition_point(|&(ch, col)| ch <= character && col <= column)
+            .partition_point(|&(char_offset, display_column)| {
+                char_offset <= char_limit && display_column <= column_limit
+            })
             .saturating_sub(1);
-        let (mut ch, mut col) = line.points[index];
+        let (mut char_offset, mut display_column) = line.points[index];
         let text = self.line_slice(row);
 
-        for g in rope_graphemes(text.slice(ch..)) {
-            let width = grapheme_width(&g, col, tabs);
-            let next = ch + g.chars().count();
-            if next > character || col + width > column {
+        for grapheme in rope_graphemes(text.slice(char_offset..)) {
+            let width = grapheme_width(&grapheme, display_column, tabs);
+            let next = char_offset + grapheme.chars().count();
+            if next > char_limit || display_column + width > column_limit {
                 break;
             }
 
-            ch = next;
-            col += width;
-            if ch >= line.points.last().unwrap().0 + 1024 {
-                line.points.push((ch, col));
+            char_offset = next;
+            display_column += width;
+            if char_offset >= line.points.last().unwrap().0 + DISPLAY_CHECKPOINT_INTERVAL_CHARS {
+                line.points.push((char_offset, display_column));
             }
         }
 
@@ -252,7 +273,7 @@ impl Buffer {
         // million scalar values. No document-wide eager index or invalidation.
         lines.push_front(line);
         lines.truncate(8);
-        (ch, col)
+        (char_offset, display_column)
     }
 
     pub fn recent_changes(&self) -> Vec<TextChange> {
@@ -298,7 +319,7 @@ impl Buffer {
 
     fn checkpoint(&mut self) {
         if !self.grouped || !self.checkpointed {
-            if self.undo.len() >= 512 {
+            if self.undo.len() >= MAX_UNDO_SNAPSHOTS {
                 self.undo.remove(0);
             }
             self.undo.push(self.snapshot());
@@ -374,7 +395,7 @@ impl Buffer {
             syntax: edit,
         });
 
-        while self.changes.len() > 256 || self.change_bytes > 1024 * 1024 {
+        while self.changes.len() > MAX_JOURNAL_EDITS || self.change_bytes > MAX_JOURNAL_TEXT_BYTES {
             if let Some(old) = self.changes.pop_front() {
                 self.change_bytes -= old.text.len();
             }
@@ -639,13 +660,20 @@ pub fn rope_graphemes(text: RopeSlice<'_>) -> impl Iterator<Item = Cow<'_, str>>
     })
 }
 
-fn word_class(c: char) -> u8 {
+#[derive(PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Identifier,
+    Other,
+}
+
+fn word_class(c: char) -> WordClass {
     if c.is_whitespace() {
-        0
+        WordClass::Whitespace
     } else if c.is_alphanumeric() || c == '_' {
-        1
+        WordClass::Identifier
     } else {
-        2
+        WordClass::Other
     }
 }
 

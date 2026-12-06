@@ -13,7 +13,9 @@ pub struct Options {
 
 pub struct Results {
     pub ranges: Vec<Range<usize>>,
+    /// Index into `ranges` for the match chosen by direction and wraparound.
     pub current: Option<usize>,
+    /// Full document text after replacement, ready for one undoable edit.
     pub replacement: Option<String>,
     pub cursor: usize,
     pub replaced: usize,
@@ -104,20 +106,20 @@ pub fn run_cancellable(
         replaced: 0,
     };
 
-    if let Some((replacement, all)) = replace
+    if let Some((replacement, replace_all)) = replace
         && let Some(current) = current
     {
         let mut output = String::with_capacity(source.len());
-        let mut copied = 0;
+        let mut copied_through_byte = 0;
 
         for (i, captures) in regex.captures_iter(&source).enumerate() {
             check()?;
-            if !all && i != current {
+            if !replace_all && i != current {
                 continue;
             }
 
             let matched = captures.get(0).unwrap();
-            output.push_str(&source[copied..matched.start()]);
+            output.push_str(&source[copied_through_byte..matched.start()]);
 
             if options.regex {
                 captures.expand(replacement, &mut output);
@@ -125,15 +127,15 @@ pub fn run_cancellable(
                 output.push_str(replacement);
             }
 
-            copied = matched.end();
+            copied_through_byte = matched.end();
             result.replaced += 1;
-            if !all {
+            if !replace_all {
                 break;
             }
         }
 
         result.cursor = output.chars().count();
-        output.push_str(&source[copied..]);
+        output.push_str(&source[copied_through_byte..]);
         result.replacement = Some(output);
         // Replacement changes offsets; highlights are recomputed on the next search.
         result.ranges.clear();

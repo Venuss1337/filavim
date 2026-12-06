@@ -9,8 +9,8 @@ pub struct Indentation {
 }
 
 pub fn detect(text: &ropey::Rope) -> Option<Indentation> {
-    let mut tabs = 0;
-    let mut spaces = 0;
+    let mut tab_indented_lines = 0;
+    let mut space_indented_lines = 0;
     let mut width = 0;
 
     for line in text.lines().take(2000) {
@@ -21,9 +21,9 @@ pub fn detect(text: &ropey::Rope) -> Option<Indentation> {
         let mut characters = line.chars();
 
         match characters.next() {
-            Some('\t') => tabs += 1,
+            Some('\t') => tab_indented_lines += 1,
             Some(' ') => {
-                spaces += 1;
+                space_indented_lines += 1;
                 let count = 1 + characters.take_while(|&character| character == ' ').count();
                 width = if width == 0 { count } else { gcd(width, count) };
             }
@@ -31,12 +31,12 @@ pub fn detect(text: &ropey::Rope) -> Option<Indentation> {
         }
     }
 
-    if tabs > spaces {
+    if tab_indented_lines > space_indented_lines {
         Some(Indentation {
             tabs: true,
             width: 4,
         })
-    } else if spaces > 0 && (2..=8).contains(&width) {
+    } else if space_indented_lines > 0 && (2..=8).contains(&width) {
         Some(Indentation { tabs: false, width })
     } else {
         None
@@ -50,7 +50,7 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-fn rebase(position: usize, edits: &[(Range<usize>, String)]) -> usize {
+fn position_after_edits(position: usize, edits: &[(Range<usize>, String)]) -> usize {
     let mut delta: isize = 0;
 
     for (range, text) in edits {
@@ -69,10 +69,11 @@ fn rebase(position: usize, edits: &[(Range<usize>, String)]) -> usize {
     position.saturating_add_signed(delta)
 }
 
-fn apply(buffer: &mut Buffer, edits: &[(Range<usize>, String)]) {
-    let cursor = rebase(buffer.cursor, edits);
+fn apply_line_edits(buffer: &mut Buffer, edits: &[(Range<usize>, String)]) {
+    let cursor = position_after_edits(buffer.cursor, edits);
     buffer.end_group();
     buffer.begin_group();
+    // The ranges address the original text. Editing from the end keeps earlier offsets valid.
     for (range, text) in edits.iter().rev() {
         buffer.replace(range.clone(), text);
     }
@@ -165,8 +166,8 @@ impl Editor {
             })
             .collect();
 
-        self.anchor = self.anchor.map(|a| rebase(a, &edits));
-        apply(&mut self.buffer, &edits);
+        self.anchor = self.anchor.map(|a| position_after_edits(a, &edits));
+        apply_line_edits(&mut self.buffer, &edits);
         if self.mode == crate::editor::Mode::Insert {
             self.buffer.begin_group();
         }
@@ -200,8 +201,8 @@ impl Editor {
             }
         }
 
-        self.anchor = self.anchor.map(|a| rebase(a, &edits));
-        apply(&mut self.buffer, &edits);
+        self.anchor = self.anchor.map(|a| position_after_edits(a, &edits));
+        apply_line_edits(&mut self.buffer, &edits);
         if self.mode == crate::editor::Mode::Insert {
             self.buffer.begin_group();
         }

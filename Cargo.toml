@@ -65,7 +65,7 @@ tree-sitter-c = "0.24.2"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-html = "0.23.2"
 tree-sitter-css = "0.25.0"
-tree-sitter-scss = "1.0.0"
+tree-sitter-scss = { git = "https://github.com/tree-sitter-grammars/tree-sitter-scss.git", rev = "9ab738d22bb248771d42e8678d1a307d14990df1" }
 tree-sitter-less = "1.0.0"
 tree-sitter-yaml = "0.7.2"
 tree-sitter-toml-ng = "0.7.0"

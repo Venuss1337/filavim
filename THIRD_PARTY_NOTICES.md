@@ -91,5 +91,6 @@ The bundled Tree-sitter grammars for
 [TOML](https://github.com/tree-sitter-grammars/tree-sitter-toml),
 [Lua](https://github.com/tree-sitter-grammars/tree-sitter-lua) and
 [Go](https://github.com/tree-sitter/tree-sitter-go) are MIT-licensed. Cargo
-compiles their published C parsers and any scanners on the build host.
-The locked versions use Tree-sitter grammar ABI 14 or 15.
+compiles their C parsers and any scanners on the build host. The SCSS grammar
+is pinned to the [upstream MSVC build fix](https://github.com/tree-sitter-grammars/tree-sitter-scss/commit/9ab738d22bb248771d42e8678d1a307d14990df1),
+which keeps the 1.0.0 parser and scanner. The locked grammars use ABI 14 or 15.

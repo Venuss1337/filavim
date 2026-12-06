@@ -522,153 +522,12 @@ fn python() -> Result<(PathBuf, Vec<String>)> {
     )
 }
 
-fn json_url(url: &str, cancel: &AtomicBool) -> Result<Value> {
-    ensure!(url.starts_with("https://"), "HTTPS source required");
-    let temp = tempfile::NamedTempFile::new()?;
-    download(url, temp.path(), cancel, 4 * 1024 * 1024)?;
-    serde_json::from_reader(temp.reopen()?).context("Package source returned invalid JSON")
-}
-
-fn download(url: &str, dest: &Path, cancel: &AtomicBool, max: u64) -> Result<()> {
-    download_progress(url, dest, cancel, max, &|_| {})
-}
-
-enum DownloadSource {
-    Trusted,
-    #[cfg(test)]
-    Loopback(String),
-}
-
-impl DownloadSource {
-    fn validate(&self, address: &str) -> Result<()> {
-        match self {
-            Self::Trusted => managed::trusted(address),
-            #[cfg(test)]
-            Self::Loopback(origin) => {
-                let url = url::Url::parse(address)?;
-                ensure!(
-                    url.origin().ascii_serialization() == *origin
-                        && url.host_str() == Some("127.0.0.1"),
-                    "Fixture redirect escaped loopback origin"
-                );
-                Ok(())
-            }
-        }
-    }
-
-    fn protocol(&self) -> &'static str {
-        match self {
-            Self::Trusted => "=https",
-            #[cfg(test)]
-            Self::Loopback(_) => "=http",
-        }
-    }
-}
-
-fn download_progress(
-    url: &str,
-    dest: &Path,
-    cancel: &AtomicBool,
-    max: u64,
-    report: &impl Fn(&str),
-) -> Result<()> {
-    download_from(url, dest, cancel, max, report, DownloadSource::Trusted)
-}
-
-fn download_from(
-    url: &str,
-    dest: &Path,
-    cancel: &AtomicBool,
-    max: u64,
-    report: &impl Fn(&str),
-    source: DownloadSource,
-) -> Result<()> {
-    let mut url = url.to_owned();
-
-    for _ in 0..6 {
-        source.validate(&url)?;
-        let headers = tempfile::NamedTempFile::new()?;
-        let mut c = Command::new(tool("curl")?);
-        c.args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--proto",
-            source.protocol(),
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "--retry",
-            "2",
-            "--max-filesize",
-            &max.to_string(),
-            "--user-agent",
-            "Filavim-LSP-Manager",
-            "--dump-header",
-        ])
-        .arg(headers.path())
-        .args(["--write-out", "%{http_code}", "--output"])
-        .arg(dest)
-        .arg(&url);
-        let status = run_with_tick(c, cancel, 190, || {
-            if let Ok(meta) = std::fs::metadata(dest) {
-                let total = std::fs::read_to_string(headers.path())
-                    .ok()
-                    .filter(|s| s.len() <= 65536)
-                    .and_then(|text| {
-                        text.lines()
-                            .filter_map(|line| line.split_once(':'))
-                            .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                            .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
-                            .next_back()
-                    });
-
-                if let Some(total) = total {
-                    report(&format!("Downloading: {} / {total} bytes", meta.len()));
-                } else {
-                    report(&format!("Downloading: {} bytes received", meta.len()));
-                }
-            }
-        })?;
-
-        ensure!(
-            headers.as_file().metadata()?.len() <= 65536,
-            "Response headers exceed limit"
-        );
-
-        if status.trim().starts_with('3') {
-            let text = std::fs::read_to_string(headers.path())?;
-            let location = text
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case("location"))
-                .map(|(_, value)| value.trim())
-                .context("Redirect has no location")?;
-            url = url::Url::parse(&url)?.join(location)?.to_string();
-            continue;
-        }
-
-        ensure!(
-            status.trim() == "200",
-            "Unexpected download response {status}"
-        );
-        ensure!(
-            std::fs::metadata(dest)?.len() <= max,
-            "Download exceeds size limit"
-        );
-        return Ok(());
-    }
-
-    bail!("Too many download redirects")
-}
-
 fn package_url(entry: &Entry) -> String {
     entry.update_source.into()
 }
 
 fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
-    let mut value = json_url(&package_url(entry), cancel)?;
+    let mut value = managed::json_url(&package_url(entry), cancel)?;
 
     if let Method::Python(package) = entry.method {
         let tag = value["tag_name"]
@@ -683,7 +542,7 @@ fn available(entry: &Entry, cancel: &AtomicBool) -> Result<(String, Value)> {
                     .all(|c| c.is_ascii_alphanumeric() || ".-+_".contains(c)),
             "Invalid Python release tag"
         );
-        value = json_url(
+        value = managed::json_url(
             &format!("https://pypi.org/pypi/{package}/{tag}/json"),
             cancel,
         )?;
@@ -908,7 +767,7 @@ fn install_rust_analyzer(
     );
     let archive = staging.join("download");
     report("Downloading official executable and verifying SHA-256");
-    download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
+    managed::download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut downloaded_file = std::fs::File::open(&archive)?;
@@ -2737,7 +2596,9 @@ mod tests {
             })
             .is_err()
         );
-        assert!(json_url("http://example.invalid/package", &AtomicBool::new(false)).is_err());
+        assert!(
+            managed::json_url("http://example.invalid/package", &AtomicBool::new(false)).is_err()
+        );
     }
 
     #[test]
@@ -2809,7 +2670,7 @@ mod tests {
         ] {
             let (origin, server) = http_fixture(response);
             let destination = tempfile::NamedTempFile::new().unwrap();
-            let result = download_from(&format!("{origin}/artifact"),destination.path(),&AtomicBool::new(false),1024,&|_|{},DownloadSource::Loopback(origin));
+            let result = managed::download_from(&format!("{origin}/artifact"),destination.path(),&AtomicBool::new(false),1024,&|_|{},managed::DownloadSource::Loopback(origin));
             assert_eq!(result.is_ok(), successful, "{result:?}");
             if successful { assert_eq!(std::fs::read(destination.path()).unwrap(), b"abc"); }
             server.join().unwrap();
@@ -2838,13 +2699,13 @@ mod tests {
         let destination = tempfile::NamedTempFile::new().unwrap();
         let path = destination.path().to_owned();
         let worker = std::thread::spawn(move || {
-            download_from(
+            managed::download_from(
                 &format!("{origin}/artifact"),
                 &path,
                 &worker_cancel,
                 1024,
                 &|_| {},
-                DownloadSource::Loopback(origin),
+                managed::DownloadSource::Loopback(origin),
             )
         });
         accepted_rx.recv_timeout(Duration::from_secs(10)).unwrap();

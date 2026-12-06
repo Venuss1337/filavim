@@ -2,6 +2,24 @@
 
 The GPUI application preserves the modal editor. This guide describes its native commands.
 
+## Project file operations
+
+Right-click an explorer row or run `:ExplorerActions` for file and directory
+commands. With explorer focus, Enter opens a file or toggles a directory, Left
+collapses or selects the parent, and Right expands or selects the first child.
+N creates a file, Shift-N creates a directory, F2 renames, Delete requests
+deletion, and F5 refreshes. `:ExplorerReveal` expands the ancestors of the
+current project file. `:NewFile`, `:NewDirectory`, `:RenameEntry`, and
+`:DeleteEntry` act on the explorer selection. New entries are created inside a
+selected directory or alongside a selected file.
+
+Rename and deletion use the ordered workspace edit approval and revalidate
+filesystem identity before execution. Deletion retains the original resource
+in a backup and keeps affected open documents as untitled buffers. If the
+current path still belongs to another open document, save to a different
+destination. A directory deletion includes its children and goes through the
+same confirmation.
+
 ## File safety
 
 Opening a missing filename resolves its existing parent and creates an in-memory

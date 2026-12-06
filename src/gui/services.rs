@@ -86,6 +86,7 @@ pub struct Services {
     workspace: WorkspaceEdits,
     pub file_busy: bool,
     pub workspace_changed: bool,
+    pub renamed_paths: Vec<(PathBuf, PathBuf)>,
 
     pub notifications: std::collections::VecDeque<super::toast::Notification>,
     manager_notified: bool,
@@ -118,6 +119,7 @@ impl Services {
             workspace: Default::default(),
             file_busy: false,
             workspace_changed: false,
+            renamed_paths: Vec::new(),
             notifications: Default::default(),
             manager_notified: false,
             manager: crate::lsp_manager::Manager::new(root.clone()),

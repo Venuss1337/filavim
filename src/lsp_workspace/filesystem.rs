@@ -204,6 +204,28 @@ pub(super) fn target(uri: &Value) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+#[cfg(feature = "native")]
+/// Create one project directory using the same path rules as ordered resource edits.
+pub(crate) fn create_directory(root: &Path, requested: &Path) -> Result<()> {
+    let path = target(&Value::String(crate::lsp::uri(requested)?))?;
+    let root = target(&Value::String(crate::lsp::uri(root)?))?;
+    ensure!(
+        path != root && relative_path(&path, &root).is_some(),
+        "Directory destination is outside the project"
+    );
+
+    let parent = path.parent().context("Directory has no parent")?;
+    let identity = directory_identity(parent)?;
+    let _guards = commit_guards(std::iter::once(path.clone()))?;
+    check_components(&path)?;
+    ensure!(
+        directory_identity(parent)? == identity,
+        "Directory parent changed before creation"
+    );
+    std::fs::create_dir(&path)
+        .with_context(|| format!("Cannot create directory {}", path.display()))
+}
+
 pub(super) fn scan_cancellable(
     path: &Path,
     count: &mut usize,

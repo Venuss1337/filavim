@@ -96,18 +96,14 @@ impl EditorView {
                 self.explorer.selected =
                     (self.explorer.selected + 1).min(self.explorer.rows.len().saturating_sub(1))
             }
-            "enter" | "right" => {
-                if let Some(path) = self.explorer.activate(self.explorer.selected) {
-                    self.explorer.focused = false;
-                    self.request(
-                        Request::Open {
-                            path,
-                            revision: self.model.editor.buffer.revision,
-                        },
-                        cx,
-                    );
-                }
-            }
+            "enter" => self.open_explorer_entry(self.explorer.selected, cx),
+            "left" => self.explorer.move_tree(false),
+            "right" => self.explorer.move_tree(true),
+            "f5" => self.refresh_explorer(),
+            "f2" => self.explorer_operation("RenameEntry", "", cx),
+            "delete" => self.explorer_operation("DeleteEntry", "", cx),
+            "n" if k.modifiers.shift => self.explorer_operation("NewDirectory", "", cx),
+            "n" => self.explorer_operation("NewFile", "", cx),
             _ => {}
         }
 

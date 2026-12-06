@@ -151,19 +151,23 @@ impl EditorView {
                 self.reconcile_editor_state(cx);
             }
             r => {
-                let Some(mut job) = io::Job::from_request(r, self.model.editor.document_id) else {
+                let Some(job) = io::Job::from_request(r, self.model.editor.document_id) else {
                     return;
                 };
 
-                self.files.begin_job(&mut job, &self.model);
-                let task = cx.background_executor().spawn(async move { job.run() });
-                cx.spawn(async move |view, cx| {
-                    let result = task.await;
-                    let _ = view.update(cx, |view, cx| view.finish_file_job(result, cx));
-                })
-                .detach();
+                self.run_file_job(job, cx);
             }
         }
+    }
+
+    pub(super) fn run_file_job(&mut self, mut job: io::Job, cx: &mut Context<Self>) {
+        self.files.begin_job(&mut job, &self.model);
+        let task = cx.background_executor().spawn(async move { job.run() });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |view, cx| view.finish_file_job(result, cx));
+        })
+        .detach();
     }
 
     pub(super) fn finish_file_job(
@@ -174,6 +178,13 @@ impl EditorView {
         self.files.job_document = None;
 
         match result {
+            Ok(io::Done::CreateDirectory { path }) => {
+                self.model
+                    .editor
+                    .notify(format!("Created {}", path.display()), false);
+                self.explorer
+                    .refresh(self.model.editor.config.navigation.clone());
+            }
             Ok(io::Done::Conflict {
                 path,
                 actual,
@@ -733,6 +744,7 @@ impl FileLifecycle {
 
         self.job_document = Some(match job {
             io::Job::Open { document, .. }
+            | io::Job::CreateDirectory { document, .. }
             | io::Job::Save { document, .. }
             | io::Job::Search { document, .. } => *document,
         });

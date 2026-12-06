@@ -5,6 +5,7 @@
 //! are coalesced through a bounded async channel. Cursor animation is a sibling
 //! entity, not another editing authority or a reason to reshape document text.
 mod commands;
+mod explorer_view;
 mod files;
 mod interaction;
 mod layout;
@@ -203,6 +204,9 @@ impl EditorView {
 
         if self.services.workspace_changed {
             self.services.workspace_changed = false;
+            for (from, to) in self.services.renamed_paths.drain(..) {
+                self.explorer.rename_path(&from, &to);
+            }
             self.explorer
                 .refresh(self.model.editor.config.navigation.clone());
         }
@@ -210,6 +214,11 @@ impl EditorView {
         self.workspace_confirmation(cx);
         self.service_notifications(cx);
         self.poll_recovery(cx);
+        if explorer_changed && self.explorer.focused && !self.explorer.rows.is_empty() {
+            self.explorer_scroll
+                .scroll_to_item(self.explorer.selected, ScrollStrategy::Top);
+        }
+
         if services_changed || explorer_changed {
             self.reconcile_editor_state(cx);
         }

@@ -221,6 +221,9 @@ impl EditorView {
                 let rows = [
                     "OpenProject",
                     "Explorer",
+                    "ExplorerActions",
+                    "ExplorerRefresh",
+                    "ExplorerReveal",
                     "Buffers",
                     "Split",
                     "VSplit",
@@ -303,6 +306,12 @@ impl EditorView {
                         self.model.editor.config.navigation.clone(),
                     );
                 }
+            }
+            "ExplorerActions" => self.explorer_actions(cx),
+            "ExplorerRefresh" => self.refresh_explorer(),
+            "ExplorerReveal" => self.reveal_document(),
+            "NewFile" | "NewDirectory" | "RenameEntry" | "DeleteEntry" => {
+                self.explorer_operation(name, arg, cx);
             }
             "ExplorerFocus" => {
                 if self.explorer.index.is_none() {

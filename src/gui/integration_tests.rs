@@ -716,6 +716,97 @@ fn workspace_fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[gpui::test]
+fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppContext) {
+    use crate::gui::services::Choice;
+    let temp = tempfile::tempdir().unwrap();
+    let root = crate::files::resolve_path(temp.path()).unwrap();
+    let parent = root.join("source");
+    let file = parent.join("fixture.lua");
+    let renamed = root.join("renamed");
+    let (view, cx) = fixture(cx, "", None);
+
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+    let select = |cx: &mut VisualTestContext, label: &str| {
+        view.update(cx, |v, cx| {
+            let index = crate::navigation::build_index(root.clone(), &Default::default(), || false);
+            v.explorer.rows = index
+                .entries
+                .into_iter()
+                .filter(|entry| entry.relative.components().count() == 1)
+                .map(|entry| crate::navigation::TreeRow {
+                    entry,
+                    depth: 0,
+                    expanded: false,
+                })
+                .collect();
+            v.explorer.selected = v
+                .explorer
+                .rows
+                .iter()
+                .position(|row| row.entry.label == label)
+                .unwrap();
+            cx.notify();
+        });
+    };
+    view.update(cx, |v, _| {
+        v.services.root = root.clone();
+        v.explorer.root = root.clone();
+    });
+
+    command(cx, "NewDirectory source");
+    assert!(parent.is_dir());
+    select(cx, "source");
+    command(cx, "NewFile fixture.lua");
+    workspace_finish(&view, cx);
+    if !file.exists() {
+        workspace_finish(&view, cx);
+    }
+    assert!(file.is_file());
+
+    command(cx, &format!("e {}", file.display()));
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("return 42");
+    cx.simulate_keystrokes("escape");
+    command(cx, "VSplit");
+    command(cx, "ExplorerActions");
+    view.read_with(cx, |v, _| {
+        assert!(v.services.panel.as_ref().unwrap().rows.iter().any(
+            |row| matches!(&row.choice, Choice::Command(command) if command == "RenameEntry")
+        ));
+    });
+    cx.simulate_keystrokes("escape");
+    command(cx, "RenameEntry renamed");
+    workspace_finish(&view, cx);
+    cx.simulate_keystrokes("left enter");
+    workspace_finish(&view, cx);
+    let renamed_file = renamed.join("fixture.lua");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.find(&renamed_file), Some(v.model.id()));
+        assert!(v.model.editor.buffer.dirty());
+        assert_eq!(
+            v.model.panes.documents().collect::<Vec<_>>(),
+            vec![v.model.id(); 2]
+        );
+    });
+
+    select(cx, "renamed");
+    command(cx, "DeleteEntry");
+    workspace_finish(&view, cx);
+    cx.simulate_keystrokes("left enter");
+    workspace_finish(&view, cx);
+    assert!(!renamed.exists());
+    view.read_with(cx, |v, _| {
+        let buffer = &v.model.editor.buffer;
+        assert!(buffer.path.is_none());
+        assert!(buffer.dirty());
+        assert_eq!(buffer.text, "return 42");
+    });
+}
+
+#[gpui::test]
 fn gpui_workspace_annotation_rejection_and_expansion_preserve_selection_and_focus(
     cx: &mut TestAppContext,
 ) {

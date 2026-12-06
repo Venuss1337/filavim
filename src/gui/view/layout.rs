@@ -83,21 +83,17 @@ impl EditorView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, _, w, cx| {
-                    v.explorer.focused = true;
                     v.focus(w, cx);
-
-                    if let Some(path) = v.explorer.activate(index) {
-                        v.explorer.focused = false;
-                        v.request(
-                            Request::Open {
-                                path,
-                                revision: v.model.editor.buffer.revision,
-                            },
-                            cx,
-                        );
-                    }
-
-                    cx.notify();
+                    v.open_explorer_entry(index, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, _, w, cx| {
+                    v.focus(w, cx);
+                    v.explorer.focused = true;
+                    v.explorer.selected = index;
+                    v.explorer_actions(cx);
                 }),
             )
             .into_any_element()

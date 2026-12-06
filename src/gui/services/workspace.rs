@@ -509,6 +509,18 @@ impl Services {
         self.update(docs);
         self.workspace_reply(&context, outcome.response());
         self.workspace_changed = outcome.applied.iter().any(|a| a.changed_disk());
+        self.renamed_paths
+            .extend(
+                outcome
+                    .applied
+                    .iter()
+                    .filter_map(|change| match &change.step.operation {
+                        lsp::workspace::Operation::Rename { from, to, .. } => {
+                            Some((from.clone(), to.clone()))
+                        }
+                        _ => None,
+                    }),
+            );
         let message = outcome.summary();
         self.notification(
             if outcome.failure.is_some() {

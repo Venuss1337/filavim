@@ -226,6 +226,7 @@ impl EditorView {
                         format!("Navigation path is unavailable: {}", path.display()),
                         true,
                     );
+                    self.continue_quit(cx);
                     self.reconcile_editor_state(cx);
                     return;
                 }

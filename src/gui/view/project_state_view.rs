@@ -197,6 +197,9 @@ impl EditorView {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
                 v.prompt = false;
+                if v.files.quitting {
+                    return;
+                }
                 match result {
                     Ok(path) => match kind {
                         RecentKind::File => v.request(
@@ -275,6 +278,9 @@ impl EditorView {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
                 v.prompt = false;
+                if v.files.quitting {
+                    return;
+                }
                 let result = result.and_then(|mut loaded| {
                     let docs = loaded.documents(&v.model)?;
                     Ok((docs, loaded.session.root, loaded.missing))

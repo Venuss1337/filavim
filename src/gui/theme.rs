@@ -8,6 +8,7 @@ use crate::{
     syntax::Token,
 };
 use gpui::{Hsla, rgb};
+
 /// Resolved once on settings changes; the renderer uses semantic roles only.
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -52,6 +53,7 @@ pub struct Theme {
     kinds: [Hsla; 26],
     modes: [Hsla; 4],
 }
+
 impl Theme {
     pub fn mode(&self, mode: crate::editor::Mode) -> Hsla {
         use crate::editor::Mode;
@@ -62,6 +64,7 @@ impl Theme {
             _ => 3,
         }]
     }
+
     pub fn token(&self, token: Token) -> Hsla {
         match token {
             Token::Comment => self.muted,
@@ -78,9 +81,11 @@ impl Theme {
             Token::Parameter | Token::Property => self.text,
         }
     }
+
     pub fn completion_kind(&self, kind: usize) -> Hsla {
         self.kinds.get(kind).copied().unwrap_or(self.secondary)
     }
+
     pub fn diagnostic(&self, severity: u32) -> Hsla {
         match severity {
             1 => self.error,
@@ -89,6 +94,7 @@ impl Theme {
             _ => self.info,
         }
     }
+
     pub fn new(config: &Config) -> Self {
         let options = &config.appearance;
         let color = |value: u32| -> Hsla {
@@ -200,6 +206,7 @@ impl Theme {
                 ],
             }
         };
+
         if cyber {
             for (kind, value) in [
                 (1, palette.green),
@@ -231,6 +238,7 @@ impl Theme {
                 t.kinds[kind] = color(value);
             }
         }
+
         if options.transparent {
             // The root wallpaper already supplies the shared readability tint.
             t.chrome = t.chrome.opacity(0.);
@@ -243,6 +251,7 @@ impl Theme {
             t.surface = t.surface.opacity(options.surfaces.popup_opacity);
             t.active_line = t.active_line.opacity(0.35);
         }
+
         t
     }
 }
@@ -250,17 +259,20 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn hex(color: Hsla) -> u32 {
         let c: gpui::Rgba = color.into();
         ((c.r * 255.).round() as u32) << 16
             | ((c.g * 255.).round() as u32) << 8
             | (c.b * 255.).round() as u32
     }
+
     #[test]
     fn official_palettes_semantic_roles_and_transparency() {
         let t = Theme::new(&Config::default());
         assert_eq!(hex(t.base), Cyber::DARK.bg);
         assert_eq!(hex(t.text), Cyber::DARK.fg);
+
         for (token, expected) in [
             (Token::String, Cyber::DARK.green),
             (Token::Function, Cyber::DARK.blue),
@@ -273,6 +285,7 @@ mod tests {
         ] {
             assert_eq!(hex(t.token(token)), expected);
         }
+
         assert_eq!(hex(t.diagnostic(1)), Cyber::DARK.red);
         assert_eq!(hex(t.diagnostic(2)), Cyber::DARK.yellow);
         assert_eq!(hex(t.diagnostic(3)), Cyber::DARK.blue);
@@ -289,6 +302,7 @@ mod tests {
         assert_eq!(t.active_tab.a, 0.45);
         assert_eq!(t.overlay.a, 0.30);
         assert_eq!(t.popup_selection.a, 0.35);
+
         for (mode, expected) in [
             (crate::editor::Mode::Normal, Cyber::DARK.blue),
             (crate::editor::Mode::Insert, Cyber::DARK.green),
@@ -297,6 +311,7 @@ mod tests {
         ] {
             assert_eq!(hex(t.mode(mode)), expected);
         }
+
         for (variant, expected) in [("light", Cyber::LIGHT), ("muted", Cyber::MUTED)] {
             let config =
                 Config::parse(&format!("[theme]\nvariant='{variant}'\ntransparent=false")).unwrap();
@@ -308,6 +323,7 @@ mod tests {
             assert_eq!(t.active_tab.a, 1.);
             assert_eq!(t.overlay.a, 1.);
         }
+
         let t = Theme::new(&Config::parse("[theme]\nname='rose-pine-moon'").unwrap());
         assert_eq!(hex(t.base), Moon::Base.rgb());
         assert_eq!(hex(t.text), Moon::Text.rgb());

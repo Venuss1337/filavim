@@ -11,12 +11,14 @@ pub struct KeyEvents {
     pressed: HashMap<KeyIdentity, KeyModifiers>,
     windows: bool,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum KeyIdentity {
     #[cfg(windows)]
     Virtual(u8),
     Logical(KeyCode),
 }
+
 fn key_identity(code: KeyCode) -> KeyIdentity {
     // BackTab is the terminal's name for Shift+Tab, not a different held key.
     if code == KeyCode::BackTab {
@@ -34,11 +36,13 @@ fn key_identity(code: KeyCode) -> KeyIdentity {
             return KeyIdentity::Virtual(key as u8);
         }
     }
+
     KeyIdentity::Logical(match code {
         KeyCode::Char(c) if c.is_ascii_alphabetic() => KeyCode::Char(c.to_ascii_lowercase()),
         code => code,
     })
 }
+
 #[cfg(windows)]
 impl Default for KeyEvents {
     fn default() -> Self {
@@ -48,13 +52,16 @@ impl Default for KeyEvents {
         }
     }
 }
+
 impl KeyEvents {
     pub fn accept(&mut self, event: &KeyEvent) -> bool {
         if !self.windows {
             return event.kind != KeyEventKind::Release;
         }
+
         self.accept_identity(event, key_identity(event.code))
     }
+
     fn accept_identity(&mut self, event: &KeyEvent, identity: KeyIdentity) -> bool {
         match event.kind {
             KeyEventKind::Press | KeyEventKind::Repeat => {
@@ -74,10 +81,12 @@ impl KeyEvents {
         }
     }
 }
+
 pub fn text_character(key: KeyEvent) -> Option<char> {
     let altgr = key
         .modifiers
         .contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
     if (altgr
         || !key
             .modifiers
@@ -94,12 +103,14 @@ pub fn text_character(key: KeyEvent) -> Option<char> {
 #[cfg(test)]
 mod event_tests {
     use super::*;
+
     #[test]
     fn windows_releases_do_not_duplicate_typing_but_alt_code_text_survives() {
         let mut state = KeyEvents {
             pressed: HashMap::new(),
             windows: true,
         };
+
         for c in ['a', '日', '本', '👩'] {
             assert!(state.accept(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)));
             assert!(!state.accept(&KeyEvent::new_with_kind(
@@ -108,6 +119,7 @@ mod event_tests {
                 KeyEventKind::Release
             )));
         }
+
         assert!(state.accept(&KeyEvent::new_with_kind(
             KeyCode::Char('\u{200d}'),
             KeyModifiers::NONE,
@@ -115,20 +127,24 @@ mod event_tests {
         )));
         assert!(state.accept(&KeyEvent::new(KeyCode::Char('💻'), KeyModifiers::NONE)));
     }
+
     #[test]
     fn altgr_is_text_while_control_shortcuts_are_not() {
         let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
         for c in ['ą', 'ł', '€', '@', '\\'] {
             assert_eq!(
                 text_character(KeyEvent::new(KeyCode::Char(c), modifiers)),
                 Some(c)
             );
         }
+
         assert_eq!(
             text_character(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
             None
         );
     }
+
     #[test]
     fn releasing_shift_does_not_reinterpret_a_held_letter() {
         for repeat_kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
@@ -150,6 +166,7 @@ mod event_tests {
             assert!(!state.accept(&event('s', KeyModifiers::NONE, KeyEventKind::Release)));
         }
     }
+
     #[test]
     fn pressing_shift_while_a_letter_is_held_also_waits_for_release() {
         let mut state = KeyEvents {
@@ -165,6 +182,7 @@ mod event_tests {
         )));
         assert!(state.accept(&KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT)));
     }
+
     #[test]
     fn modifier_changes_do_not_rebind_navigation_function_or_tab_keys() {
         let pairs = [
@@ -185,6 +203,7 @@ mod event_tests {
             (KeyCode::BackTab, KeyCode::Tab),
             (KeyCode::Char(' '), KeyCode::Char(' ')),
         ];
+
         for (shifted, plain) in pairs {
             for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
                 let mut state = KeyEvents {
@@ -206,10 +225,12 @@ mod event_tests {
             }
         }
     }
+
     #[cfg(windows)]
     #[test]
     fn shifted_symbols_use_the_active_layout_not_letter_case_or_us_pairs() {
         let mut pairs = 0;
+
         // Discover real shifted pairs in the active layout, including digits
         // and punctuation. This works on non-US Windows CI/user layouts too.
         for first in ' '..='~' {
@@ -220,7 +241,9 @@ mod event_tests {
                 if key_identity(KeyCode::Char(first)) != key_identity(KeyCode::Char(second)) {
                     continue;
                 }
+
                 pairs += 1;
+
                 for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
                     let mut state = KeyEvents {
                         pressed: HashMap::new(),
@@ -248,11 +271,13 @@ mod event_tests {
                 }
             }
         }
+
         assert!(
             pairs > 0,
             "active keyboard layout should have shifted symbol pairs"
         );
     }
+
     #[test]
     fn control_alt_and_shift_changes_are_per_key_and_do_not_block_other_keys() {
         for modifier in [
@@ -381,6 +406,7 @@ action_registry! {
 impl Action {
     pub fn unavailable_reason(self) -> Option<&'static str> {
         use Action::*;
+
         match self {
             SplitVertical | SplitHorizontal | FocusNext | FocusPrevious | GrowSplit
             | ShrinkSplit => Some("Split editors are not available in the native application yet"),
@@ -411,12 +437,14 @@ pub struct Keymap {
     bindings: HashMap<(Mode, String), Action>,
     pending: String,
 }
+
 impl Keymap {
     pub fn new(config: &Config) -> Result<Self> {
         let mut map = Self {
             bindings: HashMap::new(),
             pending: String::new(),
         };
+
         for mode in [Mode::Normal, Mode::Visual, Mode::Insert, Mode::Command] {
             for (key, action) in [
                 ("esc", Action::Normal),
@@ -436,6 +464,7 @@ impl Keymap {
                 map.bind(mode, key, action);
             }
         }
+
         for mode in [Mode::Normal, Mode::Visual] {
             for (key, action) in [
                 ("w", Action::Up),
@@ -505,6 +534,7 @@ impl Keymap {
                 map.bind(mode, key, action);
             }
         }
+
         for (key, action) in [
             ("ctrl-space", Action::Complete),
             ("ctrl-k", Action::SignatureHelp),
@@ -519,6 +549,7 @@ impl Keymap {
         ] {
             map.bind(Mode::Insert, key, action);
         }
+
         for (key, action) in [("enter", Action::Submit), ("backspace", Action::Backspace)] {
             map.bind(Mode::Command, key, action);
         }
@@ -535,8 +566,10 @@ impl Keymap {
                 map.bind(mode, key, action);
             }
         }
+
         map.bind(Mode::Dialog, "ctrl-u", Action::ClearInput);
         map.bind(Mode::Command, "ctrl-u", Action::ClearInput);
+
         for (key, action) in [
             ("ctrl-w", Action::Up),
             ("ctrl-s", Action::Down),
@@ -549,6 +582,7 @@ impl Keymap {
         ] {
             map.bind(Mode::Picker, key, action);
         }
+
         for (key, action) in [
             ("w", Action::Up),
             ("s", Action::Down),
@@ -567,10 +601,12 @@ impl Keymap {
         ] {
             map.bind(Mode::Explorer, key, action);
         }
+
         for mode in [Mode::Normal, Mode::Insert, Mode::Visual] {
             map.bind(mode, "ctrl-/", Action::ToggleComment);
             map.bind(mode, "shift-tab", Action::Unindent);
         }
+
         for (mode, bindings) in &config.keybindings {
             let mode = match mode.as_str() {
                 "normal" => Mode::Normal,
@@ -582,6 +618,7 @@ impl Keymap {
                 "dialog" => Mode::Dialog,
                 _ => bail!("Unknown keybinding mode: {mode}"),
             };
+
             for (key, action) in bindings {
                 validate_key(key)?;
                 let action = Action::parse(action)?;
@@ -591,19 +628,24 @@ impl Keymap {
                 map.bind(mode, key, action);
             }
         }
+
         Ok(map)
     }
+
     fn bind(&mut self, mode: Mode, key: &str, action: Action) {
         if action.unavailable_reason().is_none() {
             self.bindings.insert((mode, key.to_owned()), action);
         }
     }
+
     pub fn clear(&mut self) {
         self.pending.clear();
     }
+
     pub fn pending(&self) -> &str {
         &self.pending
     }
+
     pub fn resolve(&mut self, mode: Mode, key: KeyEvent) -> Option<Action> {
         if key.code == KeyCode::Esc {
             self.pending.clear();
@@ -618,7 +660,9 @@ impl Keymap {
             self.clear();
             return Some(action);
         }
+
         let prefix = format!("{candidate} ");
+
         if self
             .bindings
             .keys()
@@ -627,12 +671,14 @@ impl Keymap {
             self.pending = candidate;
             return Some(Action::Noop);
         }
+
         if self.pending.is_empty() {
             return None;
         }
 
         // A failed chord still gives its final key a chance as a standalone binding.
         self.clear();
+
         Some(
             self.bindings
                 .get(&(mode, key))
@@ -641,6 +687,7 @@ impl Keymap {
         )
     }
 }
+
 fn validate_key(key: &str) -> Result<()> {
     if key.is_empty()
         || key.split(' ').any(|part| {
@@ -670,8 +717,10 @@ fn validate_key(key: &str) -> Result<()> {
     {
         bail!("Invalid key sequence: {key}");
     }
+
     Ok(())
 }
+
 pub fn key_name(event: KeyEvent) -> String {
     let mut name = String::new();
     if event.modifiers.contains(KeyModifiers::CONTROL) {
@@ -681,12 +730,14 @@ pub fn key_name(event: KeyEvent) -> String {
         name.push_str("alt-");
     }
     let printable_shift = matches!(event.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+
     if printable_shift
         || (event.modifiers.contains(KeyModifiers::SHIFT)
             && !matches!(event.code, KeyCode::Char(_)))
     {
         name.push_str("shift-");
     }
+
     name.push_str(&match event.code {
         KeyCode::Char(' ') => "space".into(),
         KeyCode::Char(c) => {
@@ -718,6 +769,7 @@ pub fn key_name(event: KeyEvent) -> String {
 #[cfg(test)]
 mod availability_tests {
     use super::*;
+
     #[test]
     fn unsupported_defaults_are_unbound_and_user_assignments_are_rejected() {
         let mut config = Config::default();
@@ -734,9 +786,11 @@ mod availability_tests {
                 .contains("Unsupported")
         );
     }
+
     #[test]
     fn explicit_unavailable_actions_explain_the_missing_feature() {
         let mut editor = crate::editor::Editor::new(Config::default());
+
         for action in [
             Action::Terminal,
             Action::SplitVertical,
@@ -755,9 +809,11 @@ mod availability_tests {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
     #[test]
     fn every_registered_action_round_trips_and_unsupported_assignments_fail_validation() {
         let mut seen = std::collections::HashSet::new();
+
         for &action in Action::ALL {
             assert!(seen.insert(action.name()));
             assert_eq!(Action::parse(action.name()).unwrap(), action);
@@ -768,6 +824,7 @@ mod registry_tests {
                 .or_default()
                 .insert("ctrl-q".into(), action.name().into());
             let result = Keymap::new(&config);
+
             if let Some(reason) = action.unavailable_reason() {
                 assert!(result.err().unwrap().to_string().contains(reason));
                 let mut editor = crate::editor::Editor::new(Config::default());

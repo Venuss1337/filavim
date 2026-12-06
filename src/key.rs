@@ -8,6 +8,7 @@ bitflags::bitflags! {
         const ALT = 4;
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     Char(char),
@@ -28,22 +29,26 @@ pub enum KeyCode {
     F(u8),
     Unknown,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyEventKind {
     Press,
     Repeat,
     Release,
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct KeyEvent {
     pub code: KeyCode,
     pub modifiers: KeyModifiers,
     pub kind: KeyEventKind,
 }
+
 impl KeyEvent {
     pub fn new(code: KeyCode, modifiers: KeyModifiers) -> Self {
         Self::new_with_kind(code, modifiers, KeyEventKind::Press)
     }
+
     pub fn new_with_kind(code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> Self {
         Self {
             code,

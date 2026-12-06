@@ -12,6 +12,7 @@ mod manager_ui;
 #[path = "search_refresh.rs"]
 mod search_refresh;
 mod smoke;
+
 use super::{FONT_FAMILY, input, io, model::Model, theme::Theme, viewport::VisibleLine};
 use crate::{
     editor::{Mode, Request},
@@ -45,6 +46,7 @@ struct Confirmation {
 
 const GUTTER: f32 = 68.0;
 const PADDING: f32 = 12.0;
+
 #[derive(Clone)]
 struct Row {
     source: VisibleLine,
@@ -86,27 +88,34 @@ pub struct EditorView {
     focus: FocusHandle,
     theme: Theme,
     wallpaper: Entity<super::wallpaper::Wallpaper>,
+
     bounds: Option<Bounds<Pixels>>,
     cell: Pixels,
     gutter: f32,
     cache: Option<Cache>,
     command_line: Option<CommandLine>,
     follow_cursor: bool,
+
     busy: bool,
     prompt: bool,
     dragging: bool,
     scroll_y: f32,
     scroll_x: f32,
+
     pub painted_frames: u64,
     shaped_rows: u64,
     reused_rows: u64,
+
     confirmation: Option<Confirmation>,
     overwrite: Option<crate::files::DiskState>,
+
     recovery: Option<crate::recovery::Recovery>,
     recovered_sources: std::collections::BTreeMap<u64, PathBuf>,
+
     search_key: Option<search_refresh::Key>,
     search_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
     search_task: Option<Task<()>>,
+
     popup_scroll: ScrollHandle,
     documentation_scroll: ScrollHandle,
     documentation_only: bool,
@@ -121,17 +130,21 @@ pub struct EditorView {
     services: super::services::Services,
     explorer: super::explorer::Explorer,
     _wake: crate::background::WakeGuard,
+
     closing: Option<u64>,
     quitting: bool,
     quit_when_clean: bool,
     quit_window: Option<WindowHandle<super::application::NativeWindow>>,
+
     destination: Option<(PathBuf, lsp_types::Position, crate::lsp::Encoding)>,
     reload: Option<(u64, u64)>,
+
     tool_busy: bool,
     typed_character: Option<char>,
     #[cfg(feature = "perf")]
     input_started: Option<std::time::Instant>,
     completion_identity: Option<(u64, u64, usize)>,
+
     resizing: bool,
     title_drag: Option<Point<Pixels>>,
     explorer_scroll: UniformListScrollHandle,
@@ -234,11 +247,13 @@ impl EditorView {
         self.services.file_busy = self.workspace_file_busy();
         let services_changed = self.services.poll(&mut self.model);
         let explorer_changed = self.explorer.poll();
+
         if self.services.workspace_changed {
             self.services.workspace_changed = false;
             self.explorer
                 .refresh(self.model.editor.config.navigation.clone());
         }
+
         self.workspace_confirmation(cx);
         self.service_notifications(cx);
         self.poll_recovery(cx);
@@ -311,6 +326,7 @@ impl EditorView {
         {
             return;
         }
+
         self.documentation_only = false;
         let accepting_completion = self
             .services
@@ -318,6 +334,7 @@ impl EditorView {
             .as_ref()
             .is_some_and(|p| p.kind == super::services::Kind::Completion);
         let revision = self.model.editor.buffer.revision;
+
         if let Some(choice) = self.services.accept(&mut self.model) {
             match choice {
                 super::services::Choice::Location {
@@ -341,6 +358,7 @@ impl EditorView {
                 _ => {}
             }
         }
+
         if accepting_completion && revision != self.model.editor.buffer.revision {
             // Acceptance is a programmatic edit, not another typed prefix.
             self.completion_identity = Some((
@@ -349,6 +367,7 @@ impl EditorView {
                 self.model.editor.buffer.cursor,
             ));
         }
+
         self.changed(cx);
     }
 
@@ -370,6 +389,7 @@ impl EditorView {
             let _ = view.update(cx, |v, cx| {
                 v.services.root = root.clone();
                 v.explorer.root = root;
+
                 if directory {
                     v.services.restart();
                     v.services.root = path.clone();
@@ -394,11 +414,13 @@ impl EditorView {
         if self.confirmation.is_some() {
             return;
         }
+
         let events: Vec<_> = self
             .recovery
             .as_ref()
             .map(|r| r.events.try_iter().collect())
             .unwrap_or_default();
+
         for event in events {
             match event {
                 crate::recovery::Event::Available(entries) => {
@@ -423,6 +445,7 @@ impl EditorView {
         self.services.file_busy = self.workspace_file_busy();
         self.workspace_confirmation(cx);
         self.refresh_search(cx);
+
         if let Some(recovery) = &mut self.recovery {
             recovery.sync(&self.model);
             let mut obsolete = Vec::new();
@@ -438,7 +461,9 @@ impl EditorView {
                 recovery.discard_paths(obsolete);
             }
         }
+
         self.poll_recovery(cx);
+
         if let Some((path, position, encoding)) = &self.destination
             && self
                 .model
@@ -453,8 +478,10 @@ impl EditorView {
                 self.model.editor.buffer.cursor = at;
                 self.model.editor.buffer.snap_cursor();
             }
+
             self.destination = None;
         }
+
         self.follow_cursor = true;
         self.services.update(&self.model);
         self.service_notifications(cx);
@@ -466,12 +493,14 @@ impl EditorView {
             self.model.editor.buffer.revision,
             self.model.editor.buffer.cursor,
         );
+
         if self.completion_identity != Some(identity) {
             self.completion_identity = Some(identity);
             if self.model.marked.is_none() {
                 self.services.automatic_completion(&self.model);
             }
         }
+
         cx.notify();
     }
 
@@ -489,6 +518,7 @@ impl EditorView {
             );
             return;
         }
+
         // Reject before changing close/reload intent: a second save must not
         // attach a close request to the operation already in flight.
         if (self.busy || self.services.workspace_active())
@@ -501,12 +531,14 @@ impl EditorView {
             cx.notify();
             return;
         }
+
         match &mut request {
             Request::Open { path, .. } | Request::Save { path, .. } => {
                 *path = crate::paths::absolute(&self.services.root, path)
             }
             _ => {}
         }
+
         if let Request::Open { path, .. } = &request
             && self.reload.is_none()
             && let Some(id) = self.model.find(path)
@@ -515,6 +547,7 @@ impl EditorView {
             self.changed(cx);
             return;
         }
+
         if let Request::Save { path, quit, .. } = &request {
             if self
                 .model
@@ -527,11 +560,13 @@ impl EditorView {
                 );
                 return;
             }
+
             if *quit {
                 self.quit_when_clean = self.model.order.len() == 1;
                 self.closing = Some(self.model.id());
             }
         }
+
         match request {
             Request::Clipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -541,6 +576,7 @@ impl EditorView {
                     self.finish_quit(cx);
                     return;
                 }
+
                 let id = self.model.id();
                 let _ = self.model.close_document(id, false);
                 self.changed(cx);
@@ -549,6 +585,7 @@ impl EditorView {
                 let Some(mut job) = io::Job::from_request(r, self.model.editor.document_id) else {
                     return;
                 };
+
                 if let io::Job::Save {
                     path,
                     expected,
@@ -557,6 +594,7 @@ impl EditorView {
                 } = &mut job
                 {
                     let buffer = &self.model.editor.buffer;
+
                     if buffer
                         .path
                         .as_ref()
@@ -581,6 +619,7 @@ impl EditorView {
                         *expected = approved;
                     }
                 }
+
                 self.busy = true;
                 let task = cx.background_executor().spawn(async move { job.run() });
                 cx.spawn(async move |view, cx| {
@@ -594,6 +633,7 @@ impl EditorView {
 
     fn finish_file_job(&mut self, result: anyhow::Result<io::Done>, cx: &mut Context<Self>) {
         self.busy = false;
+
         match result {
             Ok(io::Done::Conflict {
                 path,
@@ -602,6 +642,7 @@ impl EditorView {
             }) => {
                 self.quit_when_clean = false;
                 self.closing = None;
+
                 if let Some(editor) = self.model.get(document) {
                     let revision = editor.buffer.revision;
                     self.confirmation = Some(Confirmation {
@@ -627,6 +668,7 @@ impl EditorView {
                 let mut buffer = crate::buffer::Buffer::new(text, Some(path));
                 buffer.disk_state = Some(disk_state);
                 buffer.indentation = indentation;
+
                 if let Some((id, revision)) = self.reload.take() {
                     if let Err(error) = self.model.reload(id, revision, buffer) {
                         self.model.editor.notify(error.to_string(), true);
@@ -634,6 +676,7 @@ impl EditorView {
                 } else if let Err(error) = self.model.add(buffer, true) {
                     self.model.editor.notify(error.to_string(), true);
                 }
+
                 self.cache = None;
             }
             Ok(
@@ -671,6 +714,7 @@ impl EditorView {
                 self.model.editor.notify(format!("{error:#}"), true);
             }
         }
+
         self.continue_quit(cx);
         self.changed(cx);
     }
@@ -682,9 +726,11 @@ impl EditorView {
             }
             return;
         }
+
         if self.prompt || self.busy {
             return;
         }
+
         self.prompt = true;
         let directory = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let document = self.model.editor.document_id;
@@ -693,6 +739,7 @@ impl EditorView {
             let result = receiver.await;
             let _ = view.update(cx, |view, cx| {
                 view.prompt = false;
+
                 match result {
                     Ok(Ok(Some(path))) if view.model.editor.document_id == document => {
                         if let Some(r) = view.model.editor.save(Some(path), quit) {
@@ -705,6 +752,7 @@ impl EditorView {
                         view.quit_when_clean = false;
                     }
                 }
+
                 cx.notify();
             });
         })
@@ -715,6 +763,7 @@ impl EditorView {
         if self.prompt || self.busy {
             return;
         }
+
         self.prompt = true;
         let document = self.model.editor.document_id;
         let revision = self.model.editor.buffer.revision;
@@ -728,6 +777,7 @@ impl EditorView {
             let result = receiver.await;
             let _ = view.update(cx, |view, cx| {
                 view.prompt = false;
+
                 match result {
                     Ok(Ok(Some(paths)))
                         if view.model.editor.document_id == document
@@ -740,6 +790,7 @@ impl EditorView {
                     Ok(Err(e)) => view.model.editor.notify(format!("{e:#}"), true),
                     _ => {}
                 }
+
                 cx.notify();
             });
         })
@@ -753,9 +804,11 @@ impl EditorView {
                 .notify("Finish or cancel the workspace edit before closing", true);
             return;
         }
+
         if self.quitting {
             return;
         }
+
         self.quitting = true;
         let recovery_flush = self.recovery.as_mut().map(|recovery| {
             recovery.sync(&self.model);
@@ -778,6 +831,7 @@ impl EditorView {
                     break;
                 }
             }
+
             recovery_task.await;
             let _ = view.update(cx, |_, cx| cx.quit());
         })
@@ -792,6 +846,7 @@ impl EditorView {
             self.finish_quit(cx);
             return;
         }
+
         if let Some(window) = self.quit_window.take() {
             cx.spawn(async move |_, cx| {
                 let _ = window.update(cx, |root, window, cx| {
@@ -811,10 +866,12 @@ impl EditorView {
             self.finish_quit(cx);
             return false;
         }
+
         if let Some(id) = dirty_documents.first().copied() {
             self.model.switch(id);
             self.close_document(id, window, cx);
         }
+
         false
     }
 
@@ -826,14 +883,17 @@ impl EditorView {
         {
             return;
         }
+
         let Some(editor) = self.model.get(id) else {
             return;
         };
+
         if !editor.buffer.dirty() {
             let _ = self.model.close_document(id, false);
             self.changed(cx);
             return;
         }
+
         let revision = editor.buffer.revision;
         self.dismiss_popup();
         self.confirmation = Some(Confirmation {
@@ -876,6 +936,7 @@ impl EditorView {
             buffer.mark_recovered();
             buffer.cursor = entry.cursor.min(buffer.text.len_chars());
             buffer.snap_cursor();
+
             match self.model.add(buffer, true) {
                 Ok(id) => {
                     if let Some(recovery) = &mut self.recovery {
@@ -895,6 +956,7 @@ impl EditorView {
         let Some(confirm) = self.confirmation.take() else {
             return;
         };
+
         if let Decision::Workspace { token, .. } = confirm.decision {
             self.services.file_busy = self.workspace_file_busy();
             self.services
@@ -902,6 +964,7 @@ impl EditorView {
             self.changed(cx);
             return;
         }
+
         if let Decision::Recovery(entries) = confirm.decision {
             if answer == 0 {
                 self.restore_documents(entries);
@@ -912,10 +975,13 @@ impl EditorView {
                 {
                     recovery.discard(&entries);
                 }
+
                 cx.notify();
             }
+
             return;
         }
+
         if self
             .model
             .get(confirm.document)
@@ -928,6 +994,7 @@ impl EditorView {
             cx.notify();
             return;
         }
+
         if let Decision::Conflict {
             path,
             actual,
@@ -935,6 +1002,7 @@ impl EditorView {
         } = confirm.decision
         {
             self.model.switch(confirm.document);
+
             if overwrite {
                 if answer == 0 {
                     self.overwrite = Some(actual);
@@ -970,9 +1038,11 @@ impl EditorView {
                     _ => {}
                 }
             }
+
             cx.notify();
             return;
         }
+
         match answer {
             0 => {
                 self.model.switch(confirm.document);
@@ -995,6 +1065,7 @@ impl EditorView {
         if self.prompt {
             return;
         }
+
         self.prompt = true;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -1006,6 +1077,7 @@ impl EditorView {
             let result = receiver.await;
             let _ = view.update(cx, |v, cx| {
                 v.prompt = false;
+
                 if let Ok(Ok(Some(paths))) = result
                     && let Some(root) = paths.into_iter().next()
                 {
@@ -1024,6 +1096,7 @@ impl EditorView {
         if self.tool_busy {
             return;
         }
+
         self.tool_busy = true;
         let appearance =
             key.starts_with("theme.") || key == "theme_name" || key.starts_with("background.");
@@ -1036,6 +1109,7 @@ impl EditorView {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
                 v.tool_busy = false;
+
                 match result.and_then(|config| {
                     v.model.configure(config.clone())?;
                     Ok(config)
@@ -1044,6 +1118,7 @@ impl EditorView {
                         v.theme = Theme::new(&config);
                         v.toasts
                             .update(cx, |toasts, cx| toasts.configure(&config, cx));
+
                         if appearance {
                             v.cache = None;
                             v.command_line = None;
@@ -1051,10 +1126,12 @@ impl EditorView {
                                 wallpaper.configure(&config, v.theme, false, cx)
                             });
                         }
+
                         if !visual_only {
                             v.cache = None;
                             v.services.restart();
                         }
+
                         if appearance {
                             v.toast(
                                 super::toast::Category::Success,
@@ -1074,6 +1151,7 @@ impl EditorView {
                     ),
                     Err(e) => v.model.editor.notify(format!("{e:#}"), true),
                 }
+
                 v.changed(cx);
             });
         })
@@ -1084,6 +1162,7 @@ impl EditorView {
         if self.tool_busy {
             return;
         }
+
         let Some(index) = self.explorer.index.clone() else {
             self.model.editor.notify(
                 "Open a project and wait for its index before :Files or :Grep",
@@ -1091,6 +1170,7 @@ impl EditorView {
             );
             return;
         };
+
         let config = self.model.editor.config.navigation.clone();
         let document = self.model.id();
         let revision = self.model.editor.buffer.revision;
@@ -1110,6 +1190,7 @@ impl EditorView {
                 }
             }
         });
+
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
@@ -1117,6 +1198,7 @@ impl EditorView {
                 if v.model.id() != document || v.model.editor.buffer.revision != revision {
                     return;
                 }
+
                 let rows = result
                     .matches
                     .into_iter()
@@ -1154,6 +1236,7 @@ impl EditorView {
                 .notify("Git is disabled in configuration", true);
             return;
         }
+
         if name == "GitStage" && self.model.editor.buffer.dirty() {
             self.model.editor.notify(
                 "Save this document before staging its on-disk contents",
@@ -1161,6 +1244,7 @@ impl EditorView {
             );
             return;
         }
+
         let root = self.services.root.clone();
         let e = &self.model.editor;
         let path = e.buffer.path.clone();
@@ -1182,6 +1266,7 @@ impl EditorView {
                     self.model.editor.notify("Save this document first", true);
                     return;
                 };
+
                 if name == "GitDiff" {
                     crate::git::Job::Diff {
                         root,
@@ -1197,6 +1282,7 @@ impl EditorView {
                 }
             }
         };
+
         self.tool_busy = true;
         let task = cx
             .background_executor()
@@ -1205,6 +1291,7 @@ impl EditorView {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
                 v.tool_busy = false;
+
                 match result {
                     Ok((title, rows))
                         if v.model.id() == document
@@ -1222,6 +1309,7 @@ impl EditorView {
                     ),
                     Err(e) => v.model.editor.notify(format!("{e:#}"), true),
                 }
+
                 cx.notify();
             });
         })
@@ -1240,6 +1328,7 @@ impl EditorView {
         } else {
             editor.buffer.next(editor.buffer.cursor)
         };
+
         self.start_search(
             Request::Search {
                 text: editor.buffer.text.clone(),
@@ -1266,20 +1355,25 @@ impl EditorView {
             );
             return;
         }
+
         let mut action_name = String::new();
+
         for (index, ch) in name.chars().enumerate() {
             if ch.is_uppercase() && index > 0 {
                 action_name.push('_');
             }
             action_name.extend(ch.to_lowercase());
         }
+
         if let Ok(action) = Action::parse(&action_name)
             && let Some(reason) = action.unavailable_reason()
         {
             self.model.editor.notify(reason, true);
             return;
         }
+
         use super::services::Kind;
+
         match name {
             "Comment" | "comment" => {
                 self.model.editor.toggle_comment();
@@ -1316,12 +1410,15 @@ impl EditorView {
                     self.model.editor.notify("Use on or off", true);
                     return;
                 }
+
                 let value = arg == "on";
+
                 match name {
                     "search-case" => self.model.editor.search_options.ignore_case = !value,
                     "search-word" => self.model.editor.search_options.whole_word = value,
                     _ => self.model.editor.search_options.regex = value,
                 }
+
                 self.document_search(false, None, cx);
                 return;
             }
@@ -1381,6 +1478,7 @@ impl EditorView {
                         .editor
                         .notify("Use :LspSettings server-id {\"section\":{...}}", true),
                 }
+
                 return;
             }
             "LspPath" => {
@@ -1408,6 +1506,7 @@ impl EditorView {
                         .editor
                         .notify("Use :LspPath server-id absolute-executable-path", true);
                 }
+
                 self.open_manager(cx);
                 return;
             }
@@ -1419,6 +1518,7 @@ impl EditorView {
                         .editor
                         .notify("Use :set key=value (for example font_size=20)", true);
                 }
+
                 return;
             }
             "new" | "enew" | "new!" => {
@@ -1445,6 +1545,7 @@ impl EditorView {
                         }
                     })
                     .collect();
+
                 self.services.show(&self.model, "Buffers", rows);
             }
             "Commands" => {
@@ -1525,6 +1626,7 @@ impl EditorView {
             }
             "Explorer" => {
                 self.explorer.visible = !self.explorer.visible;
+
                 if self.explorer.visible && self.explorer.index.is_none() {
                     self.explorer.open(
                         self.explorer.root.clone(),
@@ -1539,6 +1641,7 @@ impl EditorView {
                         self.model.editor.config.navigation.clone(),
                     );
                 }
+
                 self.explorer.focused = true;
                 self.explorer.visible = true;
             }
@@ -1607,6 +1710,7 @@ impl EditorView {
                 }
             }
         }
+
         self.changed(cx);
     }
 
@@ -1619,6 +1723,7 @@ impl EditorView {
         let Some(confirmation) = &mut self.confirmation else {
             return false;
         };
+
         let (choices, cancel_choice) = match &confirmation.decision {
             Decision::Close | Decision::Recovery(_) | Decision::Workspace { .. } => (3, 2),
             Decision::Conflict {
@@ -1638,6 +1743,7 @@ impl EditorView {
             cx.stop_propagation();
             return true;
         }
+
         if let Decision::Workspace {
             token,
             expanded: true,
@@ -1669,6 +1775,7 @@ impl EditorView {
             cx.stop_propagation();
             return true;
         }
+
         match k.key.as_str() {
             "escape" => self.answer_close(cancel_choice, cx),
             "enter" => {
@@ -1680,10 +1787,12 @@ impl EditorView {
             }
             "right" | "down" | "tab" => {
                 let step = if k.modifiers.shift { choices - 1 } else { 1 };
+
                 confirmation.selected = (confirmation.selected + step) % choices
             }
             _ => {}
         }
+
         cx.stop_propagation();
         window.prevent_default();
         cx.notify();
@@ -1709,6 +1818,7 @@ impl EditorView {
                 cx.notify();
                 return true;
             }
+
             if self.documentation_only && matches!(k.key.as_str(), "pagedown" | "pageup") {
                 let offset = self.popup_scroll.offset();
                 self.popup_scroll.set_offset(point(
@@ -1721,6 +1831,7 @@ impl EditorView {
                 return true;
             }
         }
+
         use super::popup::Route;
         let config = &self.model.editor.config.completion;
         let route = super::popup::route(
@@ -1732,6 +1843,7 @@ impl EditorView {
             config.accept_enter,
             config.accept_tab,
         );
+
         match route {
             Route::Dismiss => self.dismiss_popup(),
             Route::Next => {
@@ -1747,25 +1859,30 @@ impl EditorView {
             Route::Block => {}
             Route::Pass => {}
         }
+
         if matches!(route, Route::Next | Route::Previous) {
             if let Some(p) = &self.services.panel {
                 self.popup_list_scroll
                     .scroll_to_item(p.selected, ScrollStrategy::Top);
             }
+
             self.documentation_scroll.set_offset(point(px(0.), px(0.)));
             self.services.selection_changed(&self.model);
         }
+
         if route != Route::Pass {
             cx.stop_propagation();
             window.prevent_default();
             cx.notify();
             return true;
         }
+
         false
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.services.file_busy = self.workspace_file_busy();
+
         if self.services.workspace_executing
             || self.services.workspace_preparing() && event.keystroke.key == "escape"
         {
@@ -1773,10 +1890,12 @@ impl EditorView {
                 self.services.cancel_workspace(&self.model);
                 self.changed(cx);
             }
+
             window.prevent_default();
             cx.stop_propagation();
             return;
         }
+
         #[cfg(feature = "perf")]
         {
             self.input_started = Some(std::time::Instant::now());
@@ -1785,6 +1904,7 @@ impl EditorView {
             self.manager_key(event, window, cx);
             return;
         }
+
         self.typed_character = None;
         let k = &event.keystroke;
         if self.prompt {
@@ -1803,16 +1923,19 @@ impl EditorView {
             cx.stop_propagation();
             return;
         }
+
         if k.key == "f3" {
             self.document_search(k.modifiers.shift, None, cx);
             window.prevent_default();
             cx.stop_propagation();
             return;
         }
+
         if self.model.marked.is_some() {
             self.dismiss_popup();
             return;
         }
+
         if k.key == "tab"
             && self.model.editor.mode == Mode::Insert
             && self.model.editor.snippet_next(k.modifiers.shift)
@@ -1823,6 +1946,7 @@ impl EditorView {
             window.prevent_default();
             return;
         }
+
         if self.route_popup_key(k, window, cx) {
             return;
         }
@@ -1849,12 +1973,14 @@ impl EditorView {
                 }
                 _ => {}
             }
+
             self.explorer_scroll
                 .scroll_to_item(self.explorer.selected, ScrollStrategy::Top);
             cx.notify();
             window.prevent_default();
             return;
         }
+
         if k.modifiers.control {
             match k.key.as_str() {
                 "e" => {
@@ -1892,6 +2018,7 @@ impl EditorView {
                 _ => {}
             }
         }
+
         if (k.modifiers.control || k.modifiers.platform) && !k.modifiers.alt {
             match k.key.as_str() {
                 "o" => {
@@ -1926,6 +2053,7 @@ impl EditorView {
                     } else {
                         Action::Undo
                     };
+
                     self.model.act(action);
                     self.changed(cx);
                     cx.stop_propagation();
@@ -1939,8 +2067,10 @@ impl EditorView {
                         } else {
                             self.model.replace_input(None, &text, false, None);
                         }
+
                         self.changed(cx);
                     }
+
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
@@ -1948,9 +2078,11 @@ impl EditorView {
                 _ => {}
             }
         }
+
         let Some(key) = input::translate(k) else {
             return;
         };
+
         // TSF/IME owns printable Insert/Command text, including AltGr. Modal
         // shortcuts must not also be inserted by the platform's text callback.
         if self.model.editor.mode == Mode::Visual
@@ -1969,17 +2101,21 @@ impl EditorView {
             window.prevent_default();
             return;
         }
+
         if self.model.editor.mode == Mode::Insert && self.model.marked.is_none() {
             self.typed_character = crate::input::text_character(key);
         }
         let (handled, request) = self.model.key(key);
+
         if let Some(command) = self.model.command.take() {
             self.command(command, window, cx);
             window.prevent_default();
             return;
         }
+
         if let Some(action) = self.model.action.take() {
             use super::services::Kind;
+
             match action {
                 Action::ToggleComment | Action::Unindent => {}
                 Action::Buffers => self.command("Buffers".into(), window, cx),
@@ -2040,6 +2176,7 @@ impl EditorView {
         }
         if let Some(at) = self.char_at(event.position) {
             self.model.unmark();
+
             if event.modifiers.shift {
                 if self.model.editor.mode != Mode::Visual {
                     self.model.editor.set_mode(Mode::Visual);
@@ -2050,6 +2187,7 @@ impl EditorView {
                 }
                 self.model.editor.anchor = None;
             }
+
             self.model.editor.buffer.cursor = at;
             self.model.editor.buffer.snap_cursor();
             self.dragging = true;
@@ -2062,6 +2200,7 @@ impl EditorView {
             && let Some(at) = self.char_at(event.position)
         {
             let old = self.model.editor.buffer.cursor;
+
             if old != at {
                 if self.model.editor.mode != Mode::Visual {
                     self.model.editor.set_mode(Mode::Visual);
@@ -2090,6 +2229,7 @@ impl EditorView {
         let dx = self.scroll_x.trunc() as isize;
         self.scroll_y -= dy as f32;
         self.scroll_x -= dx as f32;
+
         if dx != 0 || dy != 0 {
             let editor = &mut self.model.editor;
             editor.top = editor
@@ -2107,9 +2247,11 @@ impl EditorView {
         if !bounds.contains(&position) {
             return None;
         }
+
         let row = ((position.y - bounds.top()) / px(self.line_height())).floor() as usize;
         let row = self.cache.as_ref()?.lines.get(row)?;
         let byte = row.shape.closest_index_for_x(position.x - row.origin.x);
+
         Some(row.source.char_for_byte(byte))
     }
 
@@ -2129,6 +2271,7 @@ impl EditorView {
         } else {
             PADDING
         };
+
         self.gutter = gutter;
         let rows = (bounds.size.height / px(line_height)).ceil().max(1.) as usize;
         let columns = ((bounds.size.width - px(gutter + PADDING)) / self.cell)
@@ -2138,17 +2281,21 @@ impl EditorView {
 
         if self.follow_cursor {
             let row = editor.buffer.row();
+
             if row < editor.top {
                 editor.top = row;
             } else if row >= editor.top + editor.page_height {
                 editor.top = row + 1 - editor.page_height;
             }
+
             let column = editor.buffer.column(editor.config.tab_width);
+
             if column < editor.left {
                 editor.left = column;
             } else if column >= editor.left + columns.saturating_sub(2).max(1) {
                 editor.left = column.saturating_sub(columns.saturating_sub(3));
             }
+
             self.follow_cursor = false;
         }
 
@@ -2171,6 +2318,7 @@ impl EditorView {
             let reusable = self.cache.take().filter(|_| reusable_rows);
             let mut previous = reusable.into_iter().flat_map(|c| c.lines).peekable();
             let mut lines = Vec::with_capacity(rows);
+
             for row in editor.top..(editor.top + rows).min(editor.buffer.text.len_lines()) {
                 while previous.peek().is_some_and(|r| r.source.row < row) {
                     previous.next();
@@ -2211,6 +2359,7 @@ impl EditorView {
                 } else {
                     Vec::new()
                 };
+
                 let runs = syntax_runs(&source, &editor.buffer, &spans, &search, &self.theme);
                 let shaped = window.text_system().shape_line(
                     source.text.clone().into(),
@@ -2265,6 +2414,7 @@ impl EditorView {
                 );
             }
         }
+
         self.bounds = Some(bounds);
 
         self.prepare_editor_cursor(bounds, window, cx);
@@ -2281,6 +2431,7 @@ impl EditorView {
         if editor.mode == Mode::Command {
             return;
         }
+
         let target = if !self.explorer.focused
             && !self.manager_ui.open
             && !self.prompt
@@ -2309,6 +2460,7 @@ impl EditorView {
                             (row.shape.x_for_index(p.1) - x).max(self.cell)
                         })
                 };
+
                 Some(super::cursor::Geometry {
                     x: f32::from(caret.left()),
                     y: f32::from(caret.top()),
@@ -2362,6 +2514,7 @@ impl EditorView {
         } else {
             self.theme.secondary
         };
+
         if self.command_line.as_ref().is_none_or(|c| {
             c.line.text.as_ref() != text.as_str()
                 || c.font_size != editor.config.font_size
@@ -2375,9 +2528,11 @@ impl EditorView {
                 bounds,
             });
         }
+
         let Some(line) = &mut self.command_line else {
             return;
         };
+
         let overflow = (line.line.width - (bounds.size.width - px(2.)).max(px(0.))).max(px(0.));
         line.origin = point(bounds.left() - overflow, bounds.top());
         line.bounds = bounds;
@@ -2391,9 +2546,11 @@ impl EditorView {
         } else {
             None
         };
+
         let Some(editor_bounds) = self.bounds else {
             return;
         };
+
         let scene = super::cursor_view::Scene {
             document: editor.document_id,
             top: editor.top,
@@ -2467,8 +2624,10 @@ impl EditorView {
         if panel.request != request {
             return None;
         }
+
         let row = panel.rows.get(i)?;
         let mut highlights = Vec::new();
+
         if let super::services::Choice::Completion(value) = &row.choice {
             let end = row.label.rfind("  · ").unwrap_or(row.label.len());
             highlights.extend(
@@ -2487,6 +2646,7 @@ impl EditorView {
                     )
                 }),
             );
+
             if end < row.label.len() {
                 highlights.push((
                     end..row.label.len(),
@@ -2500,7 +2660,9 @@ impl EditorView {
                 ));
             }
         }
+
         let label = StyledText::new(row.label.clone()).with_highlights(highlights);
+
         Some(
             div()
                 .id(("popup-row", i))
@@ -2535,6 +2697,7 @@ impl EditorView {
                     MouseButton::Left,
                     cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();
+
                         if v.services
                             .panel
                             .as_ref()
@@ -2542,6 +2705,7 @@ impl EditorView {
                         {
                             return;
                         }
+
                         if let Some(p) = &mut v.services.panel {
                             p.selected = i;
                         }
@@ -2562,6 +2726,7 @@ impl EditorView {
         else {
             return None;
         };
+
         let approval = self
             .services
             .workspace_approval
@@ -2611,6 +2776,7 @@ impl EditorView {
         .track_scroll(self.workspace_scroll.clone())
         .flex_1()
         .min_h(px(0.));
+
         Some(
             div()
                 .flex()
@@ -2727,6 +2893,7 @@ impl EditorView {
             false,
         )
         .menu;
+
         let buttons = labels
             .iter()
             .copied()
@@ -2755,6 +2922,7 @@ impl EditorView {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
+
         let panel = div()
             .absolute()
             .left(px(area.x))
@@ -2798,6 +2966,7 @@ impl EditorView {
         if self.manager_ui.open {
             return self.manager_popup(window, cx);
         }
+
         use super::popup::{Presentation, Rect, place};
         let viewport = window.viewport_size();
         let full = Rect {
@@ -2807,6 +2976,7 @@ impl EditorView {
             height: f32::from(viewport.height),
         };
         self.popup_bounds.clear();
+
         if let Some(confirmation) = &self.confirmation {
             let backdrop = self.confirmation_overlay(confirmation, viewport, full, cx);
             self.popup_frames += 1;
@@ -2821,8 +2991,10 @@ impl EditorView {
                 crate::perf::count("completion.popup_unmount", 1);
                 self.popup_is_completion = false;
             }
+
             return Vec::new();
         };
+
         if self.popup_request != Some(panel.request) {
             self.popup_request = Some(panel.request);
             #[cfg(feature = "perf")]
@@ -2841,6 +3013,7 @@ impl EditorView {
                 .scroll_to_item_strict(0, ScrollStrategy::Top);
             self.documentation_scroll.set_offset(point(px(0.), px(0.)));
         }
+
         let presentation = panel.presentation;
         let selected = panel.selected;
         let contextual = !matches!(
@@ -2852,6 +3025,7 @@ impl EditorView {
                 self.services.dismiss();
                 return Vec::new();
             };
+
             Some(Rect {
                 x: f32::from(bounds.left()),
                 y: f32::from(bounds.top()),
@@ -2861,6 +3035,7 @@ impl EditorView {
         } else {
             None
         };
+
         let bounds = if contextual {
             self.bounds
                 .map(|b| Rect {
@@ -2873,6 +3048,7 @@ impl EditorView {
         } else {
             full
         };
+
         let information = matches!(
             presentation,
             Presentation::Information | Presentation::InformationCentered
@@ -2886,6 +3062,7 @@ impl EditorView {
             .map(|r| r.detail.clone())
             .filter(|s| !s.is_empty());
         let width = if contextual { 450. } else { 720. };
+
         let height = if information && panel.kind == super::services::Kind::Signature {
             let lines = panel
                 .rows
@@ -2900,6 +3077,7 @@ impl EditorView {
         } else {
             panel.rows.len().clamp(1, 8) as f32 * row_height + 64.
         };
+
         let show_documentation = detail.is_some() && !self.documentation_only;
         let placement = place(bounds, caret, (width, height), show_documentation);
         let title = if self.documentation_only {
@@ -2907,6 +3085,7 @@ impl EditorView {
         } else {
             panel.title.clone()
         };
+
         let rows = if self.documentation_only {
             vec![
                 div()
@@ -2943,6 +3122,7 @@ impl EditorView {
                     } else {
                         self.theme.text
                     };
+
                     div()
                         .mb(px(6.))
                         .text_color(color)
@@ -2958,6 +3138,7 @@ impl EditorView {
         } else {
             Vec::new()
         };
+
         let area = placement.menu;
         let origin = point(px(area.x), px(area.y));
         let dimensions = size(px(area.width), px(area.height));
@@ -2988,6 +3169,7 @@ impl EditorView {
             .min_h(px(0.))
             .into_any_element()
         };
+
         let icon = if presentation == Presentation::Completion && !self.documentation_only {
             "⚡"
         } else if panel.title == "Diagnostics" {
@@ -2995,6 +3177,7 @@ impl EditorView {
         } else {
             "i"
         };
+
         let surface = super::floating::frame(self.theme, "floating-popup", font_size)
             .w(dimensions.width)
             .h(dimensions.height)
@@ -3036,11 +3219,13 @@ impl EditorView {
                     } else {
                         "click accepts"
                     };
+
                     let resolve_hint = if self.services.resolving_selected() {
                         " · resolving…"
                     } else {
                         ""
                     };
+
                     let footer = format!(
                         "{} / {} · ↑↓ select · {accept_hint} · Esc close{resolve_hint}",
                         selected + 1,
@@ -3061,7 +3246,9 @@ impl EditorView {
                 },
             )
             .into_any_element();
+
         let mut draws = vec![(surface, origin)];
+
         if let (Some(detail), Some(area)) = (detail, placement.documentation) {
             let origin = point(px(area.x), px(area.y));
             let dimensions = size(px(area.width), px(area.height));
@@ -3085,6 +3272,7 @@ impl EditorView {
                 origin,
             ));
         }
+
         if let (Some(signature), Some(caret)) = (&self.services.signature, caret) {
             let occupied: Vec<_> = std::iter::once(placement.menu)
                 .chain(placement.documentation)
@@ -3095,6 +3283,7 @@ impl EditorView {
                 .map(|r| r.label.lines().count())
                 .sum::<usize>()
                 .clamp(1, 4);
+
             if let Some(area) = super::popup::assistance(
                 bounds,
                 caret,
@@ -3131,6 +3320,7 @@ impl EditorView {
                 ));
             }
         }
+
         self.popup_frames += 1;
         popup_timer.finish("completion.popup_build");
         draws
@@ -3142,6 +3332,7 @@ impl EditorView {
         let Some(cache) = &self.cache else {
             return;
         };
+
         let gutter = self.gutter;
         let mask = ContentMask {
             bounds: Bounds::new(
@@ -3171,9 +3362,11 @@ impl EditorView {
                         self.theme.active_line,
                     ));
                 }
+
                 let active_match_byte = (active_match
                     && (row.source.start..=row.source.end).contains(&cursor))
                 .then(|| row.source.byte_for_char(cursor));
+
                 for &(start, end) in &row.search {
                     let left = row.shape.x_for_index(start);
                     let right = row.shape.x_for_index(end);
@@ -3189,6 +3382,7 @@ impl EditorView {
                         },
                     ));
                 }
+
                 if !selection.is_empty()
                     && selection.end > row.source.start
                     && selection.start <= row.source.end
@@ -3203,6 +3397,7 @@ impl EditorView {
                         row.shape
                             .x_for_index(row.source.byte_for_char(selection.end))
                     };
+
                     window.paint_quad(fill(
                         Bounds::new(
                             point(row.origin.x + start, row.origin.y),
@@ -3211,6 +3406,7 @@ impl EditorView {
                         self.theme.selection,
                     ));
                 }
+
                 if let Some(marked) = &self.model.marked
                     && marked.end > row.source.start
                     && marked.start <= row.source.end
@@ -3230,6 +3426,7 @@ impl EditorView {
                         self.theme.accent,
                     ));
                 }
+
                 if let Err(error) = row
                     .shape
                     .paint(row.origin, px(self.line_height()), window, cx)
@@ -3238,6 +3435,7 @@ impl EditorView {
                 }
             }
         });
+
         if editor.config.line_numbers {
             for row in &cache.lines {
                 let diagnostic = self
@@ -3254,6 +3452,7 @@ impl EditorView {
                             .get(i)
                             .filter(|d| d.range.start.line == row.source.row as u32)
                     });
+
                 if let Some(diagnostic) = diagnostic {
                     window.paint_quad(fill(
                         Bounds::new(
@@ -3263,12 +3462,14 @@ impl EditorView {
                         self.theme.diagnostic(diagnostic.severity),
                     ));
                 }
+
                 let active = editor.buffer.row() == row.source.row;
                 let number = if active {
                     &row.active_number
                 } else {
                     &row.number
                 };
+
                 let origin = point(
                     if active {
                         bounds.left() + px(14.)
@@ -3281,11 +3482,13 @@ impl EditorView {
                     eprintln!("Gutter paint: {error}");
                 }
             }
+
             for index in cache.lines.len()..cache.rows {
                 let origin = point(
                     bounds.left() + px(14.),
                     bounds.top() + index as f32 * px(self.line_height()),
                 );
+
                 if let Err(error) =
                     cache
                         .end_marker
@@ -3306,12 +3509,14 @@ fn syntax_runs(
     theme: &Theme,
 ) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = Vec::new();
+
     for pair in source.boundaries.windows(2) {
         let (document_char, start) = pair[0];
         let end = pair[1].1;
         if end <= start {
             continue;
         }
+
         let document_byte = buffer.text.char_to_byte(document_char);
         let token = spans
             .iter()
@@ -3353,7 +3558,9 @@ fn syntax_runs(
             });
         }
     }
+
     let covered: usize = runs.iter().map(|r| r.len).sum();
+
     if covered < source.text.len() {
         runs.push(TextRun {
             len: source.text.len() - covered,
@@ -3364,6 +3571,7 @@ fn syntax_runs(
             strikethrough: None,
         });
     }
+
     runs
 }
 
@@ -3425,6 +3633,7 @@ impl EditorView {
                 cx.listener(move |v, _, w, cx| {
                     v.explorer.focused = true;
                     v.focus(w, cx);
+
                     if let Some(path) = v.explorer.activate(index) {
                         v.explorer.focused = false;
                         v.request(
@@ -3435,6 +3644,7 @@ impl EditorView {
                             cx,
                         );
                     }
+
                     cx.notify();
                 }),
             )
@@ -3634,6 +3844,7 @@ impl Render for EditorView {
         let explorer = if self.explorer.visible {
             let count = self.explorer.rows.len();
             let entity = cx.entity();
+
             Some(
                 div()
                     .w(px(sidebar_width))
@@ -3669,6 +3880,7 @@ impl Render for EditorView {
         } else {
             None
         };
+
         let editor = &self.model.editor;
         let path = editor
             .buffer
@@ -3698,6 +3910,7 @@ impl Render for EditorView {
                 .map_or(0, |i| i + 1);
             format!(" · {position}/{} matches", editor.search_ranges.len())
         };
+
         let location = format!(
             "{}:{}  ·  {} diagnostics{}",
             editor.buffer.row() + 1,
@@ -3717,6 +3930,7 @@ impl Render for EditorView {
                 String::new()
             }
         );
+
         let command = if editor.mode == Mode::Command {
             format!(
                 "{}{}",
@@ -3728,6 +3942,7 @@ impl Render for EditorView {
         } else {
             editor.message.clone()
         };
+
         div()
             .relative()
             .size_full()
@@ -3767,6 +3982,7 @@ impl Render for EditorView {
                         super::application::drag_window(window);
                     }
                 }
+
                 if v.resizing {
                     v.explorer.width = f32::from(event.position.x).clamp(140., 600.);
                     cx.notify();
@@ -3878,6 +4094,7 @@ impl Render for EditorView {
                 canvas(
                     move |_, window, cx| {
                         let draws = overlay.update(cx, |view, cx| view.popups(window, cx));
+
                         for (mut element, origin) in draws {
                             let viewport = window.viewport_size();
                             element.layout_as_root(
@@ -3912,6 +4129,7 @@ impl EntityInputHandler for EditorView {
         if !self.input_enabled() {
             return None;
         }
+
         let (adjusted_range, text) = self.model.text_utf16(r);
         *adjusted = Some(adjusted_range);
         Some(text)
@@ -3956,6 +4174,7 @@ impl EntityInputHandler for EditorView {
         let inserts_at_cursor = r.as_ref().is_none_or(|r| {
             r.start == r.end && self.model.from_utf16(r.start) == self.model.editor.buffer.cursor
         });
+
         if inserts_at_cursor
             && self.model.marked.is_none()
             && self.model.editor.mode == Mode::Insert
@@ -3973,6 +4192,7 @@ impl EntityInputHandler for EditorView {
                 let token = self.services.pairing_token(&self.model);
                 self.model.editor.type_character_with_context(c, token);
             }
+
             self.services.update(&self.model);
             self.services.typed_trigger(&self.model, c);
         } else {
@@ -4023,6 +4243,7 @@ impl EntityInputHandler for EditorView {
                 size(px(2.), px(self.line_height())),
             ));
         }
+
         let at = self.model.from_utf16(r.start);
         let row = self
             .cache
@@ -4031,6 +4252,7 @@ impl EntityInputHandler for EditorView {
             .iter()
             .find(|row| at >= row.source.start && at <= row.source.end)?;
         let x = row.shape.x_for_index(row.source.byte_for_char(at));
+
         Some(Bounds::new(
             point(row.origin.x + x, row.origin.y),
             size(self.cell, px(self.line_height())),

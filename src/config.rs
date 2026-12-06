@@ -7,6 +7,7 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
@@ -15,6 +16,7 @@ pub enum Preset {
     Balanced,
     Minimal,
 }
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NavigationConfig {
@@ -27,6 +29,7 @@ pub struct NavigationConfig {
     pub debounce_ms: u64,
     pub explorer_width: u16,
 }
+
 impl Default for NavigationConfig {
     fn default() -> Self {
         Self {
@@ -52,6 +55,7 @@ pub struct CompletionConfig {
     pub accept_enter: bool,
     pub accept_tab: bool,
 }
+
 impl Default for CompletionConfig {
     fn default() -> Self {
         Self {
@@ -79,6 +83,7 @@ pub struct CursorConfig {
     pub animate_in_insert_mode: bool,
     pub fps: u32,
 }
+
 impl Default for CursorConfig {
     fn default() -> Self {
         Self {
@@ -94,6 +99,7 @@ impl Default for CursorConfig {
         }
     }
 }
+
 impl CursorConfig {
     pub fn active(&self) -> bool {
         self.enabled && !self.reduced_motion && self.smooth
@@ -125,6 +131,7 @@ pub struct Config {
     pub preset: Preset,
     pub font_size: f32,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -151,24 +158,29 @@ impl Default for Config {
         }
     }
 }
+
 impl Config {
     pub fn path() -> PathBuf {
         if let Some(p) = std::env::var_os("FILAVIM_GPUI_CONFIG") {
             return p.into();
         }
+
         let base = if cfg!(windows) {
             std::env::var_os("APPDATA")
         } else {
             std::env::var_os("XDG_CONFIG_HOME")
         };
+
         base.map(PathBuf::from)
             .unwrap_or_else(|| {
                 PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
             })
             .join("filavim-gpui/config.toml")
     }
+
     pub fn load() -> Result<Self> {
         let path = Self::path();
+
         match std::fs::read_to_string(&path) {
             Ok(s) => Self::parse(&s)
                 .with_context(|| format!("Invalid configuration: {}", path.display())),
@@ -176,8 +188,10 @@ impl Config {
             Err(e) => Err(e).with_context(|| format!("Cannot read {}", path.display())),
         }
     }
+
     pub fn parse(s: &str) -> Result<Self> {
         let mut document: toml::Value = toml::from_str(s)?;
+
         // Read compatibility only: obsolete particle options never enter runtime settings.
         if let Some(cursor) = document
             .get_mut("cursor")
@@ -186,7 +200,9 @@ impl Config {
             cursor.remove("pixiedust");
             cursor.remove("intensity");
         }
+
         let mut options = toml::map::Map::new();
+
         if let Some(theme) = document
             .get_mut("theme")
             .and_then(toml::Value::as_table_mut)
@@ -204,10 +220,12 @@ impl Config {
                 }
             }
         }
+
         let appearance: crate::appearance::ThemeConfig = toml::Value::Table(options).try_into()?;
         let mut config: Self = document.try_into()?;
         config.appearance = appearance;
         config.validate()?;
+
         Ok(config)
     }
 
@@ -222,6 +240,7 @@ impl Config {
                 "completion.minimum_prefix must be 0..256 and matching prefix, substring or fuzzy"
             );
         }
+
         if self.pairs.languages.values().any(|pairs| {
             pairs.len() > 32
                 || pairs
@@ -230,12 +249,14 @@ impl Config {
         }) {
             bail!("pairs.languages entries must contain at most 32 two-character pairs");
         }
+
         if !(1..=16).contains(&self.tab_width)
             || !self.font_size.is_finite()
             || !(8.0..=48.0).contains(&self.font_size)
         {
             bail!("tab_width must be 1..16 and font_size 8..48");
         }
+
         if !(16..=250).contains(&self.cursor.duration_ms)
             || !(16..=250).contains(&self.cursor.short_duration_ms)
             || !self.cursor.trail_size.is_finite()
@@ -246,10 +267,12 @@ impl Config {
                 "cursor duration_ms/short_duration_ms must be 16..250, trail_size 0..1 and fps 24..120"
             );
         }
+
         if !matches!(self.theme_name.as_str(), "rose-pine-moon" | "cyberdream") {
             bail!("Theme must be cyberdream or rose-pine-moon");
         }
         let surface = &self.appearance.surfaces;
+
         if ![
             self.appearance.saturation,
             surface.editor_opacity,
@@ -263,6 +286,7 @@ impl Config {
         {
             bail!("Saturation and theme/background opacity values must be finite and within 0..1");
         }
+
         for (key, value) in &self.theme {
             if !crate::palette::MOON
                 .iter()
@@ -274,6 +298,7 @@ impl Config {
                 bail!("Invalid theme color {key}");
             }
         }
+
         if self.lsp.timeout_ms < 100
             || self.lsp.timeout_ms > 120000
             || self.lsp.debounce_ms > 2000
@@ -289,6 +314,7 @@ impl Config {
         {
             bail!("Invalid language server/navigation limits");
         }
+
         let names = self
             .lsp
             .servers
@@ -299,6 +325,7 @@ impl Config {
             bail!("Duplicate server names");
         }
         crate::input::Keymap::new(self)?;
+
         Ok(())
     }
 }

@@ -12,21 +12,26 @@ use std::sync::{
 use std::thread;
 
 type WakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 static WAKER: std::sync::Mutex<Option<WakeFn>> = std::sync::Mutex::new(None);
+
 /// Lifetime of the single global wake callback; dropping it clears that callback.
 /// This is not a registry of independent windows or subscribers.
 pub struct WakeGuard;
+
 impl WakeGuard {
     pub fn install(wake: WakeFn) -> Self {
         *WAKER.lock().unwrap() = Some(wake);
         Self
     }
 }
+
 impl Drop for WakeGuard {
     fn drop(&mut self) {
         *WAKER.lock().unwrap() = None;
     }
 }
+
 pub fn wake() {
     if let Some(wake) = WAKER.lock().unwrap().as_ref() {
         wake();
@@ -37,21 +42,25 @@ pub struct Cancel {
     generation: u64,
     current: Arc<AtomicU64>,
 }
+
 impl Cancel {
     pub fn cancelled(&self) -> bool {
         self.current.load(Ordering::Relaxed) != self.generation
     }
 }
+
 struct Slot<J> {
     job: Option<(u64, J)>,
     closed: bool,
 }
+
 /// One replaceable pending job; only the current generation is returned by `poll`.
 pub struct LatestWorker<J, R> {
     slot: Arc<(Mutex<Slot<J>>, Condvar)>,
     current: Arc<AtomicU64>,
     results: mpsc::Receiver<(u64, R)>,
 }
+
 impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
     pub fn new(mut run: impl FnMut(J, &Cancel) -> R + Send + 'static) -> Self {
         let slot = Arc::new((
@@ -76,6 +85,7 @@ impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
                     if slot.closed {
                         break;
                     }
+
                     slot.job.take().unwrap()
                 };
                 let cancel = Cancel {
@@ -86,6 +96,7 @@ impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
                 if !cancel.cancelled() && tx.send((job.0, result)).is_err() {
                     break;
                 }
+
                 wake();
             }
         });
@@ -95,16 +106,19 @@ impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
             results,
         }
     }
+
     pub fn submit(&self, job: J) {
         let generation = self.current.fetch_add(1, Ordering::Relaxed) + 1;
         let (lock, ready) = &*self.slot;
         lock.lock().unwrap().job = Some((generation, job));
         ready.notify_one();
     }
+
     pub fn cancel(&self) {
         self.current.fetch_add(1, Ordering::Relaxed);
         self.slot.0.lock().unwrap().job = None;
     }
+
     pub fn poll(&self) -> Option<R> {
         self.results
             .try_iter()
@@ -113,6 +127,7 @@ impl<J: Send + 'static, R: Send + 'static> LatestWorker<J, R> {
             .map(|(_, result)| result)
     }
 }
+
 impl<J, R> Drop for LatestWorker<J, R> {
     fn drop(&mut self) {
         self.current.fetch_add(1, Ordering::Relaxed);
@@ -122,6 +137,7 @@ impl<J, R> Drop for LatestWorker<J, R> {
 }
 
 type KeyedShared<K, J, R> = Arc<(Mutex<KeyedSlot<K, J, R>>, Condvar)>;
+
 /// One preparation thread with FIFO key scheduling and latest pending work per key.
 /// Per-key generations supersede work without cancelling unrelated documents/servers.
 pub struct KeyedWorker<K, J, R> {
@@ -129,6 +145,7 @@ pub struct KeyedWorker<K, J, R> {
     generations: std::collections::BTreeMap<K, Arc<AtomicU64>>,
     serial: u64,
 }
+
 struct KeyedSlot<K, J, R> {
     results: std::collections::BTreeMap<K, (u64, R)>,
     ready: std::collections::VecDeque<K>,
@@ -137,6 +154,7 @@ struct KeyedSlot<K, J, R> {
     retired: Vec<Box<dyn Send>>,
     closed: bool,
 }
+
 impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> KeyedWorker<K, J, R> {
     pub fn new(mut run: impl FnMut(J, &Cancel) -> R + Send + 'static) -> Self {
         let slot = Arc::new((
@@ -161,6 +179,7 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
                     if slot.closed {
                         break;
                     }
+
                     let retired = std::mem::take(&mut slot.retired);
                     let job = slot.order.pop_front().map(|key| {
                         let job = slot.jobs.remove(&key).unwrap();
@@ -172,11 +191,13 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
                 let Some((key, (generation, current, job))) = job else {
                     continue;
                 };
+
                 let cancel = Cancel {
                     generation,
                     current,
                 };
                 let result = run(job, &cancel);
+
                 if !cancel.cancelled() {
                     let old = {
                         let mut slot = worker.0.lock().unwrap();
@@ -196,6 +217,7 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
             serial: 0,
         }
     }
+
     pub fn submit(&mut self, key: K, job: J) {
         let current = self
             .generations
@@ -214,6 +236,7 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
         }
         self.slot.1.notify_one();
     }
+
     pub fn poll(&mut self) -> Option<R> {
         // Each call is bounded even when obsolete results are queued.
         for _ in 0..8 {
@@ -223,6 +246,7 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
                 let (generation, result) = slot.results.remove(&key).unwrap();
                 (key, generation, result)
             };
+
             if self
                 .generations
                 .get(&key)
@@ -231,15 +255,19 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
                 self.generations.remove(&key);
                 return Some(result);
             }
+
             self.retire(result);
         }
+
         wake();
         None
     }
+
     pub fn retire<T: Send + 'static>(&self, value: T) {
         self.slot.0.lock().unwrap().retired.push(Box::new(value));
         self.slot.1.notify_one();
     }
+
     pub fn cancel_all(&mut self) {
         for generation in self.generations.values() {
             generation.fetch_add(1, Ordering::Relaxed);
@@ -256,6 +284,7 @@ impl<K: Ord + Clone + Send + 'static, J: Send + 'static, R: Send + 'static> Keye
         self.slot.1.notify_one();
     }
 }
+
 impl<K, J, R> Drop for KeyedWorker<K, J, R> {
     fn drop(&mut self) {
         for generation in self.generations.values() {
@@ -272,6 +301,7 @@ pub struct DrainBudget {
     started: std::time::Instant,
     remaining: usize,
 }
+
 impl DrainBudget {
     pub fn new(limit: usize) -> Self {
         Self {
@@ -279,11 +309,13 @@ impl DrainBudget {
             remaining: limit,
         }
     }
+
     pub fn allow(&mut self) -> bool {
         if self.remaining == 0 || self.started.elapsed() >= std::time::Duration::from_millis(2) {
             wake();
             return false;
         }
+
         self.remaining -= 1;
         true
     }
@@ -292,6 +324,7 @@ impl DrainBudget {
 #[cfg(test)]
 mod keyed_tests {
     use super::*;
+
     #[test]
     fn latest_per_key_is_fair_and_cancelled_generations_cannot_reappear() {
         let (started_tx, started) = mpsc::channel();
@@ -301,6 +334,7 @@ mod keyed_tests {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
             }
+
             (value, cancel.cancelled())
         });
         worker.submit("a", 0);
@@ -313,22 +347,26 @@ mod keyed_tests {
         release.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut values = Vec::new();
+
         while values.len() < 2 && std::time::Instant::now() < deadline {
             if let Some(value) = worker.poll() {
                 values.push(value);
             }
             thread::yield_now();
         }
+
         assert_eq!(values, [(2, false), (3, false)]);
         worker.submit("a", 4);
         worker.cancel_all();
         worker.submit("a", 5);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+
         loop {
             if let Some(value) = worker.poll() {
                 assert_eq!(value, (5, false));
                 break;
             }
+
             assert!(std::time::Instant::now() < deadline);
             thread::yield_now();
         }

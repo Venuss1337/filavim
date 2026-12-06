@@ -1,10 +1,12 @@
 use crate::key::{KeyCode, KeyEvent, KeyModifiers};
 use gpui::Keystroke;
+
 /// Text arrives through GPUI's native input handler. This translates bindings only.
 pub fn translate(keystroke: &Keystroke) -> Option<KeyEvent> {
     if keystroke.modifiers.platform {
         return None;
     }
+
     let mut modifiers = KeyModifiers::NONE;
     if keystroke.modifiers.control {
         modifiers |= KeyModifiers::CONTROL;
@@ -42,6 +44,7 @@ pub fn translate(keystroke: &Keystroke) -> Option<KeyEvent> {
             if chars.next().is_some() {
                 return None;
             }
+
             KeyCode::Char(
                 if modifiers.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
                     c.to_ascii_uppercase()
@@ -51,5 +54,6 @@ pub fn translate(keystroke: &Keystroke) -> Option<KeyEvent> {
             )
         }
     };
+
     Some(KeyEvent::new(code, modifiers))
 }

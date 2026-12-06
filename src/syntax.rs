@@ -32,18 +32,21 @@ pub enum Token {
     Parameter,
     Property,
 }
+
 /// A syntax token over a half-open UTF-8 byte range, not buffer scalar positions.
 #[derive(Clone, Debug)]
 pub struct Highlight {
     pub range: Range<usize>,
     pub token: Token,
 }
+
 pub struct SyntaxResult {
     pub generation: u64,
     pub document: u64,
     pub revision: u64,
     pub highlights: Vec<Highlight>,
 }
+
 struct Job {
     generation: u64,
     document: u64,
@@ -52,13 +55,16 @@ struct Job {
     language: &'static str,
     changes: Vec<crate::buffer::TextChange>,
 }
+
 struct Pending {
     jobs: VecDeque<Job>,
     desired: BTreeMap<u64, (u64, u64)>,
     serial: u64,
     closed: bool,
 }
+
 type Slot = Arc<(Mutex<Pending>, Condvar)>;
+
 pub struct SyntaxService {
     slot: Slot,
     pub results: mpsc::Receiver<SyntaxResult>,
@@ -81,6 +87,7 @@ pub fn language_name(path: Option<&Path>) -> &'static str {
         _ => "Plain text",
     }
 }
+
 fn language(name: &str) -> Option<Language> {
     Some(match name {
         "Rust" => tree_sitter_rust::LANGUAGE.into(),
@@ -94,11 +101,13 @@ fn language(name: &str) -> Option<Language> {
         _ => return None,
     })
 }
+
 impl Default for SyntaxService {
     fn default() -> Self {
         Self::new()
     }
 }
+
 impl SyntaxService {
     pub fn new() -> Self {
         let slot: Slot = Arc::new((
@@ -115,6 +124,7 @@ impl SyntaxService {
         thread::spawn(move || {
             let mut parser = Parser::new();
             let mut previous: BTreeMap<u64, (&str, u64, Tree)> = BTreeMap::new();
+
             loop {
                 let job = {
                     let (lock, ready) = &*worker_slot;
@@ -125,6 +135,7 @@ impl SyntaxService {
                     if pending.closed {
                         break;
                     }
+
                     pending.jobs.pop_front().unwrap()
                 };
                 let mut highlights = Vec::new();
@@ -141,25 +152,30 @@ impl SyntaxService {
                     if parser.set_language(&lang).is_err() {
                         continue;
                     }
+
                     let old = previous
                         .get_mut(&job.document)
                         .and_then(|(lang, revision, tree)| {
                             if *lang != job.language {
                                 return None;
                             }
+
                             let edits: Vec<_> = job
                                 .changes
                                 .iter()
                                 .filter(|e| e.revision > *revision)
                                 .collect();
+
                             if edits.first().is_none_or(|e| e.revision != *revision + 1)
                                 || edits.last().is_none_or(|e| e.revision != job.revision)
                             {
                                 return None;
                             }
+
                             for edit in edits {
                                 tree.edit(&edit.syntax);
                             }
+
                             Some(&*tree)
                         });
                     let mut progress = |_: &tree_sitter::ParseState| {
@@ -169,17 +185,20 @@ impl SyntaxService {
                             std::ops::ControlFlow::Continue(())
                         }
                     };
+
                     let tree = parser.parse_with_options(
                         &mut |byte, _| {
                             if byte >= job.text.len_bytes() {
                                 return &[][..];
                             }
+
                             let (chunk, start, _, _) = job.text.chunk_at_byte(byte);
                             &chunk.as_bytes()[byte - start..]
                         },
                         old,
                         Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
                     );
+
                     if let Some(tree) = tree {
                         highlights = collect_cancellable(&tree, &obsolete);
                         if previous.len() >= 16 && !previous.contains_key(&job.document) {
@@ -194,6 +213,7 @@ impl SyntaxService {
                 } else {
                     previous.remove(&job.document);
                 }
+
                 if obsolete() {
                     continue;
                 }
@@ -208,14 +228,17 @@ impl SyntaxService {
                 {
                     break;
                 }
+
                 crate::background::wake();
             }
         });
         Self { slot, results }
     }
+
     pub fn request(&self, document: u64, revision: u64, text: Rope, path: Option<&Path>) {
         self.request_changes(document, revision, text, path, Vec::new());
     }
+
     /// Supersede queued work for this document and return its new generation.
     /// `changes` must be ordered edits leading to `text`; stale results still require
     /// caller-side document/revision/generation validation before application.
@@ -244,23 +267,27 @@ impl SyntaxService {
         ready.notify_one();
         generation
     }
+
     pub fn retain_documents(&self, documents: &std::collections::BTreeSet<u64>) {
         let mut pending = self.slot.0.lock().unwrap();
         pending.desired.retain(|id, _| documents.contains(id));
         pending.jobs.retain(|job| documents.contains(&job.document));
     }
 }
+
 impl Drop for SyntaxService {
     fn drop(&mut self) {
         self.slot.0.lock().unwrap().closed = true;
         self.slot.1.notify_one();
     }
 }
+
 #[cfg(test)]
 fn point(text: &Rope, byte: usize) -> Point {
     let row = text.byte_to_line(byte);
     Point::new(row, byte - text.line_to_byte(row))
 }
+
 #[cfg(test)]
 fn edit_tree(tree: &mut Tree, old: &Rope, new: &Rope) {
     let prefix = old
@@ -286,19 +313,23 @@ fn edit_tree(tree: &mut Tree, old: &Rope, new: &Rope) {
         new_end_position: point(new, new_end),
     });
 }
+
 #[cfg(test)]
 fn collect(tree: &Tree) -> Vec<Highlight> {
     collect_cancellable(tree, &|| false)
 }
+
 fn collect_cancellable(tree: &Tree, cancelled: &impl Fn() -> bool) -> Vec<Highlight> {
     let mut spans = Vec::new();
     let mut cursor = tree.walk();
     let mut visited = 0usize;
+
     loop {
         visited += 1;
         if visited.is_multiple_of(256) && cancelled() {
             return Vec::new();
         }
+
         let node = cursor.node();
         let kind = node.kind();
         let token = if kind.contains("comment") {
@@ -352,6 +383,7 @@ fn collect_cancellable(tree: &Tree, cancelled: &impl Fn() -> bool) -> Vec<Highli
         } else {
             None
         };
+
         if let Some(token) = token {
             spans.push(Highlight {
                 range: node.byte_range(),
@@ -360,6 +392,7 @@ fn collect_cancellable(tree: &Tree, cancelled: &impl Fn() -> bool) -> Vec<Highli
         } else if cursor.goto_first_child() {
             continue;
         }
+
         loop {
             if cursor.goto_next_sibling() {
                 break;
@@ -382,11 +415,14 @@ pub fn project_highlights(
     if viewport.is_empty() {
         return Vec::new();
     }
+
     let mut regions = vec![viewport.clone()];
+
     for change in changes.iter().rev() {
         let edit = &change.syntax;
         let mut previous = Vec::with_capacity(regions.len() + 2);
         let delta = edit.old_end_byte as isize - edit.new_end_byte as isize;
+
         for range in regions {
             if range.start < edit.start_byte {
                 previous.push(range.start..range.end.min(edit.start_byte));
@@ -400,6 +436,7 @@ pub fn project_highlights(
                         ..range.end.saturating_add_signed(delta),
                 );
             }
+
             if range.start <= edit.new_end_byte && range.end >= edit.start_byte {
                 // Replaced interiors cannot retain a standalone old token.
                 // Endpoint queries retain enclosing/adjacent spans, including
@@ -411,6 +448,7 @@ pub fn project_highlights(
 
         previous.sort_unstable_by_key(|r| (r.start, r.end));
         let mut merged: Vec<Range<usize>> = Vec::new();
+
         for range in previous {
             if let Some(last) = merged.last_mut()
                 && range.start <= last.end
@@ -420,11 +458,13 @@ pub fn project_highlights(
                 merged.push(range);
             }
         }
+
         regions = merged;
     }
 
     let mut visible = Vec::new();
     let mut copied_until = 0;
+
     for region in regions {
         let start = spans
             .partition_point(|h| h.range.end < region.start)
@@ -435,6 +475,7 @@ pub fn project_highlights(
         }
         copied_until = copied_until.max(end);
     }
+
     adjust_highlights(&mut visible, changes);
     visible.retain(|h| h.range.start < viewport.end && h.range.end > viewport.start);
     visible
@@ -454,10 +495,12 @@ pub fn adjust_highlights(spans: &mut Vec<Highlight>, changes: &[crate::buffer::T
                 h.range.end = h.range.end.saturating_add_signed(delta);
                 return true;
             }
+
             if h.range.start <= edit.start_byte && h.range.end >= edit.old_end_byte {
                 h.range.end = h.range.end.saturating_add_signed(delta);
                 return h.range.start < h.range.end;
             }
+
             false
         });
     }
@@ -466,6 +509,7 @@ pub fn adjust_highlights(spans: &mut Vec<Highlight>, changes: &[crate::buffer::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     #[ignore = "release reference-versus-viewport highlight benchmark"]
     fn highlight_projection_latency() {
@@ -484,6 +528,7 @@ mod tests {
         let viewport = 100_000..100_400;
         let mut full = Vec::new();
         let mut projected = Vec::new();
+
         for _ in 0..100 {
             let mut reference = spans.clone(); // Fixture cloning excluded.
             let at = std::time::Instant::now();
@@ -500,6 +545,7 @@ mod tests {
                     .count()
             );
         }
+
         for (name, mut samples) in [("whole_vector", full), ("viewport_projection", projected)] {
             samples.sort_unstable();
             println!(
@@ -510,6 +556,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn viewport_projection_matches_ordered_reference_after_unicode_multiline_edits() {
         let source = "fn main() { let value = \"é👩‍💻\"; /* comment */ }\n".repeat(200);
@@ -518,6 +565,7 @@ mod tests {
         parser.set_language(&language("Rust").unwrap()).unwrap();
         let original = collect(&parser.parse(&source, None).unwrap());
         let mut seed = 91usize;
+
         for i in 0..64 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let at = seed % buffer.text.len_chars();
@@ -526,6 +574,7 @@ mod tests {
             let changes = buffer.recent_changes();
             let mut expected = original.clone();
             adjust_highlights(&mut expected, &changes);
+
             for start in [
                 0,
                 buffer.text.len_bytes() / 2,
@@ -548,11 +597,13 @@ mod tests {
                 );
             }
         }
+
         buffer.undo();
         assert!(buffer.changes_since(0).is_none());
         buffer.redo();
         assert!(buffer.changes_since(0).is_none());
     }
+
     #[test]
     fn cancellation_does_not_resume_another_documents_parse() {
         let service = SyntaxService::new();
@@ -570,6 +621,7 @@ mod tests {
             Some(Path::new("b.json")),
         );
         let mut found = std::collections::BTreeSet::new();
+
         while found.len() < 2 {
             let result = service
                 .results
@@ -578,11 +630,14 @@ mod tests {
             if result.document == 1 && result.revision == 0 {
                 continue;
             }
+
             assert!(!result.highlights.is_empty());
             found.insert((result.document, result.revision));
         }
+
         assert!(found.contains(&(1, 1)) && found.contains(&(2, 0)));
     }
+
     #[test]
     fn recorded_edits_match_fresh_highlights() {
         let source = "fn main() { let x = \"é\"; }\n";
@@ -637,6 +692,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+
     #[test]
     fn target_language_grammars_parse_unicode_and_embedded_syntax() {
         for (file, source) in [
@@ -675,6 +731,7 @@ mod tests {
             );
         }
     }
+
     #[test]
     fn real_grammars_and_incremental_edits() {
         for name in ["Rust", "Python", "JavaScript", "JSON"] {
@@ -685,9 +742,11 @@ mod tests {
             } else {
                 "// hello\nfn main() { let x = 42; }"
             };
+
             let tree = parser.parse(text, None).unwrap();
             assert!(!collect(&tree).is_empty());
         }
+
         let mut parser = Parser::new();
         parser.set_language(&language("Rust").unwrap()).unwrap();
         let old = Rope::from_str("fn main() { /* café */ }");

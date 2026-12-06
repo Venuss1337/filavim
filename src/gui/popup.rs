@@ -7,6 +7,7 @@ pub enum Presentation {
     InformationCentered,
     Picker,
 }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -14,20 +15,24 @@ pub struct Rect {
     pub width: f32,
     pub height: f32,
 }
+
 impl Rect {
     pub fn right(self) -> f32 {
         self.x + self.width
     }
+
     pub fn bottom(self) -> f32 {
         self.y + self.height
     }
 }
+
 #[derive(Clone, Copy, Debug)]
 pub struct Placement {
     pub menu: Rect,
     pub documentation: Option<Rect>,
     pub above: bool,
 }
+
 /// A signature is secondary to completion. Hide it if neither side of the caret
 /// has room, rather than covering the list or its documentation.
 pub fn assistance(view: Rect, caret: Rect, occupied: &[Rect], height: f32) -> Option<Rect> {
@@ -57,6 +62,7 @@ pub fn assistance(view: Rect, caret: Rect, occupied: &[Rect], height: f32) -> Op
                 })
         })
 }
+
 pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: bool) -> Placement {
     let margin = 8.;
     let width = size.0.min((view.width - 2. * margin).max(1.));
@@ -73,10 +79,12 @@ pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: b
             above: false,
         };
     };
+
     let below = (view.bottom() - margin - caret.bottom() - 4.).max(0.);
     let above_space = (caret.y - view.y - margin - 4.).max(0.);
     let above = below < height && above_space > below;
     let height = height.min(if above { above_space } else { below }).max(1.);
+
     let x = caret.x.clamp(
         view.x + margin,
         (view.right() - margin - width).max(view.x + margin),
@@ -86,6 +94,7 @@ pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: b
     } else {
         caret.bottom() + 4.
     };
+
     let height = if above_space.max(below) < 96. {
         y = (caret.bottom() + 4.).clamp(
             view.y + margin,
@@ -95,6 +104,7 @@ pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: b
     } else {
         height
     };
+
     y = y.clamp(
         view.y + margin,
         (view.bottom() - margin - height).max(view.y + margin),
@@ -109,8 +119,10 @@ pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: b
         let right = view.right() - margin - menu.right() - 6.;
         let left = menu.x - view.x - margin - 6.;
         let space = right.max(left);
+
         if space >= 180. {
             let w = space.min(360.);
+
             Some(Rect {
                 x: if right >= left {
                     menu.right() + 6.
@@ -130,12 +142,14 @@ pub fn place(view: Rect, caret: Option<Rect>, size: (f32, f32), documentation: b
     } else {
         None
     };
+
     Placement {
         menu,
         documentation,
         above,
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Next,
@@ -146,6 +160,7 @@ pub enum Route {
     Pass,
     Block,
 }
+
 pub fn route(
     presentation: Presentation,
     key: &str,
@@ -168,16 +183,19 @@ pub fn route(
             _ => Route::Pass,
         };
     }
+
     if control && key == "n" {
         return Route::Next;
     }
     if control && key == "p" {
         return Route::Previous;
     }
+
     let captures_input = matches!(
         presentation,
         Presentation::Picker | Presentation::ContextMenu
     );
+
     if !modified {
         match key {
             "down" => return Route::Next,
@@ -200,9 +218,11 @@ pub fn route(
         Route::Pass
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn signature_avoids_completion_and_documentation_or_stays_hidden() {
         let view = Rect {
@@ -226,6 +246,7 @@ mod tests {
         assert!(signature.x >= 8. && signature.right() <= view.right() - 8.);
         assert!(assistance(view, caret, &[view], 80.).is_none());
     }
+
     #[test]
     fn menu_flips_and_clamps_at_view_edges() {
         let view = Rect {
@@ -249,6 +270,7 @@ mod tests {
         assert!(p.menu.x >= 258. && p.menu.right() <= 842.);
         assert!(p.menu.bottom() < 390.);
     }
+
     #[test]
     fn tiny_and_scaled_viewports_never_overflow() {
         for scale in [0.75, 1., 1.5, 2.] {
@@ -274,6 +296,7 @@ mod tests {
             assert!(p.documentation.is_none());
         }
     }
+
     #[test]
     fn documentation_uses_available_side_and_centered_picker_is_bounded() {
         let v = Rect {
@@ -297,6 +320,7 @@ mod tests {
         let p = place(v, None, (720., 400.), false);
         assert_eq!(p.menu.x, 240.);
     }
+
     #[test]
     fn modal_keys_and_configured_acceptance_do_not_leak() {
         assert_eq!(

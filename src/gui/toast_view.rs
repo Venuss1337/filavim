@@ -15,6 +15,7 @@ pub struct ToastView {
     clock: Instant,
     frame: Option<Task<()>>,
 }
+
 impl ToastView {
     pub fn new(config: &Config) -> Self {
         Self {
@@ -25,12 +26,14 @@ impl ToastView {
             frame: None,
         }
     }
+
     pub fn configure(&mut self, config: &Config, cx: &mut Context<Self>) {
         self.theme = Theme::new(config);
         self.font_size = config.font_size.clamp(12., 16.);
         self.manager.reduced_motion = config.cursor.reduced_motion;
         cx.notify();
     }
+
     /// Call on the UI thread, including from a GPUI entity update after async work.
     /// Returns None only when every visible slot is reserved by a persistent toast.
     pub fn show(&mut self, notification: Notification, cx: &mut Context<Self>) -> Option<u64> {
@@ -51,17 +54,20 @@ impl ToastView {
         cx.notify();
         id
     }
+
     pub fn dismiss(&mut self, id: u64, cx: &mut Context<Self>) {
         self.manager.dismiss(id, self.clock.elapsed());
         self.schedule(cx);
         cx.notify();
     }
+
     fn schedule(&mut self, cx: &mut Context<Self>) {
         if !self.manager.animating(self.clock.elapsed()) {
             self.frame = None;
         } else if self.frame.is_none() {
             let executor = cx.background_executor().clone();
             let delay = Duration::from_millis(if self.manager.reduced_motion { 33 } else { 16 });
+
             self.frame = Some(cx.spawn(async move |view, cx| {
                 executor.timer(delay).await;
                 let _ = view.update(cx, |v, cx| {
@@ -72,6 +78,7 @@ impl ToastView {
         }
     }
 }
+
 impl Render for ToastView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = self.clock.elapsed();
@@ -91,6 +98,7 @@ impl Render for ToastView {
             .gap(px(8.))
             .font_family(FONT_FAMILY)
             .text_size(px(self.font_size));
+
         for toast in &self.manager.entries {
             let id = toast.id;
             let visual = toast.frame(now, self.manager.reduced_motion);
@@ -178,6 +186,7 @@ impl Render for ToastView {
                     ),
             );
         }
+
         // Above deferred language popups, without a full-window mouse hitbox.
         deferred(stack).with_priority(30)
     }

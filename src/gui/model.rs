@@ -18,6 +18,7 @@ pub struct Model {
     pub marked: Option<Range<usize>>,
     pub ime_selection: Option<Range<usize>>,
 }
+
 impl Model {
     pub fn new(config: Config) -> anyhow::Result<Self> {
         Ok(Self {
@@ -27,26 +28,32 @@ impl Model {
             ime_selection: None,
         })
     }
+
     pub fn key(&mut self, key: KeyEvent) -> (bool, Option<Request>) {
         if self.marked.is_some() && key.code != crate::key::KeyCode::Esc {
             return (false, None);
         }
+
         let Some(action) = self.keymap.resolve(self.editor.mode, key) else {
             return (false, None);
         };
+
         self.marked = None;
         self.ime_selection = None;
         (true, self.editor.act(action))
     }
+
     pub fn selection(&self) -> Range<usize> {
         self.ime_selection
             .clone()
             .or_else(|| self.editor.selection())
             .unwrap_or(self.editor.buffer.cursor..self.editor.buffer.cursor)
     }
+
     pub fn input_enabled(&self) -> bool {
         matches!(self.editor.mode, Mode::Insert | Mode::Command) && !self.editor.help
     }
+
     pub fn text_len_utf16(&self) -> usize {
         if self.editor.mode == Mode::Command {
             self.editor.command.encode_utf16().count()
@@ -54,6 +61,7 @@ impl Model {
             self.editor.buffer.text.len_utf16_cu()
         }
     }
+
     pub fn to_utf16(&self, at: usize) -> usize {
         if self.editor.mode == Mode::Command {
             self.editor
@@ -69,8 +77,10 @@ impl Model {
                 .char_to_utf16_cu(at.min(self.editor.buffer.text.len_chars()))
         }
     }
+
     pub fn from_utf16(&self, at: usize) -> usize {
         let at = at.min(self.text_len_utf16());
+
         if self.editor.mode == Mode::Command {
             let mut units = 0;
             self.editor
@@ -85,6 +95,7 @@ impl Model {
             self.editor.buffer.text.utf16_cu_to_char(at)
         }
     }
+
     fn range_from_utf16(&self, r: Range<usize>) -> Range<usize> {
         let start = self.from_utf16(r.start);
         let mut end = self.from_utf16(r.end.max(r.start));
@@ -94,6 +105,7 @@ impl Model {
         }
         start..end
     }
+
     pub fn selected_utf16(&self) -> Range<usize> {
         if self.editor.mode == Mode::Command {
             let n = self.text_len_utf16();
@@ -103,6 +115,7 @@ impl Model {
             self.to_utf16(r.start)..self.to_utf16(r.end)
         }
     }
+
     pub fn text_utf16(&self, range: Range<usize>) -> (Range<usize>, String) {
         let r = self.range_from_utf16(range);
         let (start, end) = (r.start, r.end);
@@ -116,8 +129,10 @@ impl Model {
         } else {
             self.editor.buffer.text.slice(start..end).to_string()
         };
+
         (self.to_utf16(start)..self.to_utf16(end), text)
     }
+
     pub fn replace_input(
         &mut self,
         range: Option<Range<usize>>,
@@ -152,6 +167,7 @@ impl Model {
                 .then_some(r.start..r.start + clean.chars().count());
             return;
         }
+
         let r = range
             .map(|r| self.range_from_utf16(r))
             .or(self.marked.clone())
@@ -163,11 +179,13 @@ impl Model {
         } else {
             Cow::Borrowed(text)
         };
+
         if !composing && self.editor.replace_snippet(r.clone(), &text) {
             self.editor.dashboard = false;
             self.ime_selection = None;
             return;
         }
+
         if composing {
             self.editor.snippet = None;
         }
@@ -179,6 +197,7 @@ impl Model {
             let local = ropey::Rope::from_str(original);
             let converted = |at: usize| {
                 let at = local.utf16_cu_to_char(at.min(local.len_utf16_cu()));
+
                 if matches!(text, Cow::Borrowed(_)) {
                     at
                 } else {
@@ -189,6 +208,7 @@ impl Model {
                         .count()
                 }
             };
+
             selected.map(|s| r.start + converted(s.start)..r.start + converted(s.end.max(s.start)))
         } else {
             None
@@ -198,17 +218,20 @@ impl Model {
             self.editor.buffer.snap_cursor();
         }
     }
+
     pub fn unmark(&mut self) {
         self.marked = None;
         self.ime_selection = None;
         self.editor.buffer.snap_cursor();
     }
+
     pub fn set_buffer(&mut self, buffer: Buffer) {
         self.marked = None;
         self.ime_selection = None;
         self.keymap.clear();
         self.editor.set_buffer(buffer);
     }
+
     pub fn act(&mut self, action: Action) -> Option<Request> {
         self.unmark();
         self.editor.act(action)

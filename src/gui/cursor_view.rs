@@ -15,6 +15,7 @@ pub struct Scene {
     pub font_size: f32,
     pub cell_width: f32,
 }
+
 impl Scene {
     fn can_animate_from(&self, previous: &Self) -> bool {
         self.document == previous.document
@@ -24,6 +25,7 @@ impl Scene {
             && self.cell_width == previous.cell_width
     }
 }
+
 pub struct CursorView {
     simulation: Cursor,
     target: Option<Geometry>,
@@ -42,6 +44,7 @@ pub struct CursorView {
     suspended_until: Option<Instant>,
     pub frames: u64,
 }
+
 impl CursorView {
     pub fn new(focus: FocusHandle) -> Self {
         Self {
@@ -63,6 +66,7 @@ impl CursorView {
             frames: 0,
         }
     }
+
     pub fn update_target(
         &mut self,
         target: Option<Geometry>,
@@ -80,6 +84,7 @@ impl CursorView {
         if !changed {
             return;
         }
+
         let compatible = self
             .scene
             .as_ref()
@@ -92,6 +97,7 @@ impl CursorView {
             self.bridge_clip = Some(self.clip.union(&clip));
             self.surface_transition = true;
         }
+
         self.snap |= !compatible || self.config != *c;
         if self.snap {
             self.frame = None;
@@ -110,10 +116,12 @@ impl CursorView {
         }
         cx.notify();
     }
+
     fn pause(&mut self) {
         self.frame = None;
         self.last = None;
     }
+
     fn stop(&mut self) {
         self.pause();
         self.simulation.clear();
@@ -121,9 +129,11 @@ impl CursorView {
         self.surface_transition = false;
         self.snap = true;
     }
+
     pub fn active(&self) -> bool {
         self.target.is_some() && (self.simulation.active() || self.frame.is_some())
     }
+
     fn paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.frames += 1;
         let started = Instant::now();
@@ -131,10 +141,12 @@ impl CursorView {
             self.stop();
             return;
         }
+
         let Some(target) = self.target else {
             self.stop();
             return;
         };
+
         let dt = self
             .last
             .replace(started)
@@ -153,12 +165,14 @@ impl CursorView {
             .scene
             .as_ref()
             .is_some_and(|s| matches!(s.mode, Mode::Insert | Mode::Command));
+
         if input && !self.surface_transition {
             self.simulation.track(target, dt, self.snap, &config);
         } else {
             self.simulation
                 .step(target, dt, self.snap, &config, cell_width);
         }
+
         self.snap = false;
         window.with_content_mask(
             Some(ContentMask {
@@ -167,6 +181,7 @@ impl CursorView {
             |window| {
                 let corners = self.simulation.corners;
                 let mut color = self.color;
+
                 if self
                     .scene
                     .as_ref()
@@ -178,6 +193,7 @@ impl CursorView {
                         0.42
                     };
                 }
+
                 if corners[0].y == corners[1].y
                     && corners[1].x == corners[2].x
                     && corners[2].y == corners[3].y
@@ -208,19 +224,23 @@ impl CursorView {
             self.bridge_clip = None;
             self.surface_transition = false;
         }
+
         // Guard CPU submission cost, not GPU time. A long stall also snaps in step().
         if started.elapsed() > Duration::from_millis(3) {
             self.slow_frames += 1;
         } else {
             self.slow_frames = 0;
         }
+
         let cleanup = self.slow_frames >= 3;
+
         if cleanup {
             self.suspended_until = Some(started + Duration::from_secs(1));
             self.simulation.clear();
             self.snap = true;
             self.slow_frames = 0;
         }
+
         if (cleanup || self.simulation.active()) && self.frame.is_none() {
             let executor = cx.background_executor().clone();
             let delay = Duration::from_secs_f64(1. / f64::from(self.config.fps));
@@ -234,6 +254,7 @@ impl CursorView {
         }
     }
 }
+
 impl Render for CursorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.activation.is_none() {
@@ -242,6 +263,7 @@ impl Render for CursorView {
                 cx.notify();
             }));
         }
+
         let entity = cx.entity();
         canvas(
             |_, _, _| {},
@@ -258,6 +280,7 @@ mod tests {
     use super::Scene;
     use crate::editor::Mode;
     use gpui::{Bounds, point, px, size};
+
     #[test]
     fn commands_and_navigation_keep_animation_but_document_and_layout_changes_snap() {
         let original = Scene {

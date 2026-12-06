@@ -15,6 +15,7 @@ const PRIMITIVES: &[&str] = &[
     "void",
     "any",
 ];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Scope {
     Block,
@@ -32,6 +33,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
     if !matches!(language, Some("typescript" | "typescriptreact")) {
         return &[];
     }
+
     let anchor = super::completion::prefix(buffer);
     // Match the editor's conservative local lexical approach: bounded context, no
     // synchronous parser. This runs once per identifier session, not per keystroke.
@@ -41,10 +43,12 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
     if anchor - start > 8192 {
         return &[];
     }
+
     let text = buffer.text.slice(start..anchor).to_string();
     let Some(tokens) = context_tokens(&text) else {
         return &[];
     };
+
     let mut scopes = Vec::with_capacity(16);
     let mut typed = false;
     let mut variable = false;
@@ -53,6 +57,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
     let mut class = false;
     let mut function = false;
     let mut previous = "";
+
     for (index, &token) in tokens.iter().enumerate() {
         let declaration = previous != "."
             && tokens.get(index + 1).is_some_and(|next| {
@@ -60,6 +65,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
                     .next()
                     .is_some_and(super::completion::identifier)
             });
+
         match token {
             "type" if declaration => alias = true,
             "interface" if declaration => interface = true,
@@ -87,6 +93,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
                 } else {
                     Scope::Block
                 };
+
                 scopes.push(scope);
                 typed = false;
                 variable = false;
@@ -135,8 +142,10 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
             "|" | "&" => {}
             _ => {}
         }
+
         previous = token;
     }
+
     if typed { PRIMITIVES } else { &[] }
 }
 
@@ -144,6 +153,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
 fn context_tokens(text: &str) -> Option<Vec<&str>> {
     let mut chars = text.char_indices().peekable();
     let mut tokens = Vec::with_capacity(64);
+
     while let Some((at, c)) = chars.next() {
         if c.is_whitespace() {
             continue;
@@ -151,25 +161,31 @@ fn context_tokens(text: &str) -> Option<Vec<&str>> {
         if c == '/' && chars.peek().is_some_and(|(_, c)| *c == '/' || *c == '*') {
             let block = chars.next().is_some_and(|(_, c)| c == '*');
             let mut ended = false;
+
             while let Some((_, c)) = chars.next() {
                 if !block && c == '\n' {
                     ended = true;
                     break;
                 }
+
                 if block && c == '*' && chars.peek().is_some_and(|(_, c)| *c == '/') {
                     chars.next();
                     ended = true;
                     break;
                 }
             }
+
             if !ended {
                 return None;
             }
+
             continue;
         }
+
         if matches!(c, '\'' | '"' | '`') {
             let mut escaped = false;
             let mut ended = false;
+
             for (_, next) in chars.by_ref() {
                 if escaped {
                     escaped = false;
@@ -180,9 +196,11 @@ fn context_tokens(text: &str) -> Option<Vec<&str>> {
                     break;
                 }
             }
+
             if !ended {
                 return None;
             }
+
             tokens.push("literal");
         } else if super::completion::identifier(c) || c == '$' {
             while chars
@@ -191,12 +209,14 @@ fn context_tokens(text: &str) -> Option<Vec<&str>> {
             {
                 chars.next();
             }
+
             let end = chars.peek().map_or(text.len(), |(at, _)| *at);
             tokens.push(&text[at..end]);
         } else {
             tokens.push(&text[at..at + c.len_utf8()]);
         }
     }
+
     Some(tokens)
 }
 
@@ -204,6 +224,7 @@ fn context_tokens(text: &str) -> Option<Vec<&str>> {
 mod tests {
     use super::*;
     use ropey::Rope;
+
     fn at(source: &str, extension: &str) -> Buffer {
         let cursor = source.find('§').unwrap();
         let mut b = Buffer::new(
@@ -213,6 +234,7 @@ mod tests {
         b.cursor = source[..cursor].chars().count();
         b
     }
+
     #[test]
     fn typescript_annotations_aliases_interfaces_and_generic_types() {
         for source in [
@@ -245,12 +267,14 @@ mod tests {
                 "{source}"
             );
         }
+
         let source = format!(
             "{}interface User {{ value: str§ }}",
             "// prior line\n".repeat(80)
         );
         assert!(keywords(&at(&source, "tsx")).contains(&"string"));
     }
+
     #[test]
     fn no_type_keywords_in_values_members_comments_strings_or_other_languages() {
         for source in [
@@ -273,6 +297,7 @@ mod tests {
         ] {
             assert!(keywords(&at(source, "ts")).is_empty(), "{source}");
         }
+
         for ext in ["js", "jsx", "rs", "txt", "py"] {
             assert!(keywords(&at("let value: str§", ext)).is_empty());
         }

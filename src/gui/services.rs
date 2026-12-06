@@ -19,6 +19,7 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Completion,
@@ -39,6 +40,7 @@ pub enum Kind {
     ActionResolve,
     Execute,
 }
+
 impl Kind {
     pub fn method(self) -> &'static str {
         match self {
@@ -62,12 +64,14 @@ impl Kind {
         }
     }
 }
+
 #[derive(Clone)]
 pub struct Diagnostic {
     pub range: lsp_types::Range,
     pub severity: u32,
     pub message: String,
 }
+
 #[derive(Clone)]
 pub enum Choice {
     Text,
@@ -84,12 +88,14 @@ pub enum Choice {
     Edit(Value),
     Action(Value),
 }
+
 #[derive(Clone)]
 pub struct Row {
     pub label: String,
     pub detail: String,
     pub choice: Choice,
 }
+
 #[derive(Clone)]
 pub struct Panel {
     pub title: String,
@@ -105,6 +111,7 @@ pub struct Panel {
     pub kind: Kind,
     pub mode: crate::editor::Mode,
 }
+
 struct Server {
     client: lsp::Client,
     ready: bool,
@@ -123,13 +130,17 @@ struct Server {
     retries: usize,
     retry_at: Option<std::time::Instant>,
 }
+
 impl Server {
     fn sync_document(&mut self, id: u64, path: &std::path::Path, language: &str, buffer: &Buffer) {
         if self.stopped {
             return;
         }
+
         let Ok(uri) = lsp::uri(path) else { return };
+
         let previous = self.documents.get(&id);
+
         if previous
             .is_some_and(|(old_uri, revision)| *old_uri == uri && *revision == buffer.revision)
         {
@@ -166,6 +177,7 @@ impl Server {
 }
 
 const LSP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
+
 #[derive(Clone)]
 struct Pending {
     id: u64,
@@ -180,6 +192,7 @@ struct Pending {
     started: std::time::Instant,
     #[cfg(feature = "perf")]
     prepared: std::time::Instant,
+
     source_revision: u64,
     snapshot: ropey::Rope,
     session: u64,
@@ -188,6 +201,7 @@ struct Pending {
     selected: usize,
     mode: crate::editor::Mode,
 }
+
 pub struct WorkspaceApproval {
     pub token: u64,
     pub summaries: Vec<String>,
@@ -195,15 +209,18 @@ pub struct WorkspaceApproval {
     plan: lsp::workspace::Plan,
     context: WorkspaceContext,
 }
+
 struct WorkspaceContext {
     root: PathBuf,
     token: u64,
     indexed: bool,
     documents: Vec<lsp::workspace::OpenDocument>,
+
     reply: Option<(String, Value, std::time::Instant)>,
     command: Option<(String, Value)>,
     subscriptions: Vec<(String, std::time::Instant, Value)>,
 }
+
 struct FileNotifications {
     key: String,
     started: std::time::Instant,
@@ -222,6 +239,7 @@ enum WorkspaceJob {
         context: WorkspaceContext,
     },
 }
+
 enum Job {
     Diagnostics {
         epoch: u64,
@@ -237,6 +255,7 @@ enum Job {
         value: Value,
     },
 }
+
 enum Prepared {
     Workspace(
         WorkspaceContext,
@@ -259,6 +278,7 @@ enum Prepared {
     },
     Panel(Pending, Vec<Row>),
 }
+
 fn same_document_uri(a: &str, b: &str) -> bool {
     a == b
         || match (lsp::path(a), lsp::path(b)) {
@@ -266,12 +286,14 @@ fn same_document_uri(a: &str, b: &str) -> bool {
             _ => false,
         }
 }
+
 fn clean(s: &str, limit: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
         .take(limit)
         .collect()
 }
+
 fn documentation(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         return clean(s, 8192);
@@ -284,12 +306,15 @@ fn documentation(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n");
     }
+
     clean(v["value"].as_str().unwrap_or(""), 8192)
 }
+
 fn signature_information(value: &Value) -> (String, Vec<std::ops::Range<usize>>) {
     let mut text = String::new();
     let mut highlights = Vec::new();
     let active = value["activeSignature"].as_u64().unwrap_or(0) as usize;
+
     for (index, signature) in value["signatures"]
         .as_array()
         .into_iter()
@@ -307,6 +332,7 @@ fn signature_information(value: &Value) -> (String, Vec<std::ops::Range<usize>>)
         let shown = clean(label, 2048);
         let start = text.len();
         text.push_str(&shown);
+
         if index == active && shown == label {
             let parameter = signature["activeParameter"]
                 .as_u64()
@@ -315,12 +341,15 @@ fn signature_information(value: &Value) -> (String, Vec<std::ops::Range<usize>>)
             let parameter = &signature["parameters"][parameter]["label"];
             let byte_at = |wanted: u64| {
                 let mut offset = 0u64;
+
                 for (byte, c) in label.char_indices() {
                     if offset == wanted {
                         return Some(byte);
                     }
+
                     offset += c.len_utf16() as u64;
                 }
+
                 (offset == wanted).then_some(label.len())
             };
             let range = if let Some(name) = parameter.as_str() {
@@ -337,14 +366,17 @@ fn signature_information(value: &Value) -> (String, Vec<std::ops::Range<usize>>)
                 highlights.push(start + range.start..start + range.end);
             }
         }
+
         let doc = documentation(&signature["documentation"]);
         if !doc.is_empty() {
             text.push('\n');
             text.push_str(&doc);
         }
     }
+
     (text, highlights)
 }
+
 fn completion_row(mut value: Value) -> Row {
     if !value.is_object() {
         return Row {
@@ -353,6 +385,7 @@ fn completion_row(mut value: Value) -> Row {
             choice: Choice::Text,
         };
     }
+
     let label = clean(value["label"].as_str().unwrap_or("").trim(), 256);
     let kind = match value["kind"].as_u64() {
         Some(2) => "Method",
@@ -383,6 +416,7 @@ fn completion_row(mut value: Value) -> Row {
     )
     .trim()
     .to_string();
+
     if let Some(object) = value.as_object_mut() {
         object.retain(|key, _| {
             matches!(
@@ -404,6 +438,7 @@ fn completion_row(mut value: Value) -> Row {
             )
         });
     }
+
     let filter = value["filterText"]
         .as_str()
         .or(value["label"].as_str())
@@ -430,6 +465,7 @@ fn completion_row(mut value: Value) -> Row {
         choice: Choice::Completion(value),
     }
 }
+
 fn symbol_rows(value: &Value, encoding: Encoding, rows: &mut Vec<Row>, depth: usize) {
     if depth > 32 {
         return;
@@ -438,12 +474,14 @@ fn symbol_rows(value: &Value, encoding: Encoding, rows: &mut Vec<Row>, depth: us
         if rows.len() >= 200 {
             break;
         }
+
         let location = &symbol["location"];
         let range = if location["range"].is_object() {
             &location["range"]
         } else {
             symbol.get("selectionRange").unwrap_or(&symbol["range"])
         };
+
         if let Ok(position) = serde_json::from_value(range["start"].clone()) {
             let choice = location["uri"]
                 .as_str()
@@ -467,9 +505,11 @@ fn symbol_rows(value: &Value, encoding: Encoding, rows: &mut Vec<Row>, depth: us
                 choice,
             });
         }
+
         symbol_rows(&symbol["children"], encoding, rows, depth + 1);
     }
 }
+
 fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
     match job {
         Job::Diagnostics {
@@ -484,6 +524,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
             let source = value.as_array();
             let truncated = source.is_some_and(|v| v.len() > 50_000);
             let mut items = Vec::new();
+
             for (i, v) in source.into_iter().flatten().take(50_000).enumerate() {
                 if i % 64 == 0 && cancel.cancelled() {
                     break;
@@ -496,6 +537,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                     });
                 }
             }
+
             items.sort_by_key(|d| (d.range.start.line, d.range.start.character));
             Prepared::Diagnostics {
                 epoch,
@@ -513,6 +555,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
             mut value,
         } => {
             let mut rows = Vec::new();
+
             match pending.kind {
                 Kind::Completion => {
                     pending.incomplete = value["isIncomplete"].as_bool().unwrap_or(false);
@@ -523,7 +566,9 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                         value["items"].as_array_mut().map(std::mem::take)
                     }
                     .unwrap_or_default();
+
                     pending.incomplete |= items.len() > 20_000;
+
                     for item in items.iter_mut().take(20_000) {
                         if !item.is_object() || !item["label"].is_string() {
                             continue;
@@ -536,6 +581,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                                 item[key] = defaults[key].clone();
                             }
                         }
+
                         if item["textEdit"].is_null() && !defaults["editRange"].is_null() {
                             let text = item["textEditText"]
                                 .as_str()
@@ -549,6 +595,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                                 json!({"insert":defaults["editRange"]["insert"],"replace":defaults["editRange"]["replace"],"newText":text})
                             };
                         }
+
                         rows.push(completion_row(item.take()));
                     }
                 }
@@ -565,15 +612,18 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                     } else {
                         vec![value]
                     };
+
                     for v in values.into_iter().take(10_000) {
                         if cancel.cancelled() {
                             break;
                         }
+
                         let uri = v["uri"].as_str().or(v["targetUri"].as_str());
                         let position = v
                             .get("range")
                             .or(v.get("targetSelectionRange"))
                             .and_then(|r| serde_json::from_value(r["start"].clone()).ok());
+
                         if let (Some(path), Some(position)) =
                             (uri.and_then(|s| lsp::path(s).ok()), position)
                         {
@@ -600,6 +650,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                         if !v.is_object() || !v["title"].is_string() {
                             continue;
                         }
+
                         rows.push(Row {
                             label: clean(v["title"].as_str().unwrap_or("Code action"), 256),
                             detail: clean(v["disabled"]["reason"].as_str().unwrap_or(""), 512),
@@ -620,6 +671,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                         });
                         return Prepared::Panel(pending, rows);
                     }
+
                     let mut value = value;
                     value["filavimResolved"] = Value::Bool(true);
                     rows.push(Row {
@@ -657,6 +709,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                     } else {
                         signature.0
                     };
+
                     rows.push(Row {
                         label: if text.is_empty() {
                             "No information".into()
@@ -672,6 +725,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                     });
                 }
             }
+
             #[cfg(feature = "perf")]
             {
                 pending.prepared = std::time::Instant::now();
@@ -680,6 +734,7 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
         }
     }
 }
+
 /// UI-side service state, including lazy servers, syntax snapshots and popup sessions.
 /// Call `update` after logical changes and `poll` on worker wakes; neither waits
 /// for a server reply. Installation state is owned separately by `manager`.
@@ -695,34 +750,44 @@ pub struct Services {
     workspace_planning: bool,
     pub file_busy: bool,
     pub workspace_changed: bool,
+
     pub notifications: std::collections::VecDeque<super::toast::Notification>,
     manager_notified: bool,
+
     pub root: PathBuf,
     pub manager: crate::lsp_manager::Manager,
     paused: BTreeSet<String>,
     retiring: BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+
     syntax: Option<SyntaxService>,
     pub syntax_spans: BTreeMap<u64, (u64, Vec<Highlight>)>,
     syntax_sent: BTreeMap<u64, (u64, u64, Option<PathBuf>)>,
+
     servers: BTreeMap<String, Server>,
     retired_servers: Vec<lsp::Client>,
     pending: BTreeMap<u64, Pending>,
     preparation: Option<KeyedWorker<String, Job, Prepared>>,
+
     diagnostic_epochs: BTreeMap<u64, u64>,
     pub diagnostics: BTreeMap<(String, u64), (u64, Encoding, Vec<Diagnostic>)>,
+
     pub panel: Option<Panel>,
     pub signature: Option<Panel>,
+
     serial: u64,
     turn: usize,
     pub epoch: u64,
     pub message: Option<String>,
+
     shutting_down: bool,
     manual_start: bool,
+
     completion: Option<super::completion::Session>,
     #[cfg(feature = "perf")]
     completion_input: Option<std::time::Instant>,
     accept_when_ready: Option<(u64, usize)>,
 }
+
 impl Services {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -766,16 +831,19 @@ impl Services {
             accept_when_ready: None,
         }
     }
+
     fn submit(&mut self, key: String, job: Job) {
         self.preparation
             .get_or_insert_with(|| KeyedWorker::new(prepare))
             .submit(key, job);
     }
+
     fn retire<T: Send + 'static>(&mut self, value: T) {
         self.preparation
             .get_or_insert_with(|| KeyedWorker::new(prepare))
             .retire(value);
     }
+
     fn notification(&mut self, category: super::toast::Category, title: &str, message: &str) {
         // Bound undelivered notices independently of transport/event queue sizes.
         if self.notifications.len() == 16 {
@@ -784,9 +852,11 @@ impl Services {
         self.notifications
             .push_back(super::toast::Notification::new(category, title, message));
     }
+
     fn schedule_syntax(&mut self, editor: &crate::editor::Editor) {
         let id = editor.document_id;
         let buffer = &editor.buffer;
+
         if !editor.config.syntax || buffer.text.len_bytes() > editor.config.syntax_max_bytes {
             self.syntax_spans.remove(&id);
             self.syntax_sent.remove(&id);
@@ -794,11 +864,13 @@ impl Services {
         }
 
         let previous = self.syntax_sent.get(&id);
+
         if previous
             .is_some_and(|(revision, _, path)| *revision == buffer.revision && *path == buffer.path)
         {
             return;
         }
+
         let changes = previous
             .and_then(|(revision, _, _)| buffer.changes_since(*revision))
             .unwrap_or_default();
@@ -819,6 +891,7 @@ impl Services {
         let compatible = self.completion.as_ref().is_some_and(|session| {
             editor.mode == session.mode && session.compatible(docs.id(), &editor.buffer)
         });
+
         if compatible {
             if self
                 .completion
@@ -827,6 +900,7 @@ impl Services {
             {
                 self.accept_when_ready = None;
             }
+
             if let Some(session) = &mut self.completion {
                 session.advance(&editor.buffer);
             }
@@ -837,6 +911,7 @@ impl Services {
             }
         } else if let Some(old) = self.completion.take() {
             self.retire(old);
+
             if self
                 .panel
                 .as_ref()
@@ -845,6 +920,7 @@ impl Services {
                 self.panel = None;
             }
         }
+
         // Cancel obsolete requests before they can install a popup or an edit.
         let stale: Vec<_> = self
             .pending
@@ -856,11 +932,13 @@ impl Services {
                         .as_ref()
                         .is_some_and(|c| c.id == p.session && c.document == docs.id());
                 }
+
                 if p.kind == Kind::Resolve
                     && self.completion.as_ref().is_none_or(|c| c.id != p.parent)
                 {
                     return true;
                 }
+
                 docs.id() != p.document
                     || editor.buffer.revision != p.revision
                     || editor.buffer.cursor != p.cursor
@@ -868,6 +946,7 @@ impl Services {
             })
             .map(|(id, _)| *id)
             .collect();
+
         for id in stale {
             if let Some(p) = self.pending.remove(&id)
                 && let Some(s) = self.servers.get(&p.server)
@@ -875,6 +954,7 @@ impl Services {
                 s.client.cancel(id);
             }
         }
+
         if self.panel.as_ref().is_some_and(|p| {
             docs.id() != p.document
                 || editor.buffer.revision != p.revision
@@ -883,6 +963,7 @@ impl Services {
         }) {
             self.panel = None;
         }
+
         if self.signature.as_ref().is_some_and(|p| {
             p.document != docs.id()
                 || p.revision != editor.buffer.revision
@@ -897,6 +978,7 @@ impl Services {
         if self.shutting_down || self.workspace_executing {
             return;
         }
+
         let live: BTreeSet<_> = docs.order.iter().copied().collect();
         self.syntax_spans.retain(|id, _| live.contains(id));
         self.syntax_sent.retain(|id, _| live.contains(id));
@@ -907,11 +989,13 @@ impl Services {
             .filter(|(_, id)| !live.contains(id))
             .cloned()
             .collect();
+
         for key in closed {
             if let Some(old) = self.diagnostics.remove(&key) {
                 self.retire(old);
             }
         }
+
         if let Some(s) = &self.syntax {
             s.retain_documents(&live);
         }
@@ -926,6 +1010,7 @@ impl Services {
                 .filter(|id| !live.contains(id))
                 .copied()
                 .collect();
+
             for id in closed {
                 if let Some((uri, _)) = server.documents.remove(&id) {
                     server
@@ -934,15 +1019,18 @@ impl Services {
                 }
             }
         }
+
         if !e.config.lsp.enabled {
             if !self.servers.is_empty() {
                 self.restart();
             }
             return;
         }
+
         if !e.config.lsp.auto_start && !self.manual_start {
             return;
         }
+
         let paths: BTreeSet<PathBuf> = docs
             .order
             .iter()
@@ -952,9 +1040,11 @@ impl Services {
         if paths.is_empty() && !self.manager.loaded {
             return;
         }
+
         // Resolution and root-marker scans happen on the manager worker, never here.
         self.manager.set_workspace(&self.root);
         self.manager.observe(paths);
+
         if !self.manager.snapshot.trusted {
             let obsolete: Vec<_> = self.servers.keys().cloned().collect();
             for key in obsolete {
@@ -962,19 +1052,23 @@ impl Services {
             }
             return;
         }
+
         if !self.manager.has_snapshot {
             return;
         }
+
         self.retiring
             .retain(|_, stopped| !stopped.load(Ordering::Acquire));
         let mut desired = BTreeSet::new();
         let defaults = lsp::Config::default();
         let preferences = self.manager.preferences();
+
         for id in &docs.order {
             let e = docs.get(*id).unwrap();
             let Some(path) = &e.buffer.path else {
                 continue;
             };
+
             if !self
                 .manager
                 .snapshot
@@ -983,9 +1077,11 @@ impl Services {
             {
                 continue;
             }
+
             let Some(language) = lsp::language(path) else {
                 continue;
             };
+
             let explicit = e
                 .config
                 .lsp
@@ -1026,10 +1122,12 @@ impl Services {
                         })
                         .unwrap_or_default()
                 };
+
             for resolved in configurations {
                 if preferences.all_disabled == Some(true) {
                     continue;
                 }
+
                 let config = resolved.config;
                 let key = format!("{}@{}", config.name, crate::paths::path_key(&resolved.root));
                 desired.insert(key.clone());
@@ -1040,7 +1138,9 @@ impl Services {
                     self.stop_instance(&key);
                     continue;
                 }
+
                 let mut retries = 0;
+
                 if let Some(server) = self.servers.get(&key)
                     && server.client.stopped.load(Ordering::Acquire)
                     && server
@@ -1051,6 +1151,7 @@ impl Services {
                     self.stop_instance(&key);
                     self.retiring.remove(&key);
                 }
+
                 let server = self.servers.entry(key).or_insert_with(|| Server {
                     client: lsp::Client::start(
                         config.clone(),
@@ -1076,6 +1177,7 @@ impl Services {
                 server.sync_document(*id, path, language, &e.buffer);
             }
         }
+
         // A path-resolution refresh must not retire a compatible process between
         // closing its old URI and opening the new one. Likewise, acknowledge a
         // server edit and queue its command before releasing its process lease.
@@ -1113,6 +1215,7 @@ impl Services {
             self.panel = panel;
         }
     }
+
     fn publish_completion(&mut self, docs: &Documents) {
         if self.completion.is_some()
             && self
@@ -1122,9 +1225,11 @@ impl Services {
         {
             self.signature = self.panel.take();
         }
+
         let Some(session) = &mut self.completion else {
             return;
         };
+
         if self
             .panel
             .as_ref()
@@ -1132,6 +1237,7 @@ impl Services {
         {
             return;
         }
+
         let selected = self
             .panel
             .as_ref()
@@ -1153,6 +1259,7 @@ impl Services {
         } else {
             super::completion::Lifecycle::Visible
         };
+
         if let Some(old) = self.panel.as_ref().and_then(|p| p.rows.get(p.selected))
             && let Some(current) = rows
                 .iter_mut()
@@ -1161,10 +1268,12 @@ impl Services {
         {
             current.detail = old.detail.clone();
         }
+
         if rows.is_empty() {
             self.panel = self.signature.take();
             return;
         }
+
         #[cfg(feature = "perf")]
         if !session.presented {
             crate::perf::record("completion.first_available", session.started.elapsed());
@@ -1206,12 +1315,14 @@ impl Services {
             mode: docs.editor.mode,
         });
     }
+
     /// Publish reusable/local candidates before asynchronously refreshing providers.
     /// `manual` permits explicit invocation outside automatic Insert-mode triggers.
     pub fn request_completion(&mut self, docs: &Documents, manual: bool) {
         if self.workspace_active() {
             return;
         }
+
         #[cfg(feature = "perf")]
         let input = if manual {
             self.completion_input.take();
@@ -1219,13 +1330,16 @@ impl Services {
         } else {
             self.completion_input.take()
         };
+
         self.manual_start = true;
         self.update(docs);
         let e = &docs.editor;
         if e.mode != crate::editor::Mode::Insert && !manual {
             return;
         }
+
         let Some(path) = &e.buffer.path else { return };
+
         if self.completion.is_none() {
             self.serial += 1;
             self.completion = Some(super::completion::Session::new(
@@ -1234,6 +1348,7 @@ impl Services {
                 &e.buffer,
                 e.mode,
             ));
+
             #[cfg(feature = "perf")]
             if let Some(at) = input {
                 self.completion
@@ -1242,7 +1357,9 @@ impl Services {
                     .started = at;
             }
         }
+
         let local_key = super::completion::LOCAL_TYPES;
+
         if !self.completion.as_ref().is_some_and(|s| s.local_checked) {
             self.completion
                 .as_mut()
@@ -1255,6 +1372,7 @@ impl Services {
                     "detail":"TypeScript type keyword · local","filavimResolved":true}))
                 })
                 .collect();
+
             if !rows.is_empty() {
                 self.completion
                     .as_mut()
@@ -1274,6 +1392,7 @@ impl Services {
                 self.publish_completion(docs);
             }
         }
+
         if manual {
             let ids: Vec<_> = self
                 .pending
@@ -1281,6 +1400,7 @@ impl Services {
                 .filter(|(_, p)| p.kind == Kind::Completion)
                 .map(|(id, _)| *id)
                 .collect();
+
             for id in ids {
                 if let Some(p) = self.pending.remove(&id)
                     && let Some(server) = self.servers.get(&p.server)
@@ -1289,6 +1409,7 @@ impl Services {
                 }
             }
         }
+
         let session = self.completion.as_ref().expect("session initialized");
         let last = e
             .buffer
@@ -1296,6 +1417,7 @@ impl Services {
             .checked_sub(1)
             .map(|at| e.buffer.text.char(at).to_string());
         let mut requests = Vec::new();
+
         for (key, server) in &self.servers {
             if !server.ready
                 || server.stopped
@@ -1304,6 +1426,7 @@ impl Services {
             {
                 continue;
             }
+
             // A slow valid request can still supply the narrowed query. Do not starve it by
             // cancelling on every keystroke, and never queue a second request behind it.
             if self
@@ -1313,12 +1436,14 @@ impl Services {
             {
                 continue;
             }
+
             let source = session.sources.get(key);
             let visible = self.panel.as_ref().is_some_and(|panel| {
                 panel.rows.iter().any(|row| {
                 matches!(&row.choice, Choice::Completion(v) if v["filavimProvider"] == key.as_str())
             })
             });
+
             if !manual
                 && source.is_some_and(|s| {
                     s.reusable(&e.buffer, &session.query)
@@ -1327,6 +1452,7 @@ impl Services {
             {
                 continue;
             }
+
             let trigger = last.as_ref().filter(|c| {
                 server.capabilities["completionProvider"]["triggerCharacters"]
                     .as_array()
@@ -1339,9 +1465,12 @@ impl Services {
             } else {
                 json!({"triggerKind":1})
             };
+
             requests.push((key.clone(), server.encoding, context));
         }
+
         let session_id = session.id;
+
         for (key, encoding, context) in requests {
             self.serial += 1;
             let id = self.serial;
@@ -1379,21 +1508,26 @@ impl Services {
             );
         }
     }
+
     #[cfg(feature = "perf")]
     pub fn note_completion_input(&mut self, at: std::time::Instant) {
         self.completion_input = Some(at);
     }
+
     pub fn completion_query(&self) -> &str {
         self.completion.as_ref().map_or("", |c| c.query.as_str())
     }
+
     pub fn automatic_completion(&mut self, docs: &Documents) {
         let e = &docs.editor;
+
         if e.mode != crate::editor::Mode::Insert
             || !e.config.completion.enabled
             || !e.config.completion.auto_trigger
         {
             return;
         }
+
         let prefix = e.buffer.cursor - super::completion::prefix(&e.buffer);
         let last = e
             .buffer
@@ -1414,6 +1548,7 @@ impl Services {
             self.request_completion(docs, false);
         }
     }
+
     pub fn request(&mut self, docs: &Documents, kind: Kind, mut extra: Option<Value>) {
         let preferred = extra
             .as_mut()
@@ -1424,6 +1559,7 @@ impl Services {
             self.request_completion(docs, extra.is_none());
             return;
         }
+
         self.manual_start = true;
         self.update(docs);
         let e = &docs.editor;
@@ -1432,6 +1568,7 @@ impl Services {
             self.message = Some("Save this document before requesting language services".into());
             return;
         }
+
         // Ruff takes precedence for actions and whole-document formatting.
         let prefer_ruff = matches!(
             kind,
@@ -1456,9 +1593,11 @@ impl Services {
             } else {
                 "Language server unavailable or initializing; use :LspRestart to retry"
             };
+
             self.message = Some(message.into());
             return;
         };
+
         let uri = path.and_then(|p| lsp::uri(p).ok()).unwrap_or_default();
         let position = lsp::position(&e.buffer.text, e.buffer.cursor, server.encoding);
         let mut params = match kind {
@@ -1472,6 +1611,7 @@ impl Services {
                     "textDocument": {"uri": uri},
                     "options": {"tabSize": e.config.tab_width, "insertSpaces": e.config.expand_tabs}
                 });
+
                 if kind == Kind::RangeFormatting {
                     let selection = e.selection().unwrap_or(e.buffer.cursor..e.buffer.cursor);
                     formatting["range"] = json!(lsp::selection_range(
@@ -1480,6 +1620,7 @@ impl Services {
                         server.encoding
                     ));
                 }
+
                 formatting
             }
             Kind::WorkspaceSymbols => json!({"query": ""}),
@@ -1500,6 +1641,7 @@ impl Services {
                 params[k] = v.clone();
             }
         }
+
         if kind == Kind::Execute
             && !server.capabilities["executeCommandProvider"]["commands"]
                 .as_array()
@@ -1508,12 +1650,14 @@ impl Services {
             self.message = Some("Server command was not advertised; nothing was executed".into());
             return;
         }
+
         let cancelled: Vec<_> = self
             .pending
             .iter()
             .filter(|(_, p)| p.document == docs.id() && p.kind == kind)
             .map(|(id, _)| *id)
             .collect();
+
         for id in cancelled {
             if let Some(p) = self.pending.remove(&id)
                 && let Some(s) = self.servers.get(&p.server)
@@ -1521,6 +1665,7 @@ impl Services {
                 s.client.cancel(id);
             }
         }
+
         let (key, encoding) = (key.clone(), server.encoding);
         self.serial += 1;
         let id = self.serial;
@@ -1550,6 +1695,7 @@ impl Services {
             },
         );
     }
+
     /// Consume ready work and report whether visible state changed.
     /// Server collection rotates its starting point and yields after its budget;
     /// additional work wakes the view again instead of waiting for an idle timer.
@@ -1561,6 +1707,7 @@ impl Services {
                 self.retired_servers.push(client);
             }
         }
+
         let mut changed = self.poll_manager(docs);
         changed |= self.poll_syntax(docs);
         let (transport_changed, refresh_completion) = self.poll_language_servers(docs);
@@ -1577,13 +1724,17 @@ impl Services {
             self.update(docs);
             changed = true;
         }
+
         changed
     }
+
     fn poll_manager(&mut self, docs: &Documents) -> bool {
         let manager_was_busy = self.manager.busy;
         let operation = self.manager.operation.clone();
+
         if manager_was_busy && !self.manager_notified {
             self.manager_notified = true;
+
             if let Some(crate::lsp_manager::Operation::Install(id)) = &operation {
                 self.notification(
                     super::toast::Category::Information,
@@ -1592,9 +1743,12 @@ impl Services {
                 );
             }
         }
+
         let changed = self.manager.poll();
+
         if manager_was_busy && !self.manager.busy {
             self.manager_notified = false;
+
             if matches!(
                 &operation,
                 Some(
@@ -1622,8 +1776,10 @@ impl Services {
                 }
             }
         }
+
         if manager_was_busy && !self.manager.busy && self.manager.error.is_none() {
             use crate::lsp_manager::{Change, Operation};
+
             match self.manager.operation.take() {
                 Some(Operation::Install(id))
                 | Some(Operation::Configure {
@@ -1639,17 +1795,20 @@ impl Services {
                 _ => {}
             }
         }
+
         if changed {
             self.update(docs);
             if manager_was_busy && !self.manager.busy && self.manager.snapshot.trusted {
                 self.automatic_completion(docs);
             }
         }
+
         changed
     }
 
     fn poll_syntax(&mut self, docs: &Documents) -> bool {
         let mut changed = false;
+
         if let Some(syntax) = &self.syntax {
             for result in syntax.results.try_iter().take(16) {
                 if self
@@ -1669,6 +1828,7 @@ impl Services {
                 }
             }
         }
+
         changed
     }
 
@@ -1678,27 +1838,32 @@ impl Services {
         let mut refresh_completion = false;
         let keys: Vec<_> = self.servers.keys().cloned().collect();
         let mut events = Vec::new();
+
         if !keys.is_empty() {
             let start = std::time::Instant::now();
             'drain: loop {
                 let mut found = false;
+
                 for i in 0..keys.len() {
                     let key = &keys[(i + self.turn) % keys.len()];
                     if let Ok(event) = self.servers[key].client.events.try_recv() {
                         events.push((key.clone(), event));
                         found = true;
                     }
+
                     if events.len() >= 32 || start.elapsed() >= Duration::from_millis(2) {
                         background::wake();
                         break 'drain;
                     }
                 }
+
                 if !found {
                     break;
                 }
             }
             self.turn = (self.turn + 1) % keys.len();
         }
+
         for (key, event) in events {
             match event {
                 lsp::Event::Ready {
@@ -1740,9 +1905,11 @@ impl Services {
                     {
                         self.signature = None;
                     }
+
                     let server = self.servers.get_mut(&key).unwrap();
                     server.stopped = true;
                     server.failure = Some(message.clone());
+
                     if server.ready
                         && server.startup.is_some_and(|startup| {
                             server.started.elapsed().saturating_sub(startup)
@@ -1751,6 +1918,7 @@ impl Services {
                     {
                         server.retries = 0;
                     }
+
                     if !self.shutting_down
                         && let Some(delay) = LSP_RETRY_DELAYS.get(server.retries).copied()
                     {
@@ -1760,12 +1928,14 @@ impl Services {
                             background::wake();
                         });
                     }
+
                     self.diagnostics.retain(|(server, _), _| server != &key);
                     self.pending.retain(|_, p| p.server != key);
                     if let Some(session) = &mut self.completion {
                         session.sources.remove(&key);
                     }
                     self.publish_completion(docs);
+
                     if !self.shutting_down {
                         self.notification(
                             super::toast::Category::Error,
@@ -1773,6 +1943,7 @@ impl Services {
                             &message,
                         );
                     }
+
                     changed = true;
                 }
                 lsp::Event::ServerRequest { id, method, params } => {
@@ -1785,6 +1956,7 @@ impl Services {
                         if !self.workspace_requests.insert(request_key) {
                             continue;
                         }
+
                         self.workspace_plan(
                             docs,
                             params["edit"].clone(),
@@ -1794,6 +1966,7 @@ impl Services {
                         );
                         continue;
                     }
+
                     if matches!(
                         method.as_str(),
                         "client/registerCapability" | "client/unregisterCapability"
@@ -1802,6 +1975,7 @@ impl Services {
                             .get("registrations")
                             .or_else(|| params.get("unregisterations"))
                             .or_else(|| params.get("unregistrations"));
+
                         if registrations.and_then(Value::as_array).is_none_or(|items| {
                             items
                                 .iter()
@@ -1815,6 +1989,7 @@ impl Services {
                             continue;
                         }
                     }
+
                     let result = match method.as_str() {
                         "client/registerCapability" => {
                             for registration in
@@ -1831,6 +2006,7 @@ impl Services {
                                     server.capabilities["completionProvider"] = options;
                                 }
                             }
+
                             Value::Null
                         }
                         "client/unregisterCapability" => {
@@ -1843,6 +2019,7 @@ impl Services {
                                     server.resolve = false;
                                 }
                             }
+
                             Value::Null
                         }
                         "workspace/configuration" => {
@@ -1866,6 +2043,7 @@ impl Services {
                         }
                     };
                     self.servers[&key].client.respond(id, result);
+
                     if method == "client/registerCapability" {
                         // Some servers advertise completion only after initialization.
                         // Re-evaluate the current input when it becomes available.
@@ -1877,6 +2055,7 @@ impl Services {
                 {
                     let uri = params["uri"].as_str().unwrap_or("");
                     let s = &self.servers[&key];
+
                     if let Some((&document, (_, revision))) = s
                         .documents
                         .iter()
@@ -1935,6 +2114,7 @@ impl Services {
                 _ => {}
             }
         }
+
         (changed, refresh_completion)
     }
 
@@ -1946,6 +2126,7 @@ impl Services {
         notifications: Vec<FileNotifications>,
     ) {
         self.workspace_executing = false;
+
         if let Err(error) = reconcile_workspace(docs, &outcome) {
             if let Some(failure) = &mut outcome.failure {
                 failure
@@ -1964,6 +2145,7 @@ impl Services {
             self.workspace_keep.insert(key.clone());
         }
         self.workspace_invalidate(docs, &outcome, &context.documents);
+
         for FileNotifications {
             key,
             started,
@@ -1993,6 +2175,7 @@ impl Services {
             &message,
         );
         self.message = Some(message);
+
         if outcome.failure.is_none()
             && let Some((server, mut command)) = context.command
         {
@@ -2007,6 +2190,7 @@ impl Services {
     fn publish_prepared(&mut self, docs: &mut Documents) -> bool {
         let mut changed = false;
         let mut ready = Vec::new();
+
         if let Some(result) = self
             .workspace_task
             .as_ref()
@@ -2015,6 +2199,7 @@ impl Services {
             self.workspace_task = None;
             ready.push(result);
         }
+
         if let Some(worker) = &mut self.preparation {
             for _ in 0..16 {
                 if let Some(r) = worker.poll() {
@@ -2024,10 +2209,12 @@ impl Services {
                 }
             }
         }
+
         for result in ready {
             match result {
                 Prepared::Workspace(context, result) => {
                     self.workspace_planning = false;
+
                     match result {
                         Err(error) => {
                             let reason = error.to_string();
@@ -2059,6 +2246,7 @@ impl Services {
                             }
                         }
                     }
+
                     changed = true;
                 }
                 Prepared::Committed(context, outcome, notifications) => {
@@ -2091,6 +2279,7 @@ impl Services {
                         {
                             self.retire(old);
                         }
+
                         if truncated {
                             self.notification(
                                 super::toast::Category::Warning,
@@ -2098,6 +2287,7 @@ impl Services {
                                 "Diagnostics limited to 50,000 entries",
                             );
                         }
+
                         changed = true;
                     } else {
                         self.retire(items);
@@ -2130,6 +2320,7 @@ impl Services {
                                 continue;
                             }
                         }
+
                         if self.pending.remove(&p.id).is_some()
                             && docs.id() == p.document
                             && docs.editor.buffer.revision == p.revision
@@ -2150,6 +2341,7 @@ impl Services {
                                     resolved.label = row.label.clone();
                                 }
                                 let mut merged = original.clone();
+
                                 if let (Some(base), Some(updates)) =
                                     (merged.as_object_mut(), update.as_object())
                                 {
@@ -2160,9 +2352,11 @@ impl Services {
                                             .map(|(k, v)| (k.clone(), v.clone())),
                                     );
                                 }
+
                                 merged["filavimResolved"] = Value::Bool(true);
                                 *update = merged;
                             }
+
                             *row = resolved;
                             changed = true;
                             if self.accept_when_ready.take() == Some((p.parent, p.selected)) {
@@ -2171,8 +2365,10 @@ impl Services {
                         } else {
                             self.retire(rows);
                         }
+
                         continue;
                     }
+
                     if p.kind == Kind::Completion {
                         if self.pending.remove(&p.id).is_some()
                             && self.completion.as_ref().is_some_and(|c| {
@@ -2183,6 +2379,7 @@ impl Services {
                         {
                             let incomplete = p.incomplete;
                             let old_revision = p.revision;
+
                             if let Some(session) = &mut self.completion {
                                 session.advance(&docs.editor.buffer);
                                 let query = p.snapshot.slice(session.anchor..p.cursor).to_string();
@@ -2201,6 +2398,7 @@ impl Services {
                                     self.retire(old);
                                 }
                             }
+
                             self.publish_completion(docs);
                             self.resolve_selected(docs);
                             if old_revision != docs.editor.buffer.revision {
@@ -2210,8 +2408,10 @@ impl Services {
                         } else {
                             self.retire(rows);
                         }
+
                         continue;
                     }
+
                     if self.pending.remove(&p.id).is_some()
                         && docs.id() == p.document
                         && docs.editor.buffer.revision == p.revision
@@ -2253,6 +2453,7 @@ impl Services {
                 }
             }
         }
+
         changed
     }
 
@@ -2264,21 +2465,26 @@ impl Services {
         let Some((rev, spans)) = self.syntax_spans.get(&e.document_id) else {
             return Vec::new();
         };
+
         let Some(changes) = e.buffer.changes_since(*rev) else {
             return Vec::new();
         };
+
         syntax::project_highlights(spans, &changes, range)
     }
+
     pub fn commit_character(&mut self, docs: &mut Documents, c: char) -> bool {
         if self.needs_resolve() {
             return false;
         }
+
         let Some(panel) = &self.panel else {
             return false;
         };
         if panel.kind != Kind::Completion || docs.editor.mode != crate::editor::Mode::Insert {
             return false;
         }
+
         let Some(Row {
             choice: Choice::Completion(value),
             ..
@@ -2286,32 +2492,39 @@ impl Services {
         else {
             return false;
         };
+
         if !value["commitCharacters"].as_array().is_some_and(|a| {
             a.iter()
                 .any(|v| v.as_str().is_some_and(|s| s.chars().eq(std::iter::once(c))))
         }) {
             return false;
         }
+
         let revision = docs.editor.buffer.revision;
         self.accept(docs);
         if docs.editor.buffer.revision == revision {
             return false;
         }
+
         let at = docs.editor.buffer.cursor;
+
         if matches!(c, '(' | '[' | '{') && at >= 2 && docs.editor.buffer.text.char(at - 2) == c {
             docs.editor.buffer.cursor -= 1;
             docs.editor.adopt_completion_pair();
         } else if at == 0 || docs.editor.buffer.text.char(at - 1) != c {
             docs.editor.type_character(c);
         }
+
         true
     }
+
     pub fn pairing_token(&self, docs: &Documents) -> Option<syntax::Token> {
         let e = &docs.editor;
         let (revision, spans) = self.syntax_spans.get(&docs.id())?;
         if *revision != e.buffer.revision {
             return None;
         }
+
         let at = e.buffer.text.char_to_byte(e.buffer.cursor);
         let end = spans.partition_point(|h| h.range.start < at);
         spans[..end]
@@ -2321,8 +2534,10 @@ impl Services {
             .find(|h| h.range.start < at && at < h.range.end)
             .map(|h| h.token)
     }
+
     pub fn typed_trigger(&mut self, docs: &Documents, c: char) {
         let trigger = c.to_string();
+
         if self.servers.values().any(|s| {
             s.ready
                 && s.documents.contains_key(&docs.id())
@@ -2333,6 +2548,7 @@ impl Services {
             self.request(docs,Kind::Signature,Some(json!({"context":{"triggerKind":2,"triggerCharacter":trigger,"isRetrigger":false}})));
         }
     }
+
     pub fn accept(&mut self, docs: &mut Documents) -> Option<Choice> {
         if self.needs_resolve() {
             let p = self.panel.as_ref()?;
@@ -2340,11 +2556,13 @@ impl Services {
             self.resolve_selected(docs);
             return None;
         }
+
         self.accept_when_ready = None;
         if let Some(old) = self.completion.take() {
             self.retire(old);
         }
         let panel = self.panel.take()?;
+
         if panel.document != docs.id()
             || panel.revision != docs.editor.buffer.revision
             || panel.cursor != docs.editor.buffer.cursor
@@ -2352,6 +2570,7 @@ impl Services {
         {
             return None;
         }
+
         let row = panel.rows.get(panel.selected)?.clone();
         let encoding = if let Choice::Completion(v) = &row.choice {
             v["filavimProvider"]
@@ -2361,6 +2580,7 @@ impl Services {
         } else {
             panel.encoding
         };
+
         match row.choice {
             Choice::Completion(value) => {
                 if let Err(e) = apply_completion(&mut docs.editor, value, encoding) {
@@ -2381,6 +2601,7 @@ impl Services {
             }
             Choice::Action(mut value) => {
                 let server = panel.server?;
+
                 if value["edit"].is_null()
                     && value["command"].is_null()
                     && value["filavimResolved"] != true
@@ -2395,16 +2616,20 @@ impl Services {
                             "Server returned an action with no supported edit or command".into(),
                         );
                     }
+
                     return None;
                 }
+
                 let command = if value["command"].is_string() {
                     value.clone()
                 } else {
                     value["command"].clone()
                 };
+
                 let command = command["command"]
                     .is_string()
                     .then_some((server.clone(), command));
+
                 if value["edit"].is_null() {
                     if let Some((server, mut command)) = command {
                         command["filavimServer"] = Value::String(server);
@@ -2413,6 +2638,7 @@ impl Services {
                 } else {
                     self.workspace_edit(docs, value["edit"].clone(), panel.encoding, command);
                 }
+
                 None
             }
             Choice::Edit(value) => {
@@ -2428,17 +2654,20 @@ impl Services {
                 } else {
                     value
                 };
+
                 if value.is_null() {
                     self.message =
                         Some("This action requires a server command; no edit was applied".into());
                     return None;
                 }
+
                 self.workspace_edit(docs, value, panel.encoding, None);
                 None
             }
             choice => Some(choice),
         }
     }
+
     pub fn workspace_edit(
         &mut self,
         docs: &Documents,
@@ -2448,6 +2677,7 @@ impl Services {
     ) {
         self.workspace_plan(docs, value, encoding, None, command);
     }
+
     fn workspace_submit(&mut self, job: WorkspaceJob) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.workspace_task = Some(rx);
@@ -2492,6 +2722,7 @@ impl Services {
             crate::background::wake();
         });
     }
+
     #[cfg(all(test, feature = "gpui-tests"))]
     pub(crate) fn wait_workspace_task(&mut self) {
         if let Some(receiver) = self.workspace_task.take() {
@@ -2503,6 +2734,7 @@ impl Services {
             self.workspace_task = Some(rx);
         }
     }
+
     pub fn cancel_workspace(&mut self, docs: &Documents) {
         if let Some(approval) = &self.workspace_approval {
             let token = approval.token;
@@ -2515,9 +2747,11 @@ impl Services {
             );
         }
     }
+
     pub fn workspace_preparing(&self) -> bool {
         self.workspace_planning
     }
+
     pub fn workspace_status(&self) -> Option<String> {
         if self.workspace_executing {
             Some(format!(
@@ -2533,18 +2767,22 @@ impl Services {
             None
         }
     }
+
     pub fn workspace_active(&self) -> bool {
         self.workspace_planning || self.workspace_executing || self.workspace_approval.is_some()
     }
+
     fn workspace_reply(&mut self, context: &WorkspaceContext, mut result: Value) {
         if !context.indexed
             && let Some(result) = result.as_object_mut()
         {
             result.remove("failedChange");
         }
+
         if let Some((key, id, started)) = &context.reply {
             self.workspace_requests
                 .remove(&format!("{key}:{started:?}:{id}"));
+
             if let Some(server) = self.servers.get(key)
                 && server.started == *started
             {
@@ -2552,6 +2790,7 @@ impl Services {
             }
         }
     }
+
     fn workspace_plan(
         &mut self,
         docs: &Documents,
@@ -2565,6 +2804,7 @@ impl Services {
             .iter()
             .filter_map(|id| {
                 let e = docs.get(*id)?;
+
                 Some(lsp::workspace::OpenDocument {
                     id: *id,
                     path: e.buffer.path.clone()?,
@@ -2587,6 +2827,7 @@ impl Services {
             command,
             subscriptions: Vec::new(),
         };
+
         if self.workspace_active() || self.file_busy || self.shutting_down {
             self.workspace_reply(&context,json!({"applied":false,"failureReason":"Another file/workspace operation is active; retry after it finishes"}));
             self.message = Some(
@@ -2594,12 +2835,14 @@ impl Services {
             );
             return;
         }
+
         if let Err(error) = lsp::validate_workspace_edit(&value) {
             let reason = error.to_string();
             self.workspace_reply(&context, json!({"applied":false,"failureReason":reason}));
             self.message = Some(reason);
             return;
         }
+
         self.workspace_cancel = Default::default();
         self.workspace_progress = Default::default();
         self.workspace_total = 0;
@@ -2613,6 +2856,7 @@ impl Services {
             encoding,
         });
     }
+
     pub fn workspace_answer(&mut self, docs: &Documents, token: u64, approved: bool) {
         if self
             .workspace_approval
@@ -2621,6 +2865,7 @@ impl Services {
         {
             return;
         }
+
         let mut approval = self.workspace_approval.take().unwrap();
         let valid = crate::paths::path_key(&approval.context.root)
             == crate::paths::path_key(&self.root)
@@ -2646,12 +2891,14 @@ impl Services {
                     s.started == *started && !s.stopped && !s.client.stopped.load(Ordering::Acquire)
                 })
             });
+
         if !approved || !valid || !owner_alive || self.file_busy || self.shutting_down {
             let reason = if !approved {
                 "Workspace edit rejected/cancelled by user"
             } else {
                 "Request owner, document or file-operation state changed; request a fresh workspace edit"
             };
+
             self.workspace_reply(
                 &approval.context,
                 json!({"applied":false,"failureReason":reason}),
@@ -2659,6 +2906,7 @@ impl Services {
             self.message = Some(reason.into());
             return;
         }
+
         approval.context.subscriptions = self
             .servers
             .iter()
@@ -2685,6 +2933,7 @@ impl Services {
             .filter(|(_, p)| p.kind != Kind::Execute && affected.contains(&p.document))
             .map(|(id, _)| *id)
             .collect();
+
         for id in cancelled {
             if let Some(p) = self.pending.remove(&id)
                 && let Some(server) = self.servers.get(&p.server)
@@ -2692,6 +2941,7 @@ impl Services {
                 server.client.cancel(id);
             }
         }
+
         self.completion = None;
         self.panel = None;
         self.signature = None;
@@ -2700,6 +2950,7 @@ impl Services {
             context: approval.context,
         });
     }
+
     fn workspace_invalidate(
         &mut self,
         docs: &Documents,
@@ -2717,12 +2968,15 @@ impl Services {
                 .filter(|p| outcome.applied.iter().any(|s| s.touches(p)))
                 .map(|_| *id)
         }));
+
         for id in &affected {
             *self.diagnostic_epochs.entry(*id).or_default() += 1;
             self.syntax_sent.remove(id);
             self.syntax_spans.remove(id);
         }
+
         self.diagnostics.retain(|(_, id), _| !affected.contains(id));
+
         for server in self.servers.values_mut() {
             for id in &affected {
                 if let Some((uri, _)) = server.documents.remove(id) {
@@ -2733,6 +2987,7 @@ impl Services {
             }
         }
     }
+
     pub fn info(&mut self, docs: &Documents) {
         let rows = self
             .servers
@@ -2757,8 +3012,10 @@ impl Services {
                 choice: Choice::Text,
             })
             .collect();
+
         self.show(docs, "Language servers", rows);
     }
+
     fn needs_resolve(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| {
             p.kind == Kind::Completion
@@ -2779,10 +3036,12 @@ impl Services {
                 )
         })
     }
+
     pub fn selection_changed(&mut self, docs: &Documents) {
         self.accept_when_ready = None;
         self.resolve_selected(docs);
     }
+
     pub fn resolving_selected(&self) -> bool {
         self.panel.as_ref().is_some_and(|panel| {
             self.pending.values().any(|p| {
@@ -2790,18 +3049,22 @@ impl Services {
             })
         })
     }
+
     pub fn resolve_selected(&mut self, docs: &Documents) {
         if !self.needs_resolve() {
             return;
         }
+
         let Some(panel) = &self.panel else {
             return;
         };
+
         if self.pending.values().any(|p| {
             p.kind == Kind::Resolve && p.parent == panel.request && p.selected == panel.selected
         }) {
             return;
         }
+
         let provider = panel.rows.get(panel.selected).and_then(|r| {
             if let Choice::Completion(v) = &r.choice {
                 v["filavimProvider"].as_str()
@@ -2809,9 +3072,11 @@ impl Services {
                 None
             }
         });
+
         let Some(server) = provider.map(str::to_owned).or_else(|| panel.server.clone()) else {
             return;
         };
+
         let Some(Row {
             choice: Choice::Completion(value),
             ..
@@ -2819,6 +3084,7 @@ impl Services {
         else {
             return;
         };
+
         let (parent, selected, encoding) = (
             panel.request,
             panel.selected,
@@ -2838,6 +3104,7 @@ impl Services {
                 }
             })
         });
+
         let mut value = original.unwrap_or(value).clone();
         let (source_revision, snapshot) = source.map_or_else(
             || (docs.editor.buffer.revision, docs.editor.buffer.text.clone()),
@@ -2852,6 +3119,7 @@ impl Services {
             .filter(|(_, p)| p.kind == Kind::Resolve)
             .map(|(id, _)| *id)
             .collect();
+
         for id in cancelled {
             if let Some(p) = self.pending.remove(&id)
                 && let Some(s) = self.servers.get(&p.server)
@@ -2859,6 +3127,7 @@ impl Services {
                 s.client.cancel(id);
             }
         }
+
         self.serial += 1;
         let id = self.serial;
         self.servers[&server]
@@ -2889,6 +3158,7 @@ impl Services {
             },
         );
     }
+
     pub fn dismiss(&mut self) {
         self.signature = None;
         if let Some(old) = self.completion.take() {
@@ -2897,6 +3167,7 @@ impl Services {
         self.accept_when_ready = None;
         self.panel = None;
         let ids: Vec<_> = self.pending.keys().copied().collect();
+
         for id in ids {
             if let Some(p) = self.pending.remove(&id)
                 && let Some(server) = self.servers.get(&p.server)
@@ -2905,6 +3176,7 @@ impl Services {
             }
         }
     }
+
     pub fn navigate_diagnostic(&mut self, docs: &mut Documents, backwards: bool) {
         let mut positions: Vec<_> = self
             .diagnostics
@@ -2933,6 +3205,7 @@ impl Services {
                 .find(|&&p| p > cursor)
                 .or(positions.first())
         };
+
         if let Some(&position) = position {
             docs.editor.buffer.cursor = position;
             docs.editor.buffer.snap_cursor();
@@ -2941,9 +3214,11 @@ impl Services {
             self.message = Some("No current diagnostics in this document".into());
         }
     }
+
     pub fn diagnostics_at(&mut self, docs: &Documents) {
         let row = docs.editor.buffer.row() as u32;
         let mut rows = Vec::new();
+
         for ((server, id), (revision, _, items)) in &self.diagnostics {
             if *id != docs.id() || *revision != docs.editor.buffer.revision {
                 continue;
@@ -2972,6 +3247,7 @@ impl Services {
                 });
             }
         }
+
         if rows.is_empty() {
             rows.push(Row {
                 label: "No diagnostics on this line".into(),
@@ -2979,16 +3255,19 @@ impl Services {
                 choice: Choice::Text,
             });
         }
+
         self.show(docs, "Diagnostics", rows);
         if let Some(p) = &mut self.panel {
             p.presentation = super::popup::Presentation::Information;
         }
     }
+
     pub fn saved(&mut self, docs: &Documents, document: u64) {
         self.update(docs);
         let Some(editor) = docs.get(document) else {
             return;
         };
+
         for server in self.servers.values() {
             if let Some(include) = server.save
                 && let Some((uri, _)) = server.documents.get(&document)
@@ -2996,17 +3275,20 @@ impl Services {
                 if include && editor.buffer.dirty() {
                     continue;
                 }
+
                 server
                     .client
                     .saved(uri.clone(), include.then(|| editor.buffer.text.clone()));
             }
         }
     }
+
     pub fn completion_ready(&self, docs: &Documents) -> bool {
         self.servers
             .values()
             .any(|s| s.ready && !s.stopped && s.documents.contains_key(&docs.id()))
     }
+
     pub fn show(&mut self, docs: &Documents, title: &str, rows: Vec<Row>) {
         self.signature = None;
         self.serial += 1;
@@ -3029,6 +3311,7 @@ impl Services {
             mode: docs.editor.mode,
         });
     }
+
     pub fn show_diagnostics(&mut self, docs: &Documents) {
         let rows = self
             .diagnostics
@@ -3063,6 +3346,7 @@ impl Services {
             .collect();
         self.show(docs, "Diagnostics", rows);
     }
+
     fn stop_instance(&mut self, key: &str) {
         if self
             .signature
@@ -3071,6 +3355,7 @@ impl Services {
         {
             self.signature = None;
         }
+
         if let Some(session) = &mut self.completion {
             session.sources.remove(key);
         }
@@ -3081,6 +3366,7 @@ impl Services {
             self.retired_servers.push(server.client);
             self.pending.retain(|_, p| p.server != key);
             self.diagnostics.retain(|(s, _), _| s != key);
+
             if self
                 .panel
                 .as_ref()
@@ -3090,6 +3376,7 @@ impl Services {
             }
         }
     }
+
     pub fn control(&mut self, id: &str, start: bool, restart: bool) {
         if start {
             self.manual_start = true;
@@ -3097,10 +3384,12 @@ impl Services {
         } else {
             self.paused.insert(id.into());
         }
+
         let failed = self
             .servers
             .values()
             .any(|s| s.id == id && (s.stopped || s.client.stopped.load(Ordering::Acquire)));
+
         if !start || restart || failed {
             let keys: Vec<_> = self
                 .servers
@@ -3127,6 +3416,7 @@ impl Services {
             }
         }
     }
+
     pub fn runtime(&self, id: &str) -> Vec<RuntimeInfo> {
         self.servers
             .values()
@@ -3153,9 +3443,11 @@ impl Services {
             })
             .collect()
     }
+
     pub fn paused(&self, id: &str) -> bool {
         self.paused.contains(id)
     }
+
     pub fn restart(&mut self) {
         self.signature = None;
         if let Some(old) = self.completion.take() {
@@ -3166,6 +3458,7 @@ impl Services {
             server.client.shutdown();
             self.retired_servers.push(server.client);
         }
+
         self.pending.clear();
         self.accept_when_ready = None;
         let old = std::mem::take(&mut self.diagnostics);
@@ -3178,6 +3471,7 @@ impl Services {
         }
         self.epoch += 1;
     }
+
     pub fn shutdown(&mut self) {
         if let Some(approval) = self.workspace_approval.take() {
             self.workspace_reply(
@@ -3185,12 +3479,14 @@ impl Services {
                 json!({"applied":false,"failureReason":"Application shutting down"}),
             );
         }
+
         self.shutting_down = true;
         self.manager.shutdown();
         for s in self.servers.values() {
             s.client.shutdown();
         }
     }
+
     pub fn stopped(&self) -> bool {
         !self.workspace_executing
             && !self.workspace_planning
@@ -3205,6 +3501,7 @@ impl Services {
                 .all(|s| s.stopped.load(Ordering::Acquire))
     }
 }
+
 /// Format potentially large Git results on the same background task that executes Git.
 pub fn git_rows(event: crate::git::Event) -> (String, Vec<Row>) {
     match event {
@@ -3254,6 +3551,7 @@ pub fn git_rows(event: crate::git::Event) -> (String, Vec<Row>) {
         _ => ("Git operation completed".into(), Vec::new()),
     }
 }
+
 /// Replay the committed prefix into the editor. Each text step must still match its
 /// planned snapshot. Preserve newer edits and record the first reconciliation failure.
 /// Text edits share one undo group per document and remain unsaved.
@@ -3264,10 +3562,12 @@ pub fn reconcile_workspace(
     use lsp::workspace::Operation;
     let mut grouped = BTreeSet::new();
     let mut failure = None;
+
     for applied in &outcome.applied {
         for removed in &applied.displaced {
             for id in docs.order.clone() {
                 let editor = docs.get_mut(id).unwrap();
+
                 if editor
                     .buffer
                     .path
@@ -3281,6 +3581,7 @@ pub fn reconcile_workspace(
                 }
             }
         }
+
         match &applied.step.operation {
             Operation::Text {
                 path,
@@ -3292,6 +3593,7 @@ pub fn reconcile_workspace(
                 } else {
                     let mut buffer = Buffer::new(before.clone(), Some(path.clone()));
                     buffer.disk_state = applied.baselines.get(path).cloned();
+
                     match docs.add(buffer, false) {
                         Ok(id) => id,
                         Err(error) => {
@@ -3303,7 +3605,9 @@ pub fn reconcile_workspace(
                         }
                     }
                 };
+
                 let editor = docs.get_mut(id).unwrap();
+
                 if editor.buffer.text != *before {
                     failure.get_or_insert_with(|| lsp::workspace::Failure {
                         index: applied.step.index,
@@ -3311,20 +3615,25 @@ pub fn reconcile_workspace(
                     });
                     continue;
                 }
+
                 if grouped.insert(id) {
                     editor.buffer.end_group();
                     editor.buffer.begin_group();
                 }
+
                 let mut cursor = editor.buffer.cursor;
                 let mut anchor = editor.anchor;
+
                 for (range, text) in edits {
                     let inserted = text.chars().count();
                     cursor = project_workspace_position(cursor, range, inserted);
                     anchor = anchor.map(|at| project_workspace_position(at, range, inserted));
                     editor.buffer.replace(range.clone(), text);
                 }
+
                 editor.buffer.cursor = cursor.min(editor.buffer.text.len_chars());
                 editor.buffer.snap_cursor();
+
                 if let Some(at) = anchor {
                     let saved = editor.buffer.cursor;
                     editor.buffer.cursor = at.min(editor.buffer.text.len_chars());
@@ -3332,11 +3641,13 @@ pub fn reconcile_workspace(
                     editor.anchor = Some(editor.buffer.cursor);
                     editor.buffer.cursor = saved;
                 }
+
                 editor.snippet = None;
             }
             Operation::Rename { from, to, .. } => {
                 for id in docs.order.clone() {
                     let editor = docs.get_mut(id).unwrap();
+
                     if let Some(path) = editor
                         .buffer
                         .path
@@ -3349,6 +3660,7 @@ pub fn reconcile_workspace(
                         } else {
                             to.join(&suffix)
                         };
+
                         editor.buffer.disk_state = applied.baselines.get(&path).cloned();
                         editor.buffer.path = Some(path);
                         editor.snippet = None;
@@ -3364,11 +3676,13 @@ pub fn reconcile_workspace(
             Operation::Delete { .. } | Operation::Ignore => (),
         }
     }
+
     for id in grouped {
         if let Some(editor) = docs.get_mut(id) {
             editor.buffer.end_group();
         }
     }
+
     failure.map_or(Ok(()), Err)
 }
 
@@ -3397,6 +3711,7 @@ pub fn apply_plan(docs: &mut Documents, plan: Vec<lsp::PlannedDocument>) -> anyh
             );
         }
     }
+
     for d in plan {
         let id = if let Some(id) = docs.find(&d.path) {
             id
@@ -3405,6 +3720,7 @@ pub fn apply_plan(docs: &mut Documents, plan: Vec<lsp::PlannedDocument>) -> anyh
             buffer.disk_state = d.disk_state;
             docs.add(buffer, false)?
         };
+
         let e = docs.get_mut(id).unwrap();
         e.buffer.end_group();
         e.buffer.begin_group();
@@ -3413,11 +3729,14 @@ pub fn apply_plan(docs: &mut Documents, plan: Vec<lsp::PlannedDocument>) -> anyh
         }
         e.buffer.end_group();
     }
+
     Ok(())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn typescript(source: &str) -> Documents {
         let mut config = crate::config::Config::default();
         config.lsp.enabled = false;
@@ -3432,6 +3751,7 @@ mod tests {
         d.editor.set_mode(crate::editor::Mode::Insert);
         d
     }
+
     #[test]
     fn local_types_are_immediate_continuous_and_accept_current_unicode_range() {
         let mut d = typescript("type Config = {\n é😀: ");
@@ -3442,6 +3762,7 @@ mod tests {
             .as_ref()
             .expect("keywords after colon/whitespace, without LSP")
             .request;
+
         for c in "str".chars() {
             d.editor.type_character(c);
             s.update(&d);
@@ -3450,6 +3771,7 @@ mod tests {
             assert_eq!(panel.request, id);
             assert!(panel.rows.iter().any(|r| r.label.starts_with("string ")));
         }
+
         d.editor.buffer.backspace();
         s.update(&d);
         s.automatic_completion(&d);
@@ -3467,6 +3789,7 @@ mod tests {
         );
         assert!(s.panel.is_none());
     }
+
     #[test]
     fn signature_and_completion_keep_independent_presentation_and_expire_safely() {
         let mut d = typescript("type Config = { name: ");
@@ -3497,6 +3820,7 @@ mod tests {
             "completion keeps its valid prefix session"
         );
     }
+
     #[test]
     fn local_selection_survives_replacement_by_equivalent_lsp_item() {
         let d = typescript("type Config = { field: ");
@@ -3527,6 +3851,7 @@ mod tests {
             matches!(&panel.rows[panel.selected].choice, Choice::Completion(v) if v["label"] == "number" && v["filavimProvider"] == "fixture-lsp")
         );
     }
+
     #[test]
     fn local_types_survive_empty_provider_and_retire_on_rename_or_document_switch() {
         let mut d = typescript("interface User { active: boo");
@@ -3599,6 +3924,7 @@ mod tests {
         s.update(&d);
         assert!(s.panel.is_none());
     }
+
     #[test]
     #[ignore = "optional installed vtsls; FILAVIM_TEST_VTSLS points to its existing JS entrypoint"]
     fn real_vtsls_type_keywords_and_acceptance() {
@@ -3629,6 +3955,7 @@ mod tests {
             s.manager
                 .submit(crate::lsp_manager::Operation::TrustWorkspace(true))
         );
+
         for (index, (source, expected)) in [
             ("type Config = { name: str§ }", "string"),
             (
@@ -3653,6 +3980,7 @@ mod tests {
             d.editor.set_mode(crate::editor::Mode::Insert);
             s.automatic_completion(&d);
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
+
             while !s.completion.as_ref().is_some_and(|c| {
                 c.sources
                     .keys()
@@ -3666,6 +3994,7 @@ mod tests {
                 s.poll(&mut d);
                 std::thread::sleep(Duration::from_millis(5));
             }
+
             let panel = s.panel.as_mut().expect("type keywords must remain visible");
             panel.selected = panel
                 .rows
@@ -3676,6 +4005,7 @@ mod tests {
                 println!("{expected}: provider {}", v["filavimProvider"]);
             }
             s.accept(&mut d);
+
             while s.accept_when_ready.is_some() {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -3684,6 +4014,7 @@ mod tests {
                 s.poll(&mut d);
                 std::thread::sleep(Duration::from_millis(5));
             }
+
             assert!(
                 d.editor
                     .buffer
@@ -3692,8 +4023,10 @@ mod tests {
                     .contains(&format!(": {expected}"))
             );
         }
+
         s.shutdown();
     }
+
     #[test]
     fn signature_parameter_colors_use_valid_utf16_boundaries() {
         let signature = |parameter: Value| json!({"signatures":[{"label":"f(😀, value)","parameters":[{"label":parameter}]}]});
@@ -3712,11 +4045,13 @@ mod tests {
                 .is_empty()
         );
     }
+
     fn editor(text: &str) -> crate::editor::Editor {
         let mut e = crate::editor::Editor::new(crate::config::Config::default());
         e.buffer = Buffer::new(ropey::Rope::from_str(text), None);
         e
     }
+
     #[test]
     fn completion_additional_edits_preserve_primary_unicode_cursor_and_undo() {
         let mut e = editor("α\nv");
@@ -3728,6 +4063,7 @@ mod tests {
         e.buffer.undo();
         assert_eq!(e.buffer.text, before);
     }
+
     #[test]
     fn diagnostic_uris_follow_platform_path_identity() {
         assert!(same_document_uri(
@@ -3741,6 +4077,7 @@ mod tests {
             "file:///c:/Users/filet/a.rs"
         ));
     }
+
     #[test]
     fn malformed_completion_edits_are_atomic() {
         let mut e = editor("v");
@@ -3761,6 +4098,7 @@ mod tests {
 #[cfg(test)]
 mod replay_benchmark {
     use super::*;
+
     #[test]
     #[ignore = "release-only individual-sample backend/services replay; excludes GPU/display"]
     fn native_services_latency_replay() {
@@ -3778,6 +4116,7 @@ mod replay_benchmark {
             )
             .unwrap();
             let mut services = Services::new(PathBuf::from("."));
+
             if loaded {
                 let diagnostic = json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"synthetic diagnostic","severity":1});
                 services.submit(
@@ -3793,7 +4132,9 @@ mod replay_benchmark {
                     },
                 );
             }
+
             let mut samples = Vec::with_capacity(10_000);
+
             for i in 0..10_000 {
                 let start = std::time::Instant::now();
                 docs.editor.buffer.insert("x");
@@ -3812,6 +4153,7 @@ mod replay_benchmark {
                 );
                 samples.push(start.elapsed().as_nanos());
             }
+
             samples.sort_unstable();
             println!(
                 "services_replay loaded={loaded} samples={} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
@@ -3836,6 +4178,7 @@ pub struct RuntimeInfo {
     pub capabilities: Value,
     pub stderr: String,
 }
+
 fn supports(capabilities: &Value, kind: Kind) -> bool {
     let key = match kind {
         Kind::Completion => "completionProvider",
@@ -3868,6 +4211,7 @@ mod completion_pair_tests {
         editor::{Editor, Mode},
         input::Action,
     };
+
     #[test]
     fn completion_reuses_owned_delimiters_and_snippet_cursor_without_recursive_pairs() {
         let mut e = Editor::new(Config::default());
@@ -3890,6 +4234,7 @@ mod completion_pair_tests {
             "completion acceptance is independently undoable"
         );
     }
+
     #[test]
     fn completion_new_settings_persist_without_touching_user_files() {
         let temp = tempfile::tempdir().unwrap();

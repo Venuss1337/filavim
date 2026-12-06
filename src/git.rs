@@ -9,6 +9,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -16,6 +17,7 @@ pub struct Config {
     pub debounce_ms: u64,
     pub refresh_ms: u64,
 }
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -25,6 +27,7 @@ impl Default for Config {
         }
     }
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub root: PathBuf,
@@ -37,12 +40,14 @@ pub struct State {
     pub hunks: Vec<Hunk>,
     pub staged: bool,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hunk {
     pub title: String,
     pub patch: String,
     pub line: usize,
 }
+
 pub enum Job {
     Refresh {
         root: PathBuf,
@@ -75,22 +80,26 @@ pub enum Job {
         message: String,
     },
 }
+
 pub enum Event {
     State { state: State, revision: u64 },
     Diff(State),
     Previous { path: PathBuf, text: String },
     Message(String),
 }
+
 pub struct Service {
     pub sender: mpsc::Sender<Job>,
     pub events: mpsc::Receiver<Result<Event, String>>,
 }
+
 impl Default for Service {
     fn default() -> Self {
         let (sender, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         thread::spawn(move || {
             let mut cache = DiffCache::default();
+
             while let Ok(job) = rx.recv() {
                 let result = match job {
                     Job::Refresh {
@@ -110,12 +119,14 @@ impl Default for Service {
                 if tx.send(result.map_err(|e| format!("{e:#}"))).is_err() {
                     break;
                 }
+
                 crate::background::wake();
             }
         });
         Self { sender, events }
     }
 }
+
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     let executable = crate::setup::executable("git")
         .context("Git is missing. Install Git and add it to PATH.")?;
@@ -133,6 +144,7 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
         },
     )
 }
+
 fn relative(root: &Path, path: &Path) -> Result<String> {
     let root = crate::paths::display_path(root);
     let path = crate::paths::display_path(path);
@@ -141,15 +153,18 @@ fn relative(root: &Path, path: &Path) -> Result<String> {
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .map_err(|_| anyhow::anyhow!("File is outside Git root"))
 }
+
 #[derive(Default)]
 struct DiffCache {
     before: String,
     after: String,
     lines: BTreeMap<usize, char>,
 }
+
 pub fn inspect(root: &Path, path: Option<&Path>, text: Option<&str>) -> Result<State> {
     inspect_cached(root, path, text, None)
 }
+
 fn inspect_cached(
     root: &Path,
     path: Option<&Path>,
@@ -165,6 +180,7 @@ fn inspect_cached(
         ..State::default()
     };
     let mut entries = output.split('\0');
+
     while let Some(entry) = entries.next() {
         if let Some(branch) = entry.strip_prefix("## ") {
             state.branch = branch.split("...").next().unwrap_or(branch).into();
@@ -183,6 +199,7 @@ fn inspect_cached(
         .iter()
         .map(|(p, s)| (crate::paths::path_key(p), s.clone()))
         .collect();
+
     if let Some(path) = path {
         let relative = relative(&repo, path)?;
         let baseline = if state.files.get(path).is_some_and(|s| s == "??") {
@@ -197,20 +214,24 @@ fn inspect_cached(
                 }
             }
         };
+
         let current = match text {
             Some(t) => std::borrow::Cow::Borrowed(t),
             None => std::borrow::Cow::Owned(std::fs::read_to_string(path).unwrap_or_default()),
         };
+
         if current.len() > 8 * 1024 * 1024 {
             state.lines_unavailable =
                 Some("Git line indicators unavailable: document exceeds 8 MiB".into());
             return Ok(state);
         }
+
         state.lines = if let Some(cache) = cache {
             if cache.before == baseline && cache.after == current {
                 cache.lines.clone()
             } else {
                 let lines = line_changes(&baseline, &current);
+
                 if baseline.len() + current.len() <= 8 * 1024 * 1024 {
                     cache.before = baseline;
                     cache.after = current.into_owned();
@@ -218,18 +239,22 @@ fn inspect_cached(
                 } else {
                     *cache = DiffCache::default();
                 }
+
                 lines
             }
         } else {
             line_changes(&baseline, &current)
         };
     }
+
     Ok(state)
 }
+
 pub fn line_changes(before: &str, after: &str) -> BTreeMap<usize, char> {
     let diff = similar::TextDiff::from_lines(before, after);
     let mut lines = BTreeMap::new();
     let mut row = 0;
+
     for change in diff.iter_all_changes() {
         match change.tag() {
             similar::ChangeTag::Equal => row += 1,
@@ -239,6 +264,7 @@ pub fn line_changes(before: &str, after: &str) -> BTreeMap<usize, char> {
                 } else {
                     '+'
                 };
+
                 lines.insert(row, mark);
                 row += 1;
             }
@@ -247,11 +273,14 @@ pub fn line_changes(before: &str, after: &str) -> BTreeMap<usize, char> {
             }
         }
     }
+
     lines
 }
+
 pub fn split_hunks(patch: &str) -> Vec<Hunk> {
     let mut header = String::new();
     let mut hunks: Vec<Hunk> = Vec::new();
+
     for line in patch.split_inclusive('\n') {
         if line.starts_with("@@ ") {
             let location = line
@@ -276,8 +305,10 @@ pub fn split_hunks(patch: &str) -> Vec<Hunk> {
             header.push_str(line)
         }
     }
+
     hunks
 }
+
 pub fn apply_hunk(root: &Path, patch: &str, undo: bool) -> Result<()> {
     for check in [true, false] {
         let mut command = Command::new(crate::setup::executable("git").context("Git missing")?);
@@ -298,6 +329,7 @@ pub fn apply_hunk(root: &Path, patch: &str, undo: bool) -> Result<()> {
             .spawn()?;
         child.stdin.take().unwrap().write_all(patch.as_bytes())?;
         let until = Instant::now() + Duration::from_secs(10);
+
         loop {
             if child.try_wait()?.is_some() {
                 break;
@@ -309,7 +341,9 @@ pub fn apply_hunk(root: &Path, patch: &str, undo: bool) -> Result<()> {
             };
             thread::sleep(Duration::from_millis(10));
         }
+
         let output = child.wait_with_output()?;
+
         if !output.status.success() {
             bail!(
                 "Cannot apply hunk: {}",
@@ -317,8 +351,10 @@ pub fn apply_hunk(root: &Path, patch: &str, undo: bool) -> Result<()> {
             );
         }
     }
+
     Ok(())
 }
+
 pub fn execute(job: Job) -> Result<Event> {
     match job {
         Job::Refresh {
@@ -345,11 +381,13 @@ pub fn execute(job: Job) -> Result<Event> {
             let patch = git(&state.root, &args)?;
             state.hunks = split_hunks(&patch);
             state.staged = staged;
+
             Ok(Event::Diff(state))
         }
         Job::Stage { root, path, undo } => {
             let state = inspect(&root, None, None)?;
             let relative = relative(&state.root, &path)?;
+
             if undo {
                 if git(&state.root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
                     git(&state.root, &["restore", "--staged", "--", &relative])?;
@@ -359,6 +397,7 @@ pub fn execute(job: Job) -> Result<Event> {
             } else {
                 git(&state.root, &["add", "--", &relative])?;
             }
+
             Ok(Event::Message(
                 if undo { "File unstaged" } else { "File staged" }.into(),
             ))
@@ -381,6 +420,7 @@ pub fn execute(job: Job) -> Result<Event> {
                 bail!("Hunk changed; refresh the diff before staging")
             };
             apply_hunk(&state.root, &patch, undo)?;
+
             Ok(Event::Message("Hunk updated in index".into()))
         }
         Job::Previous { root, path } => {

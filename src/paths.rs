@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+
 /// Make a path absolute without interpreting `..` across symlinks or missing
 /// directories. File jobs resolve it through the filesystem off the UI thread.
 pub fn absolute(root: &Path, path: &Path) -> PathBuf {
@@ -8,6 +9,7 @@ pub fn absolute(root: &Path, path: &Path) -> PathBuf {
         root.join(path)
     }
 }
+
 pub fn project_root(start: &Path) -> PathBuf {
     find_project_root(start).unwrap_or_else(|| {
         if start.is_file() {
@@ -17,12 +19,14 @@ pub fn project_root(start: &Path) -> PathBuf {
         }
     })
 }
+
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     let start = if start.is_file() {
         start.parent().unwrap_or(start)
     } else {
         start
     };
+
     const MARKERS: &[&str] = &[
         ".git",
         "Cargo.toml",
@@ -36,8 +40,10 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
         .find(|directory| MARKERS.iter().any(|marker| directory.join(marker).exists()))
         .map(Path::to_path_buf)
 }
+
 pub fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
+
     if let Some(unc) = text.strip_prefix("\\\\?\\UNC\\") {
         format!("\\\\{unc}")
     } else {

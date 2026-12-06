@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Snapshot {
     pub depth: usize,
@@ -14,6 +15,7 @@ pub struct Snapshot {
     pub peak_approximate_bytes: usize,
     pub worst_age: Duration,
 }
+
 #[derive(Default)]
 struct State {
     serial: u64,
@@ -24,6 +26,7 @@ struct State {
     worst_age: Duration,
     overflowed: bool,
 }
+
 impl State {
     fn reserve(&mut self, bytes: usize) -> u64 {
         self.serial += 1;
@@ -37,6 +40,7 @@ impl State {
 
 #[derive(Clone, Default)]
 pub struct Metrics(Arc<Mutex<State>>);
+
 impl Metrics {
     pub fn snapshot(&self) -> Snapshot {
         let state = self.0.lock().unwrap();
@@ -52,6 +56,7 @@ impl Metrics {
             worst_age: state.worst_age,
         }
     }
+
     fn remove(&self, id: u64) {
         let mut state = self.0.lock().unwrap();
         if let Some((at, bytes)) = state.pending.remove(&id) {
@@ -60,12 +65,14 @@ impl Metrics {
         }
     }
 }
+
 pub struct Sender<T> {
     tx: mpsc::Sender<(u64, T)>,
     metrics: Metrics,
     limits: Option<(usize, usize)>,
     on_overflow: Option<fn() -> T>,
 }
+
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         Self {
@@ -76,10 +83,12 @@ impl<T> Clone for Sender<T> {
         }
     }
 }
+
 pub struct Receiver<T> {
     rx: mpsc::Receiver<(u64, T)>,
     metrics: Metrics,
 }
+
 #[cfg(test)]
 pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     make_channel(None, None)
@@ -109,13 +118,16 @@ fn make_channel<T>(
         Receiver { rx, metrics },
     )
 }
+
 impl<T> Sender<T> {
     pub fn metrics(&self) -> Metrics {
         self.metrics.clone()
     }
+
     pub fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
         self.send_sized(value, 0)
     }
+
     pub fn send_sized(&self, value: T, bytes: usize) -> Result<(), mpsc::SendError<T>> {
         let mut state = self.metrics.0.lock().unwrap();
         if state.overflowed {
@@ -132,18 +144,22 @@ impl<T> Sender<T> {
             }
             return Err(mpsc::SendError(value));
         }
+
         let id = state.reserve(bytes);
         drop(state);
         self.send_reserved(id, value)
     }
+
     /// Deliver a control message even after ordinary admission has closed.
     pub fn send_terminal(&self, value: T) -> Result<(), mpsc::SendError<T>> {
         let id = self.metrics.0.lock().unwrap().reserve(0);
         self.send_reserved(id, value)
     }
+
     pub fn overflowed(&self) -> bool {
         self.metrics.0.lock().unwrap().overflowed
     }
+
     fn send_reserved(&self, id: u64, value: T) -> Result<(), mpsc::SendError<T>> {
         self.tx.send((id, value)).map_err(|e| {
             self.metrics.remove(id);
@@ -151,24 +167,30 @@ impl<T> Sender<T> {
         })
     }
 }
+
 impl<T> Receiver<T> {
     pub fn overflowed(&self) -> bool {
         self.metrics.0.lock().unwrap().overflowed
     }
+
     fn take(&self, (id, value): (u64, T)) -> T {
         self.metrics.remove(id);
         value
     }
+
     pub fn recv_timeout(&self, wait: Duration) -> Result<T, mpsc::RecvTimeoutError> {
         self.rx.recv_timeout(wait).map(|v| self.take(v))
     }
+
     pub fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
         self.rx.try_recv().map(|v| self.take(v))
     }
+
     pub fn try_iter(&self) -> impl Iterator<Item = T> + '_ {
         std::iter::from_fn(|| self.try_recv().ok())
     }
 }
+
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         let mut state = self.metrics.0.lock().unwrap();
@@ -176,9 +198,11 @@ impl<T> Drop for Receiver<T> {
         state.bytes = 0;
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn overflow_closes_admission_and_delivers_one_control_message() {
         let (tx, rx) = bounded(2, 15, Some(|| 99));
@@ -190,6 +214,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), 99);
         assert!(rx.try_recv().is_err());
     }
+
     #[test]
     fn terminal_delivery_bypasses_a_full_queue_without_an_overflow_callback() {
         let (sender, receiver) = bounded(1, 0, None);
@@ -200,6 +225,7 @@ mod tests {
         assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![1, 3]);
         assert!(other_sender.send(4).is_err());
     }
+
     #[test]
     fn queued_volume_age_and_disconnect_are_accounted() {
         let (tx, rx) = channel();

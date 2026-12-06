@@ -31,6 +31,7 @@ pub enum Target {
     Project(PathBuf),
     Command(String),
 }
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub label: String,
@@ -39,6 +40,7 @@ pub struct Item {
     pub column: usize,
     pub detail: String,
 }
+
 impl Item {
     pub fn file(path: PathBuf, label: String) -> Self {
         Self {
@@ -49,6 +51,7 @@ impl Item {
             detail: String::new(),
         }
     }
+
     pub fn path(&self) -> Option<&Path> {
         match &self.target {
             Target::File(p) => Some(p),
@@ -56,12 +59,14 @@ impl Item {
         }
     }
 }
+
 #[derive(Clone, Debug)]
 pub struct Match {
     pub item: Item,
     pub indices: Vec<u32>,
     pub score: u32,
 }
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
@@ -69,6 +74,7 @@ pub struct Entry {
     pub directory: bool,
     pub label: String,
 }
+
 #[derive(Default)]
 pub struct ProjectIndex {
     pub root: PathBuf,
@@ -78,6 +84,7 @@ pub struct ProjectIndex {
     pub skipped: usize,
     pub truncated: bool,
 }
+
 pub fn build_index(
     root: PathBuf,
     config: &NavigationConfig,
@@ -98,10 +105,12 @@ pub fn build_index(
         .require_git(false)
         .follow_links(false)
         .filter_entry(|entry| entry.depth() == 0 || entry.file_name() != ".git");
+
     for result in builder.build() {
         if cancel() {
             break;
         }
+
         let entry = match result {
             Ok(entry) => entry,
             Err(_) => {
@@ -112,9 +121,11 @@ pub fn build_index(
         if entry.depth() == 0 {
             continue;
         }
+
         let Some(kind) = entry.file_type() else {
             continue;
         };
+
         let directory = kind.is_dir();
         if !directory && !kind.is_file() && !kind.is_symlink() {
             continue;
@@ -123,6 +134,7 @@ pub fn build_index(
         if kind.is_symlink() && !entry.path().is_file() {
             continue;
         }
+
         let path = entry.path().to_path_buf();
         let relative = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
         let label = relative.to_string_lossy().replace('\\', "/");
@@ -140,8 +152,10 @@ pub fn build_index(
             break;
         }
     }
+
     files.sort_by(|a, b| a.label.cmp(&b.label));
     index.files = Arc::new(files);
+
     for (i, entry) in index.entries.iter().enumerate() {
         index
             .children
@@ -155,6 +169,7 @@ pub fn build_index(
             .or_default()
             .push(i);
     }
+
     for children in index.children.values_mut() {
         children.sort_by(|a, b| {
             let (a, b) = (&index.entries[*a], &index.entries[*b]);
@@ -163,13 +178,16 @@ pub fn build_index(
                 .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
         });
     }
+
     index
 }
+
 pub fn rank(items: &[Item], query: &str, limit: usize, cancel: impl Fn() -> bool) -> Vec<Match> {
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
     let mut matcher = Matcher::new(nucleo::Config::DEFAULT.match_paths());
     let mut chars = Vec::new();
     let mut scores = Vec::new();
+
     for (i, item) in items.iter().enumerate() {
         if i % 64 == 0 && cancel() {
             return Vec::new();
@@ -186,9 +204,11 @@ pub fn rank(items: &[Item], query: &str, limit: usize, cancel: impl Fn() -> bool
             } else {
                 0
             };
+
             scores.push((i, score + bonus));
         }
     }
+
     // Stable input order resolves ties: MRU for recents/buffers, path order for files.
     scores.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     scores.truncate(limit);
@@ -211,6 +231,7 @@ pub fn rank(items: &[Item], query: &str, limit: usize, cancel: impl Fn() -> bool
         })
         .collect()
 }
+
 pub enum SearchJob {
     Fuzzy {
         items: Arc<Vec<Item>>,
@@ -223,11 +244,13 @@ pub enum SearchJob {
         config: NavigationConfig,
     },
 }
+
 #[derive(Default)]
 pub struct SearchResults {
     pub matches: Vec<Match>,
     pub message: String,
 }
+
 pub fn search(job: SearchJob, cancel: &Cancel) -> SearchResults {
     match job {
         SearchJob::Fuzzy {
@@ -245,6 +268,7 @@ pub fn search(job: SearchJob, cancel: &Cancel) -> SearchResults {
         } => grep(&index, &query, &config, || cancel.cancelled()),
     }
 }
+
 pub fn grep(
     index: &ProjectIndex,
     query: &str,
@@ -257,6 +281,7 @@ pub fn grep(
             ..SearchResults::default()
         };
     }
+
     let matcher = match RegexMatcherBuilder::new().case_smart(true).build(query) {
         Ok(m) => m,
         Err(e) => {
@@ -273,13 +298,16 @@ pub fn grep(
         .binary_detection(BinaryDetection::quit(0))
         .heap_limit(Some(2 * 1024 * 1024))
         .build();
+
     for item in index.files.iter() {
         if cancel() || results.matches.len() >= config.max_results {
             break;
         }
+
         let Some(path) = item.path() else {
             continue;
         };
+
         match path.metadata() {
             Ok(m) if m.is_file() && m.len() <= config.grep_max_bytes => {}
             _ => {
@@ -287,6 +315,7 @@ pub fn grep(
                 continue;
             }
         }
+
         let result = searcher.search_path(
             &matcher,
             path,
@@ -294,6 +323,7 @@ pub fn grep(
                 if cancel() || results.matches.len() >= config.max_results {
                     return Ok(false);
                 }
+
                 let line = line.trim_end_matches(['\r', '\n']);
                 let mut ranges = Vec::new();
                 let _ = matcher.find_iter(line.as_bytes(), |m| {
@@ -316,9 +346,11 @@ pub fn grep(
                 let prefix = format!("{}:{}:{}  ", item.label, line_number, column + 1);
                 let mut indices = Vec::new();
                 let prefix_len = prefix.graphemes(true).count() as u32;
+
                 for (i, (byte, grapheme)) in excerpt.grapheme_indices(true).enumerate() {
                     let start = excerpt_start + byte;
                     let end = start + grapheme.len();
+
                     if ranges
                         .iter()
                         .any(|range| range.start < end && range.end > start)
@@ -326,6 +358,7 @@ pub fn grep(
                         indices.push(prefix_len + i as u32);
                     }
                 }
+
                 results.matches.push(Match {
                     item: Item {
                         label: format!("{prefix}{excerpt}"),
@@ -337,6 +370,7 @@ pub fn grep(
                     indices,
                     score: 0,
                 });
+
                 Ok(true)
             }),
         );
@@ -344,6 +378,7 @@ pub fn grep(
             skipped += 1;
         }
     }
+
     results.message = format!(
         "{} matches{} · {skipped} skipped",
         results.matches.len(),
@@ -355,16 +390,19 @@ pub fn grep(
     );
     results
 }
+
 #[derive(Clone, Debug)]
 pub struct TreeRow {
     pub entry: Entry,
     pub depth: usize,
     pub expanded: bool,
 }
+
 pub struct TreeJob {
     pub index: Arc<ProjectIndex>,
     pub expanded: BTreeSet<PathBuf>,
 }
+
 pub fn tree(job: TreeJob, cancel: &Cancel) -> Vec<TreeRow> {
     let mut rows = Vec::new();
     let mut stack = job
@@ -374,10 +412,12 @@ pub fn tree(job: TreeJob, cancel: &Cancel) -> Vec<TreeRow> {
         .cloned()
         .unwrap_or_default();
     stack.reverse();
+
     while let Some(i) = stack.pop() {
         if cancel.cancelled() {
             break;
         }
+
         let entry = &job.index.entries[i];
         let expanded = entry.directory && job.expanded.contains(&entry.relative);
         rows.push(TreeRow {
@@ -389,14 +429,17 @@ pub fn tree(job: TreeJob, cancel: &Cancel) -> Vec<TreeRow> {
             stack.extend(children.iter().rev().copied());
         }
     }
+
     rows
 }
+
 pub struct PreviewJob {
     pub item: Item,
     pub query: String,
     pub max_bytes: u64,
     pub text: Option<ropey::Rope>,
 }
+
 #[derive(Default)]
 pub struct Preview {
     pub title: String,
@@ -407,6 +450,7 @@ pub struct Preview {
     pub message: String,
     pub textual: bool,
 }
+
 pub fn preview(job: PreviewJob, cancel: &Cancel) -> Preview {
     let mut result = Preview {
         title: job
@@ -417,6 +461,7 @@ pub fn preview(job: PreviewJob, cancel: &Cancel) -> Preview {
         focused_line: job.item.line,
         ..Preview::default()
     };
+
     if let Some(text) = job.text {
         result.first_line = job
             .item
@@ -441,6 +486,7 @@ pub fn preview(job: PreviewJob, cancel: &Cancel) -> Preview {
             result.message = format!("Preview unavailable: {e}");
             return result;
         }
+
         if cancel.cancelled() {
             return result;
         }
@@ -448,6 +494,7 @@ pub fn preview(job: PreviewJob, cancel: &Cancel) -> Preview {
             result.message = "Binary file — preview disabled".into();
             return result;
         }
+
         let truncated = bytes.len() as u64 > job.max_bytes;
         bytes.truncate(job.max_bytes as usize);
         let text = String::from_utf8_lossy(&bytes);
@@ -469,6 +516,7 @@ pub fn preview(job: PreviewJob, cancel: &Cancel) -> Preview {
         result.textual = true;
         result.lines = job.item.detail.lines().map(str::to_owned).collect();
     }
+
     if !job.query.is_empty()
         && let Ok(matcher) = RegexMatcherBuilder::new()
             .case_smart(true)
@@ -481,14 +529,17 @@ pub fn preview(job: PreviewJob, cancel: &Cancel) -> Preview {
             });
         }
     }
+
     result
 }
+
 pub struct NavigationWorkers {
     pub index: LatestWorker<(PathBuf, NavigationConfig), Arc<ProjectIndex>>,
     pub search: LatestWorker<SearchJob, SearchResults>,
     pub preview: LatestWorker<PreviewJob, Preview>,
     pub tree: LatestWorker<TreeJob, Vec<TreeRow>>,
 }
+
 impl Default for NavigationWorkers {
     fn default() -> Self {
         Self {

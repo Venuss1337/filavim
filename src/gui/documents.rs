@@ -16,18 +16,21 @@ use std::{
     ops::{Deref, DerefMut},
     path::Path,
 };
+
 /// Owns the active model and inactive tab models; never an independent text copy.
 pub struct Documents {
     active: Model,
     inactive: BTreeMap<u64, Model>,
     pub order: Vec<u64>,
     serial: u64,
+
     pub action: Option<Action>,
     pub command: Option<String>,
 }
 
 impl Deref for Documents {
     type Target = Model;
+
     fn deref(&self) -> &Model {
         &self.active
     }
@@ -82,6 +85,7 @@ impl Documents {
         if self.id() == id {
             return true;
         }
+
         let Some(incoming) = self.inactive.remove(&id) else {
             return false;
         };
@@ -132,6 +136,7 @@ impl Documents {
             let was_empty_scratch = outgoing.editor.buffer.path.is_none()
                 && !outgoing.editor.buffer.dirty()
                 && outgoing.editor.buffer.text.len_chars() == 0;
+
             if was_empty_scratch {
                 self.order.retain(|i| *i != outgoing.editor.document_id);
             } else {
@@ -142,6 +147,7 @@ impl Documents {
         }
 
         self.order.push(id);
+
         Ok(id)
     }
 
@@ -151,6 +157,7 @@ impl Documents {
         if self.get(id).is_none_or(|e| e.buffer.revision != revision) {
             return Ok(false);
         }
+
         let active = self.id() == id;
         self.close_document(id, true).map_err(anyhow::Error::msg)?;
         self.add(buffer, active)?;
@@ -162,6 +169,7 @@ impl Documents {
             model.keymap = crate::input::Keymap::new(&config)?;
             model.editor.config = config.clone();
         }
+
         Ok(())
     }
 
@@ -181,12 +189,15 @@ impl Documents {
             self.order = vec![id];
             return Ok(());
         }
+
         if id == self.id() {
             // Move the closing model into the inactive map before removing it.
             self.cycle(false);
         }
+
         self.inactive.remove(&id);
         self.order.retain(|i| *i != id);
+
         Ok(())
     }
 
@@ -202,20 +213,25 @@ impl Documents {
         if self.marked.is_some() && key.code != KeyCode::Esc {
             return (false, None);
         }
+
         let mode = self.editor.mode;
         let Some(action) = self.keymap.resolve(mode, key) else {
             return (false, None);
         };
+
         self.action = Some(action);
+
         if action == Action::Submit && mode == Mode::Command && !self.editor.searching {
             self.command = Some(std::mem::take(&mut self.editor.command));
             self.editor.set_mode(Mode::Normal);
             return (true, None);
         }
+
         if action == Action::New {
             let _ = self.add(Buffer::default(), true);
             return (true, None);
         }
+
         (true, self.active.act(action))
     }
 }

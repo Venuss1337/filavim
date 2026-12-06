@@ -1,7 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     let smoke_mode = args.peek().and_then(|argument| argument.to_str());
+
     if matches!(smoke_mode, Some("--smoke-test" | "--lsp-smoke-test")) {
         let run_lsp_smoke = smoke_mode == Some("--lsp-smoke-test");
         args.next();
@@ -20,21 +22,25 @@ fn main() -> anyhow::Result<()> {
 
     let mut path = None;
     let mut options_finished = false;
+
     for arg in args {
         if !options_finished && arg == "--" {
             options_finished = true;
             continue;
         }
+
         if !options_finished && (arg == "--version" || arg == "-V") {
             println!("filavim-gpui 0.4.0");
             return Ok(());
         }
+
         if !options_finished && (arg == "--help" || arg == "-h") {
             println!(
                 "Filavim GPUI\nUsage: filavim [FILE|DIRECTORY]\nCtrl-O opens a file. Ctrl-S saves. :e/:w/:q use existing commands."
             );
             return Ok(());
         }
+
         if !options_finished && arg.to_string_lossy().starts_with('-') {
             anyhow::bail!("Unknown option: {}", arg.to_string_lossy());
         }

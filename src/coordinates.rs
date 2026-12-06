@@ -2,6 +2,7 @@
 //! GPUI's document-relative IME ranges are converted in `gui::model`.
 use lsp_types::{Position, Range};
 use ropey::Rope;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
@@ -9,6 +10,7 @@ pub enum Encoding {
     Utf16,
     Utf32,
 }
+
 fn line_position(
     text: &Rope,
     index: usize,
@@ -45,6 +47,7 @@ pub(crate) fn journal_ranges(text: &Rope, range: &std::ops::Range<usize>) -> [Ra
     } else {
         positions(range.end)
     };
+
     std::array::from_fn(|i| Range::new(starts[i], ends[i]))
 }
 

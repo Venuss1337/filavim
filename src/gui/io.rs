@@ -10,6 +10,7 @@ use crate::{
 };
 use ropey::Rope;
 use std::path::PathBuf;
+
 pub enum Job {
     Open {
         path: PathBuf,
@@ -36,6 +37,7 @@ pub enum Job {
         revision: u64,
     },
 }
+
 pub enum Done {
     Conflict {
         path: PathBuf,
@@ -63,6 +65,7 @@ pub enum Done {
         revision: u64,
     },
 }
+
 impl Job {
     pub fn from_request(request: Request, document: u64) -> Option<Self> {
         match request {
@@ -104,9 +107,11 @@ impl Job {
             _ => None,
         }
     }
+
     pub fn run(self) -> anyhow::Result<Done> {
         self.run_cancellable(|| false)
     }
+
     pub fn run_cancellable(self, cancelled: impl Fn() -> bool) -> anyhow::Result<Done> {
         Ok(match self {
             Self::Open {
@@ -135,11 +140,13 @@ impl Job {
                 quit,
             } => {
                 let path = files::resolve_path(&path)?;
+
                 for other in protected {
                     if files::resolve_path(&other).is_ok_and(|p| p == path) {
                         anyhow::bail!("Save As destination belongs to another open document");
                     }
                 }
+
                 let disk_state = match files::save_checked(&path, &text, &expected) {
                     Ok(state) => state,
                     Err(error) => {
@@ -150,6 +157,7 @@ impl Job {
                                 document,
                             });
                         }
+
                         return Err(error);
                     }
                 };
@@ -188,6 +196,7 @@ impl Job {
         })
     }
 }
+
 /// Apply a result only to its owning editor, checking revision for open/search.
 /// Saves acknowledge the written state even if newer edits exist. Returns whether
 /// a requested save-and-quit may proceed with a clean buffer; it does not quit itself.
@@ -223,6 +232,7 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
             } else {
                 "Saved"
             };
+
             editor.notify(message, false);
             return quit && !still_dirty;
         }
@@ -249,6 +259,7 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
             } else {
                 editor.notify("No matches", true);
             }
+
             editor.search_error = false;
             editor.search_ranges = results.ranges;
             editor.search_revision = editor.buffer.revision;
@@ -256,5 +267,6 @@ pub fn apply(editor: &mut Editor, done: Done) -> bool {
         }
         _ => editor.notify("Discarded obsolete file/search result", false),
     }
+
     false
 }

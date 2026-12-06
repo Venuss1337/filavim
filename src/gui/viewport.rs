@@ -15,6 +15,7 @@ pub struct VisibleLine {
     pub text: String,
     pub boundaries: Vec<(usize, usize)>,
 }
+
 impl VisibleLine {
     pub fn new(buffer: &Buffer, row: usize, left: usize, columns: usize, tabs: usize) -> Self {
         let line = buffer.line_slice(row);
@@ -35,7 +36,9 @@ impl VisibleLine {
             if column >= clip_end {
                 break;
             }
+
             let width = grapheme_width(&grapheme, column, tabs);
+
             if grapheme == "\t" {
                 result.text.extend(std::iter::repeat_n(' ', width));
             } else {
@@ -43,13 +46,16 @@ impl VisibleLine {
                     result.text.push(if c.is_control() { '�' } else { c });
                 }
             }
+
             document_offset += grapheme.chars().count();
             result.boundaries.push((document_offset, result.text.len()));
             column += width;
         }
+
         result.end = document_offset;
         result
     }
+
     pub fn byte_for_char(&self, at: usize) -> usize {
         let i = self
             .boundaries
@@ -57,6 +63,7 @@ impl VisibleLine {
             .saturating_sub(1);
         self.boundaries[i].1
     }
+
     pub fn char_for_byte(&self, byte: usize) -> usize {
         let i = self
             .boundaries

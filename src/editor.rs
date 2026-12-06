@@ -64,26 +64,34 @@ pub enum Request {
 pub struct Editor {
     pub buffer: Buffer,
     pub document_id: u64,
+
     pub mode: Mode,
     pub anchor: Option<usize>,
+
     pub dashboard: bool,
     pub help: bool,
     pub help_page: usize,
+
     pub command: String,
     pub searching: bool,
+
     pub last_search: String,
     pub search_options: crate::search::Options,
     pub search_ranges: Vec<Range<usize>>,
     pub search_revision: u64,
     pub search_projected_revision: u64,
     pub search_error: bool,
+
     pub message: String,
     pub error: bool,
+
     pub top: usize,
     pub left: usize,
     pub page_height: usize,
+
     pub register: String,
     pub(crate) register_linewise: bool,
+
     pub config: Config,
     pairs: crate::pairs::Pairs,
     pub snippet: Option<crate::snippet::Session>,
@@ -161,6 +169,7 @@ impl Editor {
         {
             return Some(range);
         }
+
         let anchor = self.anchor?;
         let cursor = self.buffer.cursor;
         let first = anchor.min(cursor);
@@ -176,6 +185,7 @@ impl Editor {
         if !snippet.replace(&mut self.buffer, range, text) {
             return false;
         }
+
         self.snippet = Some(snippet);
         true
     }
@@ -184,6 +194,7 @@ impl Editor {
         let Some(mut snippet) = self.snippet.take() else {
             return false;
         };
+
         let Some(keep_session) = snippet.navigate(&mut self.buffer, backwards) else {
             return false;
         };
@@ -206,6 +217,7 @@ impl Editor {
 
         let left = self.buffer.text.char(cursor - 1);
         let right = self.buffer.text.char(cursor);
+
         if matches!(
             (left, right),
             ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
@@ -223,6 +235,7 @@ impl Editor {
         if self.replace_snippet(range, &c.to_string()) {
             return;
         }
+
         self.type_character_with_context(c, None);
     }
 
@@ -230,8 +243,10 @@ impl Editor {
         if self.mode != Mode::Insert && self.mode != Mode::Visual {
             return;
         }
+
         self.dashboard = false;
         self.pairs.sync(&self.buffer);
+
         if self.mode == Mode::Insert
             && self.config.pairs.enabled
             && self.config.pairs.overtype
@@ -239,6 +254,7 @@ impl Editor {
         {
             return;
         }
+
         let pairing_disabled = match token {
             Some(crate::syntax::Token::Comment) => !self.config.pairs.in_comments,
             Some(crate::syntax::Token::String) => !self.config.pairs.in_strings,
@@ -350,6 +366,7 @@ impl Editor {
             }
             return None;
         }
+
         if self.mode == Mode::Command {
             return self.command_action(action);
         }
@@ -434,6 +451,7 @@ impl Editor {
             Tab if self.selection().is_some() => self.indent_lines(false),
             Tab => {
                 let style = self.indentation();
+
                 if !style.tabs {
                     let count = style.width - self.buffer.column(style.width) % style.width;
                     self.buffer.insert(&" ".repeat(count));
@@ -453,6 +471,7 @@ impl Editor {
                 } else {
                     self.buffer.redo();
                 }
+
                 self.set_mode(resume_mode);
             }
             Copy | Cut => {
@@ -468,6 +487,7 @@ impl Editor {
                         self.delete_line();
                     }
                 }
+
                 self.set_mode(Mode::Normal);
                 self.notify("Copied to register and clipboard.", false);
                 return Some(Request::Clipboard(self.register.clone()));
@@ -483,11 +503,13 @@ impl Editor {
             Submit | Noop => {}
             _ => {}
         }
+
         None
     }
 
     fn command_action(&mut self, action: Action) -> Option<Request> {
         use Action::*;
+
         match action {
             ClearInput => self.command.clear(),
             Normal => {
@@ -509,16 +531,19 @@ impl Editor {
                     self.last_search = command;
                     return self.search();
                 }
+
                 return self.execute_command(&command);
             }
             Help => self.help = true,
             _ => {}
         }
+
         None
     }
 
     fn insert_newline(&mut self) {
         let indent = self.indent_unit();
+
         if self.mode == Mode::Insert
             && self.config.pairs.enabled
             && self.config.auto_indent
@@ -561,11 +586,13 @@ impl Editor {
 
         self.dashboard = false;
         let text = &self.register;
+
         if let Some(range) = self.selection() {
             self.buffer.replace(range, text);
             self.set_mode(Mode::Normal);
             return;
         }
+
         if !self.register_linewise || self.buffer.text.len_chars() == 0 {
             self.buffer.insert(text);
             return;
@@ -573,8 +600,10 @@ impl Editor {
 
         self.buffer.end();
         let next_row = self.buffer.row() + 1;
+
         if next_row < self.buffer.text.len_lines() {
             self.buffer.cursor = self.buffer.text.line_to_char(next_row);
+
             if text.ends_with('\n') {
                 self.buffer.insert(text);
             } else {
@@ -606,8 +635,10 @@ impl Editor {
             } else {
                 start
             };
+
             start..self.buffer.text.len_chars()
         };
+
         self.buffer.replace(range, "");
     }
 
@@ -616,7 +647,9 @@ impl Editor {
             self.notify("Enter a search with /text", false);
             return None;
         }
+
         self.notify("Searching…", false);
+
         Some(Request::Search {
             text: self.buffer.text.clone(),
             query: self.last_search.clone(),
@@ -645,6 +678,7 @@ impl Editor {
         };
 
         self.notify("Saving…", false);
+
         Some(Request::Save {
             expected,
             path,
@@ -657,6 +691,7 @@ impl Editor {
     pub fn execute_command(&mut self, command: &str) -> Option<Request> {
         let command = command.trim().trim_start_matches(':');
         let (name, arg) = command_parts(command);
+
         match name {
             "w" | "write" | "wq" | "x" => {
                 let path = (!arg.is_empty()).then(|| PathBuf::from(arg));
@@ -681,6 +716,7 @@ impl Editor {
                 } else {
                     Some(PathBuf::from(arg))
                 };
+
                 let Some(path) = path else {
                     self.notify("Use :e <path>", true);
                     return None;
@@ -711,6 +747,7 @@ impl Editor {
                 Err(_) => self.notify(format!("Unknown command: {name}. Use :help"), true),
             },
         }
+
         None
     }
 }
@@ -729,5 +766,6 @@ pub(crate) fn command_parts(command: &str) -> (&str, &str) {
     } else {
         arg
     };
+
     (name, arg)
 }

@@ -12,6 +12,7 @@ use crate::{
 use ropey::Rope;
 use serde_json::Value;
 use std::collections::BTreeMap;
+
 pub(super) const LOCAL_TYPES: &str = "local:typescript-types";
 
 pub fn identifier(c: char) -> bool {
@@ -26,13 +27,16 @@ const MAX_PREFIX_CHARS: usize = 256;
 
 pub fn prefix(buffer: &Buffer) -> usize {
     let mut start = buffer.cursor;
+
     while start > 0 && buffer.cursor - start < MAX_PREFIX_CHARS {
         let c = buffer.text.char(start - 1);
         if !identifier(c) {
             break;
         }
+
         start -= 1;
     }
+
     start
 }
 
@@ -75,10 +79,12 @@ pub struct Session {
     pub document: u64,
     path: Option<std::path::PathBuf>,
     pub mode: crate::editor::Mode,
+
     pub anchor: usize,
     pub revision: u64,
     pub cursor: usize,
     pub query: String,
+
     pub sources: BTreeMap<String, Source>,
     pub local_checked: bool,
     #[cfg(feature = "perf")]
@@ -119,12 +125,14 @@ impl Session {
         {
             return false;
         }
+
         let Some(changes) = buffer.changes_since(self.revision) else {
             return false;
         };
 
         // Each journal range refers to the document just before that edit.
         let mut prefix_end = self.cursor;
+
         for change in changes {
             if change.range.start < self.anchor
                 || change.range.end > prefix_end
@@ -132,9 +140,11 @@ impl Session {
             {
                 return false;
             }
+
             let delta = change.text.chars().count() as isize - change.range.len() as isize;
             prefix_end = prefix_end.saturating_add_signed(delta);
         }
+
         prefix_end == buffer.cursor
     }
 
@@ -158,15 +168,18 @@ impl Session {
             self.sources.values().map(|s| s.rows.len() as u64).sum(),
         );
         let mut matches = Vec::new();
+
         for (server, source) in &self.sources {
             for (index, row) in source.rows.iter().enumerate() {
                 let Choice::Completion(value) = &row.choice else {
                     continue;
                 };
+
                 let label = value["filterText"]
                     .as_str()
                     .or(value["label"].as_str())
                     .unwrap_or("");
+
                 if let Some(rank) = score(
                     value["filavimFilter"].as_str().unwrap_or(label),
                     value["filavimInitials"].as_str().unwrap_or(""),
@@ -183,11 +196,13 @@ impl Session {
                 }
             }
         }
+
         // Tuple ordering includes the provider and row index to break ties.
         if matches.len() > 200 {
             matches.select_nth_unstable(200);
             matches.truncate(200);
         }
+
         matches.sort_unstable();
 
         let journals: BTreeMap<_, _> = self
@@ -196,6 +211,7 @@ impl Session {
             .map(|(key, source)| (key, buffer.changes_since(source.revision)))
             .collect();
         let mut rows = Vec::with_capacity(matches.len());
+
         for (_, _, _, server, index) in matches {
             let source = &self.sources[server];
             let mut row = source.rows[index].clone();
@@ -228,6 +244,7 @@ fn remove_shadowed_local_keywords(rows: &mut Vec<Row>) {
     // Deduplicate after range validation, so an unusable server item cannot
     // suppress a safe local keyword. This scans only the bounded visible list.
     let mut duplicates = Vec::new();
+
     for (index, row) in rows.iter().enumerate() {
         let Choice::Completion(local) = &row.choice else {
             continue;
@@ -246,6 +263,7 @@ fn remove_shadowed_local_keywords(rows: &mut Vec<Row>) {
             duplicates.push(index);
         }
     }
+
     for index in duplicates.into_iter().rev() {
         rows.remove(index);
     }
@@ -267,18 +285,21 @@ fn score(lower: &str, initials: &str, query: &str, matching: &str) -> Option<u32
     if matching == "substring" {
         return None;
     }
+
     let mut chars = lower.chars();
     query
         .chars()
         .all(|q| chars.by_ref().any(|c| c == q))
         .then_some(3)
 }
+
 // Convert using the response's snapshot, then project through the edit journal.
 // Edits overlapping unrelated additional edits are rejected, never guessed.
 pub(super) fn rebase(value: &mut Value, source: &Source, buffer: &Buffer) -> anyhow::Result<()> {
     if source.revision == buffer.revision {
         return Ok(());
     }
+
     let changes = buffer
         .changes_since(source.revision)
         .ok_or_else(|| anyhow::anyhow!("Expired completion"))?;
@@ -295,8 +316,10 @@ fn rebase_changes(
         let original: lsp_types::Range = serde_json::from_value(range.clone())?;
         let mut start = lsp::offset(&source.text, original.start, source.encoding)?;
         let mut end = lsp::offset(&source.text, original.end, source.encoding)?;
+
         for change in changes {
             let delta = change.text.chars().count() as isize - change.range.len() as isize;
+
             // Typing inside the primary replacement grows or shrinks that range.
             if primary && change.range.start >= start && change.range.end <= end {
                 end = end.saturating_add_signed(delta);
@@ -310,13 +333,16 @@ fn rebase_changes(
                 );
             }
         }
+
         *range = serde_json::to_value(lsp::selection_range(
             &buffer.text,
             start..end,
             source.encoding,
         ))?;
+
         Ok(())
     };
+
     if let Some(edit) = value.get_mut("textEdit") {
         for key in ["range", "insert", "replace"] {
             if let Some(r) = edit.get_mut(key) {
@@ -324,11 +350,13 @@ fn rebase_changes(
             }
         }
     }
+
     if let Some(edits) = value["additionalTextEdits"].as_array_mut() {
         for edit in edits {
             transform(&mut edit["range"], false)?;
         }
     }
+
     Ok(())
 }
 
@@ -344,13 +372,16 @@ pub fn identity(row: &Row) -> Option<&str> {
 pub fn matching_ranges(label: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     let mut query = query.chars().flat_map(char::to_lowercase).peekable();
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+
     for (at, c) in label.char_indices() {
         let Some(&wanted) = query.peek() else {
             break;
         };
+
         if c.to_lowercase().any(|ch| ch == wanted) {
             query.next();
             let end = at + c.len_utf8();
+
             if let Some(last) = ranges.last_mut()
                 && last.end == at
             {
@@ -360,6 +391,7 @@ pub fn matching_ranges(label: &str, query: &str) -> Vec<std::ops::Range<usize>> 
             }
         }
     }
+
     if query.peek().is_some() {
         ranges.clear();
     }
@@ -378,6 +410,7 @@ fn primary_edit_range(
         Ok(serde_json::from_value(range.clone())?)
     } else {
         let start = prefix(&editor.buffer);
+
         // Matching may use a suffix of a long identifier. An inferred edit range
         // must cover the whole identifier or leave the document untouched.
         if editor.buffer.cursor - start == MAX_PREFIX_CHARS && start > 0 {
@@ -386,6 +419,7 @@ fn primary_edit_range(
                 "Completion prefix exceeds 256 characters"
             );
         }
+
         Ok(lsp::selection_range(
             &editor.buffer.text,
             start..editor.buffer.cursor,
@@ -434,9 +468,11 @@ pub(super) fn apply_completion(
     let range = lsp::selection_range(&editor.buffer.text, primary, encoding);
 
     let mut cursor = primary_start + insertion_cursor;
+
     for edit in &edits {
         let start = lsp::offset(&editor.buffer.text, edit.range.start, encoding)?;
         let end = lsp::offset(&editor.buffer.text, edit.range.end, encoding)?;
+
         if end <= primary_start {
             cursor = cursor.saturating_add_signed(
                 edit.new_text.chars().count() as isize - (end - start) as isize,
@@ -445,6 +481,7 @@ pub(super) fn apply_completion(
             anyhow::bail!("Additional completion edit overlaps the primary edit");
         }
     }
+
     edits.push(lsp_types::TextEdit {
         range,
         new_text: text,
@@ -465,6 +502,7 @@ pub(super) fn apply_completion(
         editor.buffer.begin_group();
     }
     editor.adopt_completion_pair();
+
     if let Some(groups) = snippet_groups {
         editor.snippet = Some(crate::snippet::Session::new(
             groups,
@@ -472,6 +510,7 @@ pub(super) fn apply_completion(
             &editor.buffer,
         ));
     }
+
     Ok(())
 }
 
@@ -480,6 +519,7 @@ mod tests {
     use super::*;
     use crate::editor::Mode;
     use serde_json::json;
+
     #[test]
     fn inferred_edit_accepts_256_scalars_and_rejects_a_truncated_identifier() {
         for length in [256, 257] {
@@ -487,6 +527,7 @@ mod tests {
             let mut editor = crate::editor::Editor::new(Default::default());
             editor.buffer.insert(&original);
             let result = apply_completion(&mut editor, json!({"label": "item"}), Encoding::Utf16);
+
             if length == 256 {
                 result.unwrap();
                 assert_eq!(editor.buffer.text, ":item");
@@ -556,6 +597,7 @@ mod tests {
     fn session_survives_typing_backspace_and_rebases_explicit_edits() {
         let (mut b, mut s) = session();
         let id = s.id;
+
         for ch in ["b", "c"] {
             b.insert(ch);
             assert!(s.compatible(1, &b));
@@ -564,10 +606,12 @@ mod tests {
             assert!(!rows.is_empty());
             assert_eq!(s.id, id);
         }
+
         let rows = s.rows(&b, "fuzzy");
         let Choice::Completion(v) = &rows[0].choice else {
             panic!()
         };
+
         assert_eq!(v["textEdit"]["range"]["end"]["character"], 3);
         b.backspace();
         assert!(s.compatible(1, &b));
@@ -628,17 +672,20 @@ mod tests {
                 b.insert("l");
                 b.backspace();
             }
+
             s.advance(&b);
             let source = s.sources.get_mut("mock").unwrap();
             source.rows = (0..count)
                 .map(|i| row(&format!("alphabet_{i:05}")))
                 .collect();
             let mut samples = Vec::new();
+
             for _ in 0..100 {
                 let at = std::time::Instant::now();
                 assert_eq!(s.rows(&b, "fuzzy").len(), 200);
                 samples.push(at.elapsed().as_nanos());
             }
+
             samples.sort();
             println!(
                 "completion filter {count} candidates / {edits} journal edits (100 individual samples): p50={}us p95={}us p99={}us",

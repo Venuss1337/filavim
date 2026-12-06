@@ -1,11 +1,13 @@
 //! Native LSP-style numbered snippet fields; no scripting or transformations.
 use anyhow::{Result, bail};
 use std::{collections::BTreeMap, ops::Range};
+
 pub struct Expansion {
     pub text: String,
     pub fields: Vec<Range<usize>>,
     pub groups: Vec<Vec<Range<usize>>>,
 }
+
 pub fn normalize(mut expansion: Expansion, newline: &str) -> Expansion {
     let convert = |s: &str| {
         s.replace("\r\n", "\n")
@@ -17,6 +19,7 @@ pub fn normalize(mut expansion: Expansion, newline: &str) -> Expansion {
         let prefix: String = expansion.text.chars().take(offset).collect();
         convert(&prefix).chars().count()
     };
+
     for group in &mut expansion.groups {
         for range in group {
             *range = normalized_offset(range.start)..normalized_offset(range.end);
@@ -31,35 +34,43 @@ pub fn normalize(mut expansion: Expansion, newline: &str) -> Expansion {
     expansion.text = convert(&expansion.text);
     expansion
 }
+
 #[derive(Clone)]
 enum Part {
     Text(String),
     Field(u32, Vec<Part>),
 }
+
 fn parse(chars: &[char], index: &mut usize, nested: bool, depth: usize) -> Result<Vec<Part>> {
     anyhow::ensure!(depth < 32, "Snippet nesting exceeds limit");
     let mut parts = Vec::new();
     let mut text = String::new();
+
     while *index < chars.len() {
         let ch = chars[*index];
         *index += 1;
+
         if ch == '}' && nested {
             if !text.is_empty() {
                 parts.push(Part::Text(text));
             }
             return Ok(parts);
         }
+
         if ch == '\\' {
             if let Some(ch) = chars.get(*index) {
                 text.push(*ch);
                 *index += 1;
             }
+
             continue;
         }
+
         if ch != '$' {
             text.push(ch);
             continue;
         }
+
         if !text.is_empty() {
             parts.push(Part::Text(std::mem::take(&mut text)));
         }
@@ -79,9 +90,11 @@ fn parse(chars: &[char], index: &mut usize, nested: bool, depth: usize) -> Resul
             {
                 bail!("Snippet variables and transformations are unsupported");
             }
+
             text.push('$');
             continue;
         }
+
         let number = chars[start..*index].iter().collect::<String>().parse()?;
         let default = if brace {
             match chars.get(*index) {
@@ -98,14 +111,18 @@ fn parse(chars: &[char], index: &mut usize, nested: bool, depth: usize) -> Resul
         } else {
             Vec::new()
         };
+
         parts.push(Part::Field(number, default));
     }
+
     anyhow::ensure!(!nested, "Unterminated snippet placeholder");
     if !text.is_empty() {
         parts.push(Part::Text(text));
     }
+
     Ok(parts)
 }
+
 pub fn expand(source: &str) -> Result<Expansion> {
     anyhow::ensure!(source.len() <= 1024 * 1024, "Snippet exceeds size limit");
     let parts = parse(&source.chars().collect::<Vec<_>>(), &mut 0, false, 0)?;
@@ -153,6 +170,7 @@ pub fn expand(source: &str) -> Result<Expansion> {
                 }
             }
         }
+
         Ok(())
     }
     let mut values = BTreeMap::new();
@@ -166,12 +184,14 @@ pub fn expand(source: &str) -> Result<Expansion> {
     let mut groups = groups.into_values().collect::<Vec<_>>();
     groups.push(final_stop);
     let fields = groups.iter().map(|g| g[0].clone()).collect();
+
     Ok(Expansion {
         text,
         fields,
         groups,
     })
 }
+
 /// One document's scalar placeholder ranges; text/history remain owned by Buffer.
 pub struct Session {
     groups: Vec<Vec<Range<usize>>>,
@@ -179,6 +199,7 @@ pub struct Session {
     revision: u64,
     selected: bool,
 }
+
 impl Session {
     pub fn new(
         groups: Vec<Vec<Range<usize>>>,
@@ -199,15 +220,18 @@ impl Session {
             selected: true,
         }
     }
+
     pub fn selection(&self, buffer: &crate::buffer::Buffer) -> Option<Range<usize>> {
         let range = self.groups.get(self.current)?.first()?;
         (self.selected && self.revision == buffer.revision && buffer.cursor == range.start)
             .then(|| range.clone())
     }
+
     fn advance(&mut self, buffer: &crate::buffer::Buffer) -> bool {
         let Some(changes) = buffer.changes_since(self.revision) else {
             return false;
         };
+
         for change in changes {
             for group in &mut self.groups {
                 for range in group {
@@ -222,9 +246,11 @@ impl Session {
                 }
             }
         }
+
         self.revision = buffer.revision;
         true
     }
+
     pub fn navigate(
         &mut self,
         buffer: &mut crate::buffer::Buffer,
@@ -233,6 +259,7 @@ impl Session {
         if !self.advance(buffer) {
             return None;
         }
+
         self.current = if backwards {
             self.current.saturating_sub(1)
         } else {
@@ -243,8 +270,10 @@ impl Session {
         self.selected = true;
         buffer.cursor = self.groups[self.current].first()?.start;
         buffer.snap_cursor();
+
         Some(self.current + 1 < self.groups.len())
     }
+
     pub fn replace(
         &mut self,
         buffer: &mut crate::buffer::Buffer,
@@ -254,6 +283,7 @@ impl Session {
         if !self.advance(buffer) {
             return false;
         }
+
         let Some(active) = self
             .groups
             .get(self.current)
@@ -265,6 +295,7 @@ impl Session {
         if range.start < active.start || range.end > active.end {
             return false;
         }
+
         let replacement = format!(
             "{}{}{}",
             buffer.text.slice(active.start..range.start),
@@ -275,15 +306,18 @@ impl Session {
         let length = replacement.chars().count();
         let mut edits = self.groups[self.current].clone();
         edits.sort_by_key(|r| r.start);
+
         for edit in edits.into_iter().rev() {
             let delta = length as isize - (edit.end - edit.start) as isize;
             buffer.replace(edit.clone(), &replacement);
+
             for (index, group) in self.groups.iter_mut().enumerate() {
                 group.retain_mut(|field| {
                     if index == self.current && *field == edit {
                         field.end = field.start + length;
                         return true;
                     }
+
                     if field.start >= edit.end {
                         field.start = field.start.saturating_add_signed(delta);
                         field.end = field.end.saturating_add_signed(delta);
@@ -294,6 +328,7 @@ impl Session {
                 });
             }
         }
+
         let removed_before = self.groups[..self.current]
             .iter()
             .filter(|g| g.is_empty())
@@ -307,6 +342,7 @@ impl Session {
         true
     }
 }
+
 pub fn defaults(language: &str) -> Vec<(&'static str, &'static str)> {
     match language {
         "rust" => vec![
@@ -334,6 +370,7 @@ pub fn defaults(language: &str) -> Vec<(&'static str, &'static str)> {
 mod tests {
     use super::*;
     use crate::buffer::Buffer;
+
     fn fixture(source: &str) -> (Buffer, Session) {
         let expansion = expand(source).unwrap();
         let mut buffer = Buffer::new(ropey::Rope::from_str(&expansion.text), None);
@@ -341,6 +378,7 @@ mod tests {
         let session = Session::new(expansion.groups, 0, &buffer);
         (buffer, session)
     }
+
     #[test]
     fn mirrored_unicode_fields_navigate_and_undo_together() {
         let (mut buffer, mut session) = fixture("${1:é} = $1; ${2:value}$0");
@@ -359,6 +397,7 @@ mod tests {
         buffer.redo();
         assert_eq!(buffer.text.to_string(), "名前 = 名前; value");
     }
+
     #[test]
     fn nested_defaults_final_stop_and_crlf_offsets() {
         let ex = normalize(expand("${1:outer ${2:é}}\n$0").unwrap(), "\r\n");
@@ -370,6 +409,7 @@ mod tests {
         assert_eq!(session.navigate(&mut buffer, false), Some(false));
         assert_eq!(buffer.cursor, 3);
     }
+
     #[test]
     fn surrounding_edits_rebase_and_intersecting_edits_cancel() {
         let (mut buffer, mut session) = fixture("before ${1:field} $0");

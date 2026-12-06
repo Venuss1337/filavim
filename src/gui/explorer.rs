@@ -5,6 +5,7 @@ use crate::{
     navigation::{self, ProjectIndex, TreeJob, TreeRow},
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+
 pub struct Explorer {
     pub root: PathBuf,
     pub visible: bool,
@@ -17,6 +18,7 @@ pub struct Explorer {
     indexer: Option<LatestWorker<(PathBuf, NavigationConfig), Arc<ProjectIndex>>>,
     projector: Option<LatestWorker<TreeJob, Vec<TreeRow>>>,
 }
+
 impl Explorer {
     pub fn new(root: PathBuf) -> Self {
         Self {
@@ -32,6 +34,7 @@ impl Explorer {
             projector: None,
         }
     }
+
     pub fn open(&mut self, root: PathBuf, config: NavigationConfig) {
         self.root = root.clone();
         self.index = None;
@@ -52,11 +55,13 @@ impl Explorer {
         });
         indexer.submit((root, config));
     }
+
     pub fn refresh(&mut self, config: NavigationConfig) {
         if let Some(indexer) = &self.indexer {
             indexer.submit((self.root.clone(), config));
         }
     }
+
     fn project(&mut self) {
         if let Some(index) = &self.index {
             self.projector
@@ -67,8 +72,10 @@ impl Explorer {
                 });
         }
     }
+
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+
         if let Some(index) = self.indexer.as_ref().and_then(|w| w.poll())
             && index.root == self.root
         {
@@ -76,16 +83,20 @@ impl Explorer {
             self.project();
             changed = true;
         }
+
         if let Some(rows) = self.projector.as_ref().and_then(|w| w.poll()) {
             self.rows = rows;
             self.selected = self.selected.min(self.rows.len().saturating_sub(1));
             changed = true;
         }
+
         changed
     }
+
     pub fn activate(&mut self, i: usize) -> Option<PathBuf> {
         self.selected = i;
         let row = self.rows.get(i)?;
+
         if row.entry.directory {
             let path = row.entry.relative.clone();
             if !self.expanded.remove(&path) {

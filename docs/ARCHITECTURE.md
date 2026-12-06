@@ -212,6 +212,15 @@ Syntax jobs/results carry document, revision and generation. Services validates 
 three, retains live-document state, and requests viewport projection of old spans
 while new parses run. Highlights use bytes; do not transform them as scalar ranges.
 
+### Ordered workspace edits
+
+| Maintenance question | Implementation |
+|---|---|
+| Which paths and text does the next change see? | [planning.rs](../src/lsp_workspace/planning.rs) captures the approval baseline once. Its `Simulation` moves the simulated filesystem, document snapshots and text-source mappings together. Edits within one protocol change use one snapshot. The next change sees the updated text. |
+| What makes an approved operation eligible to run? | [execution.rs](../src/lsp_workspace/execution.rs) rechecks every original observation before starting. For each step it checks immediate parent identities, acquires commit guards and verifies targets against simulated state and any baselines produced by earlier steps. [filesystem.rs](../src/lsp_workspace/filesystem.rs) implements component checks, identity comparisons, Windows sharing guards and platform-specific no-replace moves. |
+| What survives a failure or cancellation? | `Execution::retain_original` records a displaced original before rescanning its backup. `Execution::apply_step` records any irreversible part of a failed step alongside the completed prefix. A failed operation can therefore leave both a backup and an open buffer to recover. |
+| How does the editor use the result? | [lsp_workspace.rs](../src/lsp_workspace.rs) defines the ordered outcome and derives file notifications. [services/workspace.rs](../src/gui/services/workspace.rs) owns approval and replays displacements, renames and text edits into open documents before replying to the server. Text edits stay unsaved with one undo group per affected document. |
+
 ### Scheduling and shutdown
 
 `LatestWorker` replaces one pending job; `KeyedWorker` preserves independent keys

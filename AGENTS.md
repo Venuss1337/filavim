@@ -24,6 +24,7 @@ declarations to determine whether a source file is active in this frontend.
 - `src/gui/services.rs` orders editor updates and worker wakes. Its `services/` modules own server synchronization, request tracking, response decoding, document analysis and workspace approval. `src/gui/completion.rs` owns reusable typing sessions and edit rebasing.
 - `src/gui/toast.rs`, `toast_view.rs`: notification lifetimes and independent native
   overlay. Keep application notices separate from Editor's command-feedback channel.
+- `src/lsp_workspace.rs` defines ordered plans and outcomes. `src/lsp_workspace/` owns simulation, filesystem verification and resource commits on the worker.
 - `src/lsp.rs`, `lsp_catalog.rs`, `lsp_manager.rs`: transport, curated tools and installation.
 - `src/gui/viewport.rs`, `cursor*.rs`, `popup.rs`, `floating.rs`: coordinate mapping,
   cursor presentation, headless popup policy and native chrome.

@@ -62,7 +62,7 @@ impl Explorer {
         }
     }
 
-    fn project(&mut self) {
+    fn schedule_tree_projection(&mut self) {
         if let Some(index) = &self.index {
             self.projector
                 .get_or_insert_with(|| LatestWorker::new(navigation::tree))
@@ -80,7 +80,7 @@ impl Explorer {
             && index.root == self.root
         {
             self.index = Some(index);
-            self.project();
+            self.schedule_tree_projection();
             changed = true;
         }
 
@@ -102,7 +102,7 @@ impl Explorer {
             if !self.expanded.remove(&path) {
                 self.expanded.insert(path);
             }
-            self.project();
+            self.schedule_tree_projection();
             None
         } else {
             Some(row.entry.path.clone())

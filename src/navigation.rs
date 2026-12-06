@@ -210,7 +210,7 @@ pub fn rank(items: &[Item], query: &str, limit: usize, cancel: impl Fn() -> bool
     }
 
     // Stable input order resolves ties: MRU for recents/buffers, path order for files.
-    scores.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    scores.sort_unstable_by_key(|&(input_order, score)| (std::cmp::Reverse(score), input_order));
     scores.truncate(limit);
     scores
         .into_iter()
@@ -446,6 +446,7 @@ pub struct Preview {
     pub lines: Vec<String>,
     pub first_line: usize,
     pub focused_line: usize,
+    /// Zero-based row within the preview and UTF-8 byte range within that row.
     pub ranges: Vec<(usize, Range<usize>)>,
     pub message: String,
     pub textual: bool,

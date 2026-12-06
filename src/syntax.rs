@@ -56,6 +56,12 @@ struct Job {
     changes: Vec<crate::buffer::TextChange>,
 }
 
+struct ParsedDocument {
+    language: &'static str,
+    revision: u64,
+    tree: Tree,
+}
+
 struct Pending {
     jobs: VecDeque<Job>,
     desired: BTreeMap<u64, (u64, u64)>,
@@ -123,7 +129,7 @@ impl SyntaxService {
         let (tx, results) = mpsc::channel();
         thread::spawn(move || {
             let mut parser = Parser::new();
-            let mut previous: BTreeMap<u64, (&str, u64, Tree)> = BTreeMap::new();
+            let mut parsed_documents: BTreeMap<u64, ParsedDocument> = BTreeMap::new();
 
             loop {
                 let job = {
@@ -153,30 +159,31 @@ impl SyntaxService {
                         continue;
                     }
 
-                    let old = previous
-                        .get_mut(&job.document)
-                        .and_then(|(lang, revision, tree)| {
-                            if *lang != job.language {
+                    let incremental_tree =
+                        parsed_documents.get_mut(&job.document).and_then(|cached| {
+                            if cached.language != job.language {
                                 return None;
                             }
 
                             let edits: Vec<_> = job
                                 .changes
                                 .iter()
-                                .filter(|e| e.revision > *revision)
+                                .filter(|e| e.revision > cached.revision)
                                 .collect();
 
-                            if edits.first().is_none_or(|e| e.revision != *revision + 1)
+                            if edits
+                                .first()
+                                .is_none_or(|e| e.revision != cached.revision + 1)
                                 || edits.last().is_none_or(|e| e.revision != job.revision)
                             {
                                 return None;
                             }
 
                             for edit in edits {
-                                tree.edit(&edit.syntax);
+                                cached.tree.edit(&edit.syntax);
                             }
 
-                            Some(&*tree)
+                            Some(&cached.tree)
                         });
                     let mut progress = |_: &tree_sitter::ParseState| {
                         if obsolete() {
@@ -195,23 +202,32 @@ impl SyntaxService {
                             let (chunk, start, _, _) = job.text.chunk_at_byte(byte);
                             &chunk.as_bytes()[byte - start..]
                         },
-                        old,
+                        incremental_tree,
                         Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
                     );
 
                     if let Some(tree) = tree {
                         highlights = collect_cancellable(&tree, &obsolete);
-                        if previous.len() >= 16 && !previous.contains_key(&job.document) {
-                            previous.pop_first();
+                        if parsed_documents.len() >= 16
+                            && !parsed_documents.contains_key(&job.document)
+                        {
+                            parsed_documents.pop_first();
                         }
-                        previous.insert(job.document, (job.language, job.revision, tree));
+                        parsed_documents.insert(
+                            job.document,
+                            ParsedDocument {
+                                language: job.language,
+                                revision: job.revision,
+                                tree,
+                            },
+                        );
                     } else {
                         // A cancelled parse cannot be resumed with another document.
                         parser.reset();
-                        previous.remove(&job.document);
+                        parsed_documents.remove(&job.document);
                     }
                 } else {
-                    previous.remove(&job.document);
+                    parsed_documents.remove(&job.document);
                 }
 
                 if obsolete() {

@@ -1,7 +1,9 @@
 # Maintainability audit
 
-Audit base: `87d31a5`, Windows native checkout. The architecture guide is the
-contributor map. This checklist records changes and their verification boundaries.
+The original audit and measurements below compare `87d31a5` with the refactored
+Windows native checkout at `b298dff`. The PR branch replays the refactor on
+`7bf5bb3` and preserves that revision’s manager layout. See the
+[architecture guide](ARCHITECTURE.md) for the contributor map.
 
 | Area | Finding and change | Invariant to verify |
 | --- | --- | --- |

@@ -605,7 +605,8 @@ impl EditorView {
                     )
             })
             .collect::<Vec<_>>();
-        let details = self.manager_details(entries.get(self.manager_ui.selected).copied(), &prefs, cx);
+        let details =
+            self.manager_details(entries.get(self.manager_ui.selected).copied(), &prefs, cx);
         let filters = [
             ("All", Filter::All),
             ("Installed", Filter::Installed),

@@ -307,7 +307,7 @@ fn schedule_smoke(
             .await;
         let _ = cx.update(|cx| cx.quit());
     })
-                    .detach();
+    .detach();
 }
 
 /// Start the platform move loop only after a real drag, not a title-bar click.

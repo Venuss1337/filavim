@@ -49,8 +49,8 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
-/// Lexical key for document lookup and workspace preferences. Callers that need
-/// filesystem identity must resolve the path before constructing the key.
+/// Lexical key for document lookup and workspace preferences. For filesystem
+/// identity checks, use the handle-based metadata in the files module.
 pub fn path_key(path: &Path) -> String {
     let s = display_path(path).replace('\\', "/");
     if cfg!(windows) { s.to_lowercase() } else { s }

@@ -26,8 +26,16 @@ fn send(value: &str) {
     write!(out, "Content-Length: {}\r\n\r\n{value}", value.len()).unwrap();
     out.flush().unwrap();
 }
+#[allow(clippy::zombie_processes)] // The transport under test owns this fixture's orphan.
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.get(1).is_some_and(|a| a == "--owned-descendant") {
+        let mut connection = std::net::TcpStream::connect(&args[2]).unwrap();
+        std::fs::write(&args[3], b"ready").unwrap();
+        // The socket stays live until the process exits, or the test abandons it.
+        let _ = connection.read(&mut [0]);
+        return;
+    }
     if args.get(1).is_some_and(|a| a == "--terminal-output") {
         print!("\x1b[?1h\x1b[?2004h");
         for _ in 0..500 {
@@ -48,6 +56,7 @@ fn main() {
     let mut document_text = String::new();
     let mut completion_count = 0;
     let mut waiting_execute = 0;
+    let mut waiting_shutdown = None;
     loop {
         let mut size = 0;
         loop {
@@ -94,10 +103,44 @@ fn main() {
             ));
             waiting_execute = 0;
         }
+        if method.is_empty()
+            && request == 991
+            && let Some(id) = waiting_shutdown.take()
+        {
+            send(&format!(r#"{{"jsonrpc":"2.0","id":"{id}","result":null}}"#));
+        }
         match method {
             "initialize" => {
+                if let Some(address) = args.iter().find_map(|arg| arg.strip_prefix("--tree=")) {
+                    let ready = std::path::Path::new(&args[1]).with_extension("tree-ready");
+                    let _ = std::fs::remove_file(&ready);
+                    // This fixture deliberately leaves a descendant behind so
+                    // cleanup cannot pass by merely waiting for the server.
+                    let _descendant = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--owned-descendant", address])
+                        .arg(&ready)
+                        .spawn()
+                        .unwrap();
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !ready.exists() {
+                        assert!(
+                            std::time::Instant::now() < until,
+                            "Descendant never connected"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
                 if args.iter().any(|a| a == "--crash") {
                     return;
+                }
+                if args.iter().any(|a| a == "--no-initialize-reply") {
+                    continue;
+                }
+                if args.iter().any(|a| a == "--reject-initialize") {
+                    send(
+                        r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"fixture refused initialization"}}"#,
+                    );
+                    continue;
                 }
                 if args.iter().any(|a| a == "--malformed") {
                     print!("Content-Length: 4\r\n\r\nnope");
@@ -311,9 +354,15 @@ fn main() {
                 if args.iter().any(|a| a == "--slow-shutdown") {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
-                send(&format!(
-                    r#"{{"jsonrpc":"2.0","id":{request},"result":null}}"#
-                ));
+                let id = field(&message, "id");
+                if args.iter().any(|a| a == "--shutdown-config") {
+                    waiting_shutdown = Some(id.to_owned());
+                    send(
+                        r#"{"jsonrpc":"2.0","id":991,"method":"workspace/configuration","params":{"items":[{"section":"fixture"}]}}"#,
+                    );
+                    continue;
+                }
+                send(&format!(r#"{{"jsonrpc":"2.0","id":"{id}","result":null}}"#));
             }
             "exit" => return,
             "initialized"

@@ -503,6 +503,17 @@ impl Services {
     }
 
     pub(super) fn publish_completion(&mut self, docs: &Documents) {
+        if self.panel.as_ref().is_some_and(|panel| {
+            self.accept_when_ready == Some((panel.request, panel.selected))
+                && panel.document == docs.id()
+                && panel.revision == docs.editor.buffer.revision
+                && panel.cursor == docs.editor.buffer.cursor
+                && panel.mode == docs.editor.mode
+        }) {
+            // A refresh may replace even an identically labeled candidate.
+            // Hold the row the user accepted until its resolve returns.
+            return;
+        }
         if self.completion.is_some()
             && self
                 .panel
@@ -686,12 +697,26 @@ impl Services {
                 formatting
             }
             Kind::WorkspaceSymbols => json!({"query": ""}),
-            Kind::Actions => json!({
-                "textDocument": {"uri": uri},
-                "position": position,
-                "range": {"start": position, "end": position},
-                "context": {"diagnostics": []}
-            }),
+            Kind::Actions => {
+                let selection = e.selection().unwrap_or(e.buffer.cursor..e.buffer.cursor);
+                let range = lsp::selection_range(&e.buffer.text, selection, server.encoding);
+                let position_key = |p: lsp_types::Position| (p.line, p.character);
+                let diagnostics: Vec<_> = self
+                    .current_diagnostics(docs.id(), e.buffer.revision)
+                    .filter(|report| report.server == key)
+                    .flat_map(|report| report.items)
+                    .filter(|item| {
+                        position_key(item.range.start) <= position_key(range.end)
+                            && position_key(range.start) <= position_key(item.range.end)
+                    })
+                    .filter_map(|item| item.protocol.as_deref())
+                    .collect();
+                json!({
+                    "textDocument": {"uri": uri},
+                    "range": range,
+                    "context": {"diagnostics": diagnostics, "triggerKind": 1}
+                })
+            }
             Kind::ActionResolve | Kind::Execute => json!({}),
             _ => json!({"textDocument": {"uri": uri}, "position": position}),
         };
@@ -768,6 +793,10 @@ impl Services {
                     self.pending.last_completion = Some(p.decision("provider error"));
                 }
                 self.pending.by_id.remove(&id);
+                if p.kind == Kind::Resolve && self.accept_when_ready == Some((p.parent, p.selected))
+                {
+                    self.accept_when_ready = None;
+                }
                 // Typing while a request is pending is coalesced. If that
                 // older request fails, dispatch the newer state once rather
                 // than silently losing the input that was coalesced into it.
@@ -832,8 +861,20 @@ impl Services {
                 incomplete: false,
                 query: String::new(),
             };
-            if completion::rebase(v, &source, &docs.editor.buffer).is_err() {
+            // The server can fill in additional edits and documentation. The
+            // already-rebased primary edit belongs to the selected candidate.
+            v.as_object_mut()
+                .unwrap()
+                .retain(|key, _| key == "additionalTextEdits");
+            if let Err(error) = completion::rebase(v, &source, &docs.editor.buffer) {
                 self.pending.by_id.remove(&p.id);
+                if self.accept_when_ready == Some((p.parent, p.selected)) {
+                    self.accept_when_ready = None;
+                    self.message = Some(format!(
+                        "Completion resolve edit cannot be applied: {error}"
+                    ));
+                    return true;
+                }
                 return false;
             }
         }
@@ -850,18 +891,10 @@ impl Services {
             if let (Choice::Completion(original), Choice::Completion(update)) =
                 (&row.choice, &mut resolved.choice)
             {
-                if update["kind"].is_null() {
-                    resolved.label = row.label.clone();
-                }
+                resolved.label = row.label.clone();
                 let mut merged = original.clone();
-
-                if let (Some(base), Some(updates)) = (merged.as_object_mut(), update.as_object()) {
-                    base.extend(
-                        updates
-                            .iter()
-                            .filter(|(k, _)| !k.starts_with("filavim"))
-                            .map(|(k, v)| (k.clone(), v.clone())),
-                    );
+                if let Some(edits) = update.get_mut("additionalTextEdits") {
+                    merged["additionalTextEdits"] = edits.take();
                 }
 
                 merged["filavimResolved"] = Value::Bool(true);
@@ -874,6 +907,9 @@ impl Services {
             }
             true
         } else {
+            if self.accept_when_ready == Some((p.parent, p.selected)) {
+                self.accept_when_ready = None;
+            }
             self.preparation.retire(rows);
             false
         }
@@ -982,8 +1018,16 @@ impl Services {
             return;
         };
 
+        let candidate = panel
+            .rows
+            .get(panel.selected)
+            .and_then(completion::identity);
         if self.pending.by_id.values().any(|p| {
-            p.kind == Kind::Resolve && p.parent == panel.request && p.selected == panel.selected
+            p.kind == Kind::Resolve
+                && p.parent == panel.request
+                && p.selected == panel.selected
+                && p.candidate.as_deref() == candidate
+                && p.matches_editor(docs)
         }) {
             return;
         }
@@ -1013,7 +1057,7 @@ impl Services {
             panel.selected,
             self.runtimes.active[&server].encoding,
         );
-        let candidate = completion::identity(&panel.rows[panel.selected]).map(str::to_owned);
+        let candidate = candidate.map(str::to_owned);
         let source = self
             .completion
             .as_ref()
@@ -1226,22 +1270,23 @@ impl Services {
             Choice::Action(mut value) => {
                 let server = panel.server?;
 
-                if value["edit"].is_null()
-                    && value["command"].is_null()
-                    && value["filavimResolved"] != true
-                {
+                if value["edit"].is_null() && value["filavimResolved"] != true {
                     if self.runtimes.active.get(&server).is_some_and(|s| {
                         s.capabilities["codeActionProvider"]["resolveProvider"] == true
-                    }) {
+                    }) && (value["command"].is_null() || !value["data"].is_null())
+                    {
+                        // A command-backed action can still need its edit
+                        // filled in first, as with TypeScript's Fix All.
                         value["filavimServer"] = Value::String(server);
                         self.request(docs, Kind::ActionResolve, Some(value));
-                    } else {
+                        return None;
+                    }
+                    if value["command"].is_null() {
                         self.message = Some(
                             "Server returned an action with no supported edit or command".into(),
                         );
+                        return None;
                     }
-
-                    return None;
                 }
 
                 let command = if value["command"].is_string() {

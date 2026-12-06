@@ -1684,6 +1684,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "image",
+ "libc",
  "lsp-types",
  "nucleo",
  "proptest",

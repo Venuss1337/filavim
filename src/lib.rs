@@ -19,6 +19,7 @@ pub mod key;
 pub mod lsp;
 pub mod lsp_catalog;
 pub mod lsp_manager;
+mod lsp_process;
 pub mod navigation;
 pub mod pairs;
 pub mod palette;

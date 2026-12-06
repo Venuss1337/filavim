@@ -12,6 +12,8 @@ use filavim::{
 };
 use ropey::Rope;
 use std::{
+    io::{ErrorKind, Read},
+    net::{TcpListener, TcpStream},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -33,6 +35,103 @@ fn add(docs: &mut Documents, path: &Path) {
         true,
     )
     .unwrap();
+}
+
+fn descendant_listener() -> TcpListener {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    listener
+}
+
+fn connected_descendant(listener: &TcpListener) -> TcpStream {
+    let mut connection = None;
+    until(|| match listener.accept() {
+        Ok((socket, _)) => {
+            connection = Some(socket);
+            true
+        }
+        Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+        Err(error) => panic!("Fixture accept failed: {error}"),
+    });
+    let connection = connection.unwrap();
+    connection.set_nonblocking(false).unwrap();
+    connection
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    connection
+}
+
+fn assert_descendant_terminated(mut connection: TcpStream) {
+    match connection.read(&mut [0]) {
+        Ok(0) => {}
+        Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+        result => panic!("Descendant still holds its socket: {result:?}"),
+    }
+}
+
+#[test]
+fn transport_releases_inherited_pipes_and_descendants_after_server_exit() {
+    use filavim::lsp::{Client, Event, ServerConfig};
+    use std::sync::atomic::Ordering;
+
+    let temp = support::tempdir();
+    let executable = support::mock_executable(temp.path());
+    for (mode, expected_error) in [
+        ("--shutdown-config", None),
+        (
+            "--reject-initialize",
+            Some("fixture refused initialization"),
+        ),
+        ("--no-initialize-reply", Some("initialization timed out")),
+        ("--crash", Some("process exited")),
+    ] {
+        let listener = descendant_listener();
+        let log = temp.path().join(format!("{mode}.log"));
+        let client = Client::start(
+            ServerConfig {
+                command: executable.to_string_lossy().into_owned(),
+                args: vec![
+                    log.to_string_lossy().into_owned(),
+                    format!("--tree={}", listener.local_addr().unwrap()),
+                    mode.into(),
+                ],
+                ..Default::default()
+            },
+            temp.path().to_owned(),
+            Duration::from_secs(2),
+        );
+        let descendant = connected_descendant(&listener);
+        if expected_error.is_none() {
+            until(|| {
+                client
+                    .events
+                    .try_iter()
+                    .any(|event| matches!(event, Event::Ready { .. }))
+            });
+            client.shutdown();
+        }
+        until(|| client.stopped.load(Ordering::Acquire));
+        let errors = client
+            .events
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Stopped(error) => Some(error),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if let Some(expected) = expected_error {
+            assert!(
+                errors.iter().any(|error| error.contains(expected)),
+                "{mode}: {errors:?}"
+            );
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+            let log = std::fs::read_to_string(log).unwrap();
+            assert!(log.contains("\"method\":\"shutdown\""));
+            assert!(log.contains("\"method\":\"exit\""));
+        }
+        assert_descendant_terminated(descendant);
+    }
 }
 #[test]
 fn empty_editor_does_not_probe_tools_or_create_manager_state() {
@@ -160,6 +259,7 @@ fn workspace_trust_gates_configured_processes_and_revocation_stops_them() {
     let root = temp.path();
     let executable = support::mock_executable(root);
     let log = root.join("trust.log");
+    let listener = descendant_listener();
     let mut config = Config {
         syntax: false,
         ..Config::default()
@@ -167,7 +267,10 @@ fn workspace_trust_gates_configured_processes_and_revocation_stops_them() {
     config.lsp.servers = vec![filavim::lsp::ServerConfig {
         name: "trust-fixture".into(),
         command: executable.to_string_lossy().into_owned(),
-        args: vec![log.to_string_lossy().into_owned()],
+        args: vec![
+            log.to_string_lossy().into_owned(),
+            format!("--tree={}", listener.local_addr().unwrap()),
+        ],
         languages: vec!["python".into()],
         ..Default::default()
     }];
@@ -194,16 +297,68 @@ fn workspace_trust_gates_configured_processes_and_revocation_stops_them() {
             .any(|s| s.state == "Running")
     });
     assert!(log.is_file());
+    let descendant = connected_descendant(&listener);
+    services.control("trust-fixture", true, true);
+    services.update(&docs);
+    assert_descendant_terminated(descendant);
+    until(|| {
+        services.poll(&mut docs);
+        services
+            .runtime("trust-fixture")
+            .iter()
+            .any(|server| server.state == "Running")
+    });
+    let descendant = connected_descendant(&listener);
+    services.control("trust-fixture", false, false);
+    services.update(&docs);
+    assert!(services.runtime("trust-fixture").is_empty());
+    assert_descendant_terminated(descendant);
+    services.control("trust-fixture", true, false);
+    services.update(&docs);
+    until(|| {
+        services.poll(&mut docs);
+        services
+            .runtime("trust-fixture")
+            .iter()
+            .any(|server| server.state == "Running")
+    });
+    let descendant = connected_descendant(&listener);
     assert!(services.manager.submit(Operation::TrustWorkspace(false)));
     until(|| {
         services.poll(&mut docs);
         !services.manager.busy && services.runtime("trust-fixture").is_empty()
     });
     assert!(!services.manager.snapshot.trusted);
+    assert_descendant_terminated(descendant);
     let state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(data.join("state.json")).unwrap()).unwrap();
     assert_eq!(state["trusted_workspaces"], serde_json::json!({}));
+
+    assert!(services.manager.submit(Operation::TrustWorkspace(true)));
+    until(|| {
+        services.poll(&mut docs);
+        services
+            .runtime("trust-fixture")
+            .iter()
+            .any(|server| server.state == "Running")
+    });
+    let descendant = connected_descendant(&listener);
+    let other_project = support::tempdir();
+    services.restart();
+    services.root = other_project.path().to_owned();
+    services.update(&docs);
+    assert_descendant_terminated(descendant);
+    until(|| {
+        services.poll(&mut docs);
+        services.manager.has_snapshot && !services.manager.busy
+    });
+    assert!(!services.manager.snapshot.trusted);
+    assert!(services.runtime("trust-fixture").is_empty());
     services.shutdown();
+    until(|| {
+        services.poll(&mut docs);
+        services.stopped()
+    });
 }
 
 #[test]

@@ -7,9 +7,14 @@
 #[path = "lsp_install.rs"]
 mod managed;
 
+#[cfg(test)]
+#[path = "lsp_manager/acceptance.rs"]
+mod acceptance;
+
 use crate::{
     lsp::ServerConfig,
     lsp_catalog::{self, Entry, Method},
+    lsp_process::OwnedProcess,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -68,6 +73,8 @@ pub struct Store {
     pub global: Preferences,
     pub workspaces: BTreeMap<String, Preferences>,
     pub trusted_workspaces: BTreeMap<String, [u64; 2]>,
+    /// Published in the same commit as the package launch paths that use it.
+    pub managed_node: Option<PathBuf>,
 }
 
 impl Store {
@@ -140,6 +147,47 @@ pub struct Snapshot {
     pub missing: BTreeSet<String>,
     pub trusted: bool,
     pub trusted_paths: BTreeSet<String>,
+    pub(crate) authorization: Option<WorkspaceAuthorization>,
+    pub(crate) operation_notice: Option<String>,
+    pub managed_node_missing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceAuthorization {
+    data: PathBuf,
+    workspace: PathBuf,
+    canonical: PathBuf,
+    identity: [u64; 2],
+}
+
+impl WorkspaceAuthorization {
+    /// Resolution is advisory. Recheck persisted consent and directory
+    /// identities on the worker just before executing a project tool.
+    pub(crate) fn check(&self, root: &Path, document: Option<&Path>) -> Result<()> {
+        let current = self.workspace.canonicalize()?;
+        let key = crate::paths::path_key(&self.canonical);
+        ensure!(
+            crate::paths::path_key(&current) == key
+                && crate::lsp::workspace::directory_identity(&current)? == Some(self.identity)
+                && load(&self.data)?.trusted_workspaces.get(&key) == Some(&self.identity),
+            "Workspace trust changed; refresh language tools"
+        );
+        ensure!(
+            crate::lsp::workspace::relative_path(&root.canonicalize()?, &current).is_some(),
+            "Language server root is outside the trusted workspace"
+        );
+        if let Some(document) = document {
+            ensure!(
+                crate::lsp::workspace::relative_path(
+                    &crate::files::resolve_path(document)?,
+                    &current
+                )
+                .is_some(),
+                "Document is outside the trusted workspace"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,7 +215,7 @@ pub enum Operation {
 
 enum Event {
     Progress(String),
-    Complete(PathBuf, Box<Result<Snapshot, String>>),
+    Complete(u64, Box<Result<Snapshot, String>>),
 }
 
 pub struct Manager {
@@ -182,6 +230,7 @@ pub struct Manager {
     pub error: Option<String>,
 
     workspace: PathBuf,
+    workspace_generation: u64,
     paths: BTreeSet<PathBuf>,
     refresh_needed: bool,
     closed: bool,
@@ -226,6 +275,7 @@ impl Manager {
         Self {
             data,
             workspace,
+            workspace_generation: 0,
             snapshot: Snapshot::default(),
             paths: BTreeSet::new(),
             loaded: false,
@@ -245,11 +295,13 @@ impl Manager {
     pub fn set_workspace(&mut self, workspace: &Path) {
         if self.workspace != workspace {
             self.workspace = workspace.into();
+            self.workspace_generation += 1;
             self.loaded = false;
             self.has_snapshot = false;
             self.snapshot.resolved.clear();
             self.snapshot.missing.clear();
             self.snapshot.trusted = false;
+            self.snapshot.authorization = None;
             self.snapshot.trusted_paths.clear();
             self.refresh_needed = true;
         }
@@ -282,6 +334,8 @@ impl Manager {
             Operation::Install(id) => format!("Installing / updating {id}"),
             Operation::Rollback(id) => format!("Validating previous {id} installation"),
             Operation::Remove(id) => format!("Removing managed {id}"),
+            Operation::RepairRuntime => "Preparing replacement managed Node".into(),
+            Operation::Cleanup => "Checking managed generations and process leases".into(),
             _ => "Resolving tools and settings".into(),
         };
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -292,14 +346,20 @@ impl Manager {
             self.tx.clone(),
             self.cancel.clone(),
         );
+        let generation = self.workspace_generation;
         std::thread::spawn(move || {
+            let last_progress = std::cell::RefCell::new(String::new());
             let report = |s: &str| {
-                let _ = tx.try_send(Event::Progress(s.into()));
-                crate::background::wake();
+                if last_progress.borrow().as_str() != s
+                    && tx.try_send(Event::Progress(s.into())).is_ok()
+                {
+                    s.clone_into(&mut last_progress.borrow_mut());
+                    crate::background::wake();
+                }
             };
             let result = execute(&data, &workspace, &paths, operation, &cancel, &report)
                 .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Event::Complete(workspace, Box::new(result)));
+            let _ = tx.send(Event::Complete(generation, Box::new(result)));
             crate::background::wake();
         });
         true
@@ -307,6 +367,10 @@ impl Manager {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+    }
+
+    pub fn cancelling(&self) -> bool {
+        self.busy && self.cancel.load(Ordering::Acquire)
     }
 
     pub fn shutdown(&mut self) {
@@ -323,11 +387,11 @@ impl Manager {
 
             match event {
                 Event::Progress(s) => self.progress = s,
-                Event::Complete(workspace, result) => {
+                Event::Complete(generation, result) => {
                     self.busy = false;
                     self.loaded = true;
                     self.progress.clear();
-                    if workspace != self.workspace {
+                    if generation != self.workspace_generation {
                         self.refresh_needed = true;
                         continue;
                     }
@@ -343,9 +407,9 @@ impl Manager {
             }
         }
 
-        if self.refresh_needed && !self.busy && !self.closed {
-            self.submit(Operation::Refresh);
-        }
+        // The service consumes completion before observe schedules a refresh
+        // for changed documents. Submitting here would replace the completed
+        // operation before the manager can report its outcome.
         changed
     }
 
@@ -369,12 +433,18 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 }
 
 fn load(data: &Path) -> Result<Store> {
-    match std::fs::read(data.join("state.json")) {
+    let mut store: Store = match std::fs::read(data.join("state.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .context("Invalid LSP state.json; repair or move it before managing tools"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
         Err(e) => Err(e.into()),
+    }?;
+    if store.managed_node.is_none()
+        && let Ok(legacy) = std::fs::read(data.join("runtimes/node/current.json"))
+    {
+        store.managed_node = serde_json::from_slice(&legacy).ok();
     }
+    Ok(store)
 }
 
 fn save(data: &Path, store: &Store) -> Result<()> {
@@ -418,51 +488,48 @@ fn run_with_tick(
     check(cancel)?;
     let out = tempfile::tempfile()?;
     let err = tempfile::tempfile()?;
-    crate::setup::hide_window(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(out.try_clone()?))
-        .stderr(Stdio::from(err.try_clone()?))
-        .spawn()
-        .context("Cannot start tool")?;
+        .stderr(Stdio::from(err.try_clone()?));
+    let child = OwnedProcess::spawn(&mut cmd).context("Cannot start owned tool")?;
+    // Drop the command's copies of the output handles before reading the logs.
+    drop(cmd);
     let started = Instant::now();
     let mut last_tick = Instant::now();
-    let status = loop {
+    let result = loop {
         if last_tick.elapsed() >= Duration::from_millis(250) {
             tick();
             last_tick = Instant::now();
         }
 
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        const MAX_OUTPUT_BYTES: u64 = 8 * 1024 * 1024;
         let stop_reason = if cancel.load(Ordering::Acquire) {
             Some("Tool operation cancelled")
         } else if started.elapsed() > Duration::from_secs(seconds) {
             Some("Tool process timed out")
-        } else if out.metadata()?.len() > MAX_OUTPUT_BYTES
-            || err.metadata()?.len() > MAX_OUTPUT_BYTES
+        } else if out.metadata()?.len() > MAX_TOOL_OUTPUT || err.metadata()?.len() > MAX_TOOL_OUTPUT
         {
             Some("Tool process exceeded the output limit")
         } else {
             None
         };
         if let Some(reason) = stop_reason {
-            #[cfg(windows)]
-            {
-                let mut kill = Command::new("taskkill.exe");
-                kill.args(["/PID", &child.id().to_string(), "/T", "/F"]);
-                crate::setup::hide_window(&mut kill);
-                let _ = kill.stdout(Stdio::null()).stderr(Stdio::null()).status();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("{reason}; active installation unchanged");
+            break Some(reason);
+        }
+        if child.exited()? {
+            break None;
         }
 
         std::thread::sleep(Duration::from_millis(25));
     };
+    let status = child.finish().context("Tool process cleanup failed")?;
+    if let Some(reason) = result {
+        bail!("{reason}; active installation unchanged");
+    }
+    // A short-lived process can finish writing after the final live sample.
+    ensure!(
+        out.metadata()?.len() <= MAX_TOOL_OUTPUT && err.metadata()?.len() <= MAX_TOOL_OUTPUT,
+        "Tool process exceeded the output limit; active installation unchanged"
+    );
     use std::io::{Seek, SeekFrom};
     let read = |mut f: std::fs::File| -> Result<String> {
         f.seek(SeekFrom::Start(0))?;
@@ -475,6 +542,8 @@ fn run_with_tick(
 
     Ok(if out.trim().is_empty() { err } else { out })
 }
+
+const MAX_TOOL_OUTPUT: u64 = 8 * 1024 * 1024;
 
 fn npm() -> Result<(PathBuf, PathBuf)> {
     let node = tool("node")?;
@@ -736,99 +805,6 @@ fn verify_owned_generation(data: &Path, id: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install_rust_analyzer(
-    release: &Value,
-    staging: &Path,
-    cancel: &AtomicBool,
-    report: &impl Fn(&str),
-) -> Result<()> {
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => "x86_64",
-        "aarch64" => "aarch64",
-        _ => bail!("rust-analyzer downloads support x86_64/aarch64 only"),
-    };
-    let target = match std::env::consts::OS {
-        "windows" => "pc-windows-msvc.zip",
-        "macos" => "apple-darwin.gz",
-        "linux" => "unknown-linux-gnu.gz",
-        _ => bail!("Unsupported rust-analyzer platform"),
-    };
-    let name = format!("rust-analyzer-{arch}-{target}");
-    let asset = release["assets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|v| v["name"] == name))
-        .context("Release has no executable for this OS/architecture")?;
-    let url = asset["browser_download_url"]
-        .as_str()
-        .context("Missing download URL")?;
-    ensure!(
-        url.starts_with("https://github.com/rust-lang/rust-analyzer/releases/download/"),
-        "Unexpected release download host/path"
-    );
-    let digest = asset["digest"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("sha256:"))
-        .context("No publisher asset SHA-256 available; refusing unverified executable")?;
-    ensure!(
-        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid SHA-256 digest"
-    );
-    let archive = staging.join("download");
-    report("Downloading official executable and verifying SHA-256");
-    managed::download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    let mut downloaded_file = std::fs::File::open(&archive)?;
-    let mut chunk = [0; 65536];
-
-    loop {
-        check(cancel)?;
-        let bytes_read = downloaded_file.read(&mut chunk)?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        hash.update(&chunk[..bytes_read]);
-    }
-
-    ensure!(
-        format!("{:x}", hash.finalize()).eq_ignore_ascii_case(digest),
-        "Download SHA-256 mismatch"
-    );
-    let output = staging.join(if cfg!(windows) {
-        "rust-analyzer.exe"
-    } else {
-        "rust-analyzer"
-    });
-
-    if cfg!(windows) {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)?;
-        let mut member = zip.by_name("rust-analyzer.exe")?;
-        ensure!(
-            member.size() <= 256 * 1024 * 1024,
-            "Uncompressed executable exceeds limit"
-        );
-        std::io::copy(&mut member, &mut std::fs::File::create(&output)?)?;
-    } else {
-        let mut gzip = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?)
-            .take(256 * 1024 * 1024 + 1);
-        let size = std::io::copy(&mut gzip, &mut std::fs::File::create(&output)?)?;
-        ensure!(
-            size <= 256 * 1024 * 1024,
-            "Uncompressed executable exceeds limit"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    std::fs::remove_file(archive)?;
-
-    Ok(())
-}
-
 fn install(
     data: &Path,
     entry: &Entry,
@@ -851,9 +827,17 @@ fn install(
         .tempdir_in(&parent)?;
     std::fs::write(staging.path().join(".filavim-owned"), entry.id)?;
 
+    let mut staged_node = None;
+    let mut new_node = None;
     match entry.method {
         Method::Npm(package) => {
-            let (node, cli) = managed::node(data, cancel, report)?;
+            let managed::NodeRuntime {
+                node,
+                cli,
+                staging: runtime,
+            } = managed::node(data, store, cancel, report)?;
+            new_node = runtime.as_ref().map(|_| node.clone());
+            staged_node = runtime;
             std::fs::write(
                 staging.path().join(".filavim-node.json"),
                 serde_json::to_vec(&node)?,
@@ -917,8 +901,12 @@ fn install(
                     "--registry=https://registry.npmjs.org",
                 ]);
             managed::isolate_npm(&mut install, staging.path())?;
+            let started = Instant::now();
             run_with_tick(install, cancel, 240, || {
-                report("Installing integrity-verified locked packages")
+                report(&format!(
+                    "Installing integrity-verified locked packages · {} s elapsed",
+                    started.elapsed().as_secs()
+                ))
             })?;
         }
         Method::Python(package) => {
@@ -971,7 +959,9 @@ fn install(
             })?;
         }
         Method::GithubClang => managed::install_clang(&release, staging.path(), cancel, report)?,
-        Method::GithubRust => install_rust_analyzer(&release, staging.path(), cancel, report)?,
+        Method::GithubRust => {
+            managed::install_rust_analyzer(&release, staging.path(), cancel, report)?
+        }
     }
 
     check(cancel)?;
@@ -1000,40 +990,28 @@ fn install(
     report("Checking LSP initialize / shutdown in an empty temporary workspace");
     probe(entry, &launch, cancel)?;
     check(cancel)?;
-    let directory = staging.keep();
-    let old = store.installed.insert(
+    let mut updated = store.clone();
+    let old = updated.installed.insert(
         entry.id.into(),
         Installation {
-            directory: directory.clone(),
+            directory: staging.path().to_owned(),
             version,
             launch,
             source: entry.source.into(),
         },
     );
-    let previous = old
-        .as_ref()
-        .and_then(|old| store.previous.insert(entry.id.into(), old.clone()));
-
-    if let Err(e) = save(data, store) {
-        let _ = std::fs::remove_dir_all(&directory);
-
-        if let Some(old) = old {
-            store.installed.insert(entry.id.into(), old);
-
-            if let Some(previous) = previous {
-                store.previous.insert(entry.id.into(), previous);
-            } else {
-                store.previous.remove(entry.id);
-            }
-        } else {
-            store.installed.remove(entry.id);
-        }
-
-        return Err(e);
+    if let Some(old) = old {
+        updated.previous.insert(entry.id.into(), old);
     }
-
-    // An old generation can still be used by a process. Keep it until explicit
-    // uninstall rather than deleting files from beneath a running server.
+    if let Some(node) = new_node {
+        updated.managed_node = Some(node);
+    }
+    save(data, &updated)?;
+    let _ = staging.keep();
+    if let Some(runtime) = staged_node {
+        let _ = runtime.keep();
+    }
+    *store = updated;
     Ok(())
 }
 
@@ -1044,8 +1022,10 @@ fn resolve(
     store: &Store,
     prefs: &Preferences,
     cancel: &AtomicBool,
+    authorization: &WorkspaceAuthorization,
 ) -> Status {
     let result = (|| -> Result<(Launch, String, LaunchOrigin)> {
+        authorization.check(root, None)?;
         ensure!(
             entry.supports_host(),
             "Unsupported OS/architecture for this catalog entry"
@@ -1223,24 +1203,44 @@ fn scan(
     cancel: &AtomicBool,
 ) -> Result<Snapshot> {
     let prefs = store.preferences(workspace);
-    let canonical_workspace = workspace.canonicalize().ok();
-    let trusted = canonical_workspace.as_ref().is_some_and(|root| {
-        let key = crate::paths::path_key(root);
-        store.trusted_workspaces.get(&key).is_some_and(|expected| {
-            crate::lsp::workspace::directory_identity(root)
-                .is_ok_and(|identity| identity == Some(*expected))
-        })
+    let authorization = workspace.canonicalize().ok().and_then(|canonical| {
+        let identity = *store
+            .trusted_workspaces
+            .get(&crate::paths::path_key(&canonical))?;
+        let authorization = WorkspaceAuthorization {
+            data: data.to_owned(),
+            workspace: workspace.to_owned(),
+            canonical,
+            identity,
+        };
+        authorization.check(workspace, None).ok()?;
+        Some(authorization)
     });
+    let trusted = authorization.is_some();
+    let managed_node_missing = store
+        .managed_node
+        .as_ref()
+        .is_some_and(|node| !node.is_file());
     let mut snapshot = Snapshot {
         store: store.clone(),
         trusted,
+        authorization: authorization.clone(),
+        managed_node_missing,
         ..Snapshot::default()
     };
 
     for entry in lsp_catalog::CATALOG {
         check(cancel)?;
-        let mut status = if trusted {
-            resolve(entry, workspace, data, &store, &prefs, cancel)
+        let mut status = if let Some(authorization) = &authorization {
+            resolve(
+                entry,
+                workspace,
+                data,
+                &store,
+                &prefs,
+                cancel,
+                authorization,
+            )
         } else {
             untrusted_status(entry, data, &store)
         };
@@ -1272,11 +1272,11 @@ fn scan(
         snapshot.statuses.insert(entry.id.into(), status);
     }
 
-    let Some(workspace_root) = canonical_workspace.filter(|_| trusted) else {
+    let Some(authorization) = authorization else {
         return Ok(snapshot);
     };
 
-    let workspace_root = PathBuf::from(crate::paths::display_path(&workspace_root));
+    let workspace_root = PathBuf::from(crate::paths::display_path(&authorization.canonical));
 
     for path in paths {
         let Ok(canonical_path) = crate::files::resolve_path(path) else {
@@ -1307,7 +1307,7 @@ fn scan(
             let status = if crate::paths::path_key(&root) == crate::paths::path_key(workspace) {
                 snapshot.statuses[entry.id].clone()
             } else {
-                resolve(entry, &root, data, &store, &prefs, cancel)
+                resolve(entry, &root, data, &store, &prefs, cancel, &authorization)
             };
 
             if snapshot
@@ -1347,6 +1347,23 @@ fn scan(
         }
     }
 
+    if authorization.check(workspace, None).is_err() {
+        let mut untrusted = Snapshot {
+            store,
+            managed_node_missing,
+            ..Snapshot::default()
+        };
+        for entry in lsp_catalog::CATALOG {
+            let mut status = untrusted_status(entry, data, &untrusted.store);
+            status.available = untrusted
+                .store
+                .latest
+                .get(entry.id)
+                .map(|v| v.version.clone());
+            untrusted.statuses.insert(entry.id.into(), status);
+        }
+        return Ok(untrusted);
+    }
     Ok(snapshot)
 }
 
@@ -1370,9 +1387,7 @@ fn untrusted_status(entry: &Entry, data: &Path, store: &Store) -> Status {
 fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&str)) -> Result<()> {
     let mut retained = BTreeSet::new();
 
-    if let Ok(pointer) = std::fs::read(data.join("runtimes/node/current.json"))
-        && let Ok(node) = serde_json::from_slice::<PathBuf>(&pointer)
-    {
+    if let Some(node) = &store.managed_node {
         for parent in node.ancestors() {
             if parent
                 .file_name()
@@ -1494,6 +1509,10 @@ pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<G
                 .open(generation_lease_path(&directory)?)?;
             file.try_lock_shared()
                 .context("Managed generation is being removed; refresh language tools")?;
+            ensure!(
+                directory.join(".filavim-owned").is_file(),
+                "Managed generation was removed; refresh language tools"
+            );
 
             Ok(GenerationLease(file))
         })
@@ -1512,6 +1531,58 @@ fn generation_lease_path(directory: &Path) -> Result<PathBuf> {
         .join(format!(".{name}.lease")))
 }
 
+fn repair_runtime(
+    data: &Path,
+    store: &mut Store,
+    replacement: managed::NodeRuntime,
+    cancel: &AtomicBool,
+    report: &impl Fn(&str),
+    validate: impl Fn(&Entry, &Launch, &AtomicBool) -> Result<()>,
+) -> Result<()> {
+    let runtime_root = data.join("runtimes/node");
+    let mut updated = store.clone();
+    for (id, installation) in updated
+        .installed
+        .iter_mut()
+        .chain(updated.previous.iter_mut())
+    {
+        check(cancel)?;
+        // Match the receipted path, even if the old runtime executable is gone.
+        // A system Node or a native executable from an npm package stays intact.
+        if !installation.launch.command.ancestors().any(|parent| {
+            parent
+                .parent()
+                .is_some_and(|p| crate::paths::path_key(p) == crate::paths::path_key(&runtime_root))
+                && parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("generation-"))
+        }) {
+            continue;
+        }
+        let entry = lsp_catalog::entry(id).context("Unknown managed Node dependent")?;
+        ensure!(
+            matches!(entry.method, Method::Npm(_)),
+            "Unexpected managed Node dependent {id}"
+        );
+        verify_owned_generation(data, id, &installation.directory)?;
+        installation.launch.command = replacement.node.clone();
+        report(&format!(
+            "Validating {id} {} with replacement Node",
+            installation.version
+        ));
+        validate(entry, &installation.launch, cancel)?;
+    }
+
+    check(cancel)?;
+    updated.managed_node = Some(replacement.node);
+    save(data, &updated)?;
+    if let Some(staging) = replacement.staging {
+        let _ = staging.keep();
+    }
+    *store = updated;
+    Ok(())
+}
+
 fn execute(
     data: &Path,
     workspace: &Path,
@@ -1521,6 +1592,10 @@ fn execute(
     report: &impl Fn(&str),
 ) -> Result<Snapshot> {
     let updates = matches!(operation, Operation::CheckUpdates);
+    let receipt_mutation = !matches!(
+        operation,
+        Operation::Refresh | Operation::CheckUpdates | Operation::Cleanup
+    );
     let _manager_lock = if !matches!(operation, Operation::Refresh) {
         std::fs::create_dir_all(data)?;
         let file = std::fs::OpenOptions::new()
@@ -1541,45 +1616,13 @@ fn execute(
     };
 
     let mut store = load(data)?;
+    let mut operation_notice = None;
 
     match operation {
         Operation::RepairRuntime => {
-            let old_pointer = std::fs::read(data.join("runtimes/node/current.json")).ok();
-            let (node, _) = managed::download_node(data, cancel, report)?;
-            let result = (|| -> Result<()> {
-                for (id, installation) in
-                    store.installed.iter_mut().chain(store.previous.iter_mut())
-                {
-                    if !matches!(
-                        lsp_catalog::entry(id).context("Unknown receipt")?.method,
-                        Method::Npm(_)
-                    ) {
-                        continue;
-                    }
-
-                    verify_owned_generation(data, id, &installation.directory)?;
-                    installation.launch.command = node.clone();
-                    probe(
-                        lsp_catalog::entry(id).unwrap(),
-                        &installation.launch,
-                        cancel,
-                    )?;
-                }
-
-                check(cancel)?;
-                save(data, &store)
-            })();
-
-            if let Err(error) = result {
-                if let Some(pointer) = old_pointer {
-                    crate::files::save(
-                        &data.join("runtimes/node/current.json"),
-                        &ropey::Rope::from_str(std::str::from_utf8(&pointer)?),
-                    )?;
-                }
-
-                return Err(error).context("Runtime repair failed; server receipts preserved");
-            }
+            let replacement = managed::download_node(data, cancel, report)?;
+            repair_runtime(data, &mut store, replacement, cancel, report, probe)
+                .context("Runtime repair failed; existing receipts preserved")?;
         }
         Operation::Cleanup => cleanup(data, &store, cancel, report)?,
         Operation::TrustWorkspace(trusted) => {
@@ -1636,7 +1679,11 @@ fn execute(
             store.installed.remove(&id);
             store.previous.remove(&id);
             save(data, &store)?;
-            cleanup(data, &store, cancel, report)?;
+            if let Err(error) = cleanup(data, &store, cancel, report) {
+                operation_notice = Some(format!(
+                    "Installation removed. Cleanup did not finish: {error:#}"
+                ));
+            }
         }
         Operation::Configure {
             workspace: local,
@@ -1696,7 +1743,12 @@ fn execute(
         _ => {}
     }
 
-    let mut snapshot = scan(data, workspace, paths, store, cancel)?;
+    // A receipt write is the commit point. Cancellation after it must not
+    // report that the mutation failed or leave the manager showing old receipts.
+    let committed = AtomicBool::new(false);
+    let scan_cancel = if receipt_mutation { &committed } else { cancel };
+    let mut snapshot = scan(data, workspace, paths, store, scan_cancel)?;
+    snapshot.operation_notice = operation_notice;
 
     if updates {
         for e in lsp_catalog::CATALOG {
@@ -1725,6 +1777,7 @@ fn execute(
     }
 
     if updates {
+        check(cancel)?;
         save(data, &snapshot.store)?;
     }
 
@@ -1732,6 +1785,7 @@ fn execute(
 }
 
 fn probe(entry: &Entry, launch: &Launch, cancel: &AtomicBool) -> Result<()> {
+    check(cancel)?;
     let root = tempfile::tempdir()?;
     let client = crate::lsp::Client::start(
         ServerConfig {
@@ -1785,17 +1839,375 @@ fn probe(entry: &Entry, launch: &Launch, cancel: &AtomicBool) -> Result<()> {
 
     client.shutdown();
     let stop = Instant::now();
-    while !client.stopped.load(Ordering::Acquire) && stop.elapsed() < Duration::from_secs(2) {
+    while !client.stopped.load(Ordering::Acquire) && stop.elapsed() < Duration::from_secs(5) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    result
+    ensure!(
+        client.stopped.load(Ordering::Acquire),
+        "Installed server shutdown could not be confirmed"
+    );
+    result?;
+    while let Ok(event) = client.events.try_recv() {
+        if let crate::lsp::Event::Stopped(error) = event {
+            bail!(
+                "Installed server failed shutdown: {error}\n{}",
+                client.stderr()
+            );
+        }
+    }
+    check(cancel)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use serde_json::json;
+    use super::{acceptance::real_editor_completion, *};
 
+    #[test]
+    #[allow(clippy::zombie_processes)] // The process-tree owner under test terminates the orphan.
+    fn owned_installer_child() {
+        let Ok(mode) = std::env::var("FILAVIM_INSTALLER_CHILD_MODE") else {
+            return;
+        };
+        let address = std::env::var("FILAVIM_INSTALLER_CHILD_ADDRESS").unwrap();
+        let ready = std::env::var_os("FILAVIM_INSTALLER_CHILD_READY").unwrap();
+        if mode == "descendant" {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            std::fs::write(ready, b"ready").unwrap();
+            let _ = socket.read(&mut [0]);
+            return;
+        }
+
+        // The installer owns the test subtree. Its leader deliberately does
+        // not wait so a passing test must observe the descendant terminate.
+        let _descendant = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "lsp_manager::tests::owned_installer_child",
+                "--nocapture",
+            ])
+            .env("FILAVIM_INSTALLER_CHILD_MODE", "descendant")
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !Path::new(&ready).exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match mode.as_str() {
+            "success" => {}
+            "output" => std::io::stdout()
+                .write_all(&vec![b'x'; MAX_TOOL_OUTPUT as usize + 1])
+                .unwrap(),
+            // The test runner supplies cancellation or the deadline.
+            _ => std::thread::sleep(Duration::from_secs(20)),
+        }
+    }
+
+    #[test]
+    fn installer_releases_descendants_after_success_cancel_timeout_and_excess_output() {
+        let temp = tempfile::tempdir().unwrap();
+        for (mode, expected) in [
+            ("success", None),
+            ("cancel", Some("cancelled")),
+            ("timeout", Some("timed out")),
+            ("output", Some("output limit")),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let ready = temp.path().join(mode);
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "lsp_manager::tests::owned_installer_child",
+                "--nocapture",
+            ])
+            .env("FILAVIM_INSTALLER_CHILD_MODE", mode)
+            .env("FILAVIM_INSTALLER_CHILD_ADDRESS", address)
+            .env("FILAVIM_INSTALLER_CHILD_READY", &ready);
+            let cancel = AtomicBool::new(false);
+            let seconds = if mode == "timeout" { 2 } else { 6 };
+            let result = run_with_tick(cmd, &cancel, seconds, || {
+                if mode == "cancel" && ready.exists() {
+                    cancel.store(true, Ordering::Release);
+                }
+            });
+            let (mut socket, _) = listener
+                .accept()
+                .expect("descendant established a connection");
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut message = [0];
+            assert!(ready.is_file(), "{mode}: descendant did not become ready");
+            match socket.read(&mut message) {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                result => panic!("{mode}: descendant still holds its socket: {result:?}"),
+            }
+            if let Some(expected) = expected {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(expected), "{mode}: {error}");
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn node_repair_publishes_all_managed_dependents_together() {
+        let temporary = tempfile::tempdir().unwrap();
+        let data = temporary.path();
+        let runtimes = data.join("runtimes/node");
+        let old = runtimes.join("generation-old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(".filavim-owned"), "node").unwrap();
+        let old_node = old.join("node");
+        std::fs::write(&old_node, "").unwrap();
+        let installation = |id: &str, version: &str, runtime: &Path| {
+            let directory = data
+                .join("packages")
+                .join(id)
+                .join(format!("generation-{version}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(".filavim-owned"), id).unwrap();
+            let entrypoint = directory.join("server.js");
+            std::fs::write(&entrypoint, "").unwrap();
+            Installation {
+                directory,
+                version: version.into(),
+                source: "fixture".into(),
+                launch: Launch {
+                    command: runtime.into(),
+                    args: vec![entrypoint.to_string_lossy().into_owned()],
+                },
+            }
+        };
+        let system_node = data.join("external/node");
+        let mut store = Store::default();
+        std::fs::write(
+            runtimes.join("current.json"),
+            serde_json::to_vec(&old_node).unwrap(),
+        )
+        .unwrap();
+        store
+            .installed
+            .insert("pyright".into(), installation("pyright", "2", &old_node));
+        store
+            .previous
+            .insert("pyright".into(), installation("pyright", "1", &old_node));
+        store.installed.insert(
+            "json-language-server".into(),
+            installation("json-language-server", "3", &system_node),
+        );
+        save(data, &store).unwrap();
+        store = load(data).unwrap();
+        assert_eq!(store.managed_node.as_ref(), Some(&old_node));
+        let before = std::fs::read(data.join("state.json")).unwrap();
+        let lease = generation_leases(&old_node, &[]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let staged = || {
+            let staging = tempfile::Builder::new()
+                .prefix("generation-")
+                .tempdir_in(&runtimes)
+                .unwrap();
+            std::fs::write(staging.path().join(".filavim-owned"), "node").unwrap();
+            let node = staging.path().join("node");
+            std::fs::write(&node, "").unwrap();
+            managed::NodeRuntime {
+                node,
+                cli: staging.path().join("npm-cli.js"),
+                staging: Some(staging),
+            }
+        };
+
+        for cancel_during_probe in [false, true] {
+            let replacement = staged();
+            let directory = replacement.node.parent().unwrap().to_owned();
+            let probes = std::cell::Cell::new(0);
+            let result = repair_runtime(
+                data,
+                &mut store,
+                replacement,
+                &cancel,
+                &|_| {},
+                |entry, _, cancel| {
+                    assert_eq!(entry.id, "pyright");
+                    probes.set(probes.get() + 1);
+                    if probes.get() == 2 {
+                        if cancel_during_probe {
+                            cancel.store(true, Ordering::Release);
+                        } else {
+                            bail!("rollback probe refused startup");
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(probes.get(), 2);
+            assert_eq!(std::fs::read(data.join("state.json")).unwrap(), before);
+            assert_eq!(store.installed["pyright"].launch.command, old_node);
+            assert_eq!(store.previous["pyright"].launch.command, old_node);
+            assert!(!directory.exists());
+            cancel.store(false, Ordering::Release);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            let locked_receipt = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(data.join("state.json"))
+                .unwrap();
+            let replacement = staged();
+            let path = replacement.node.clone();
+            let error = repair_runtime(
+                data,
+                &mut store,
+                replacement,
+                &cancel,
+                &|_| {},
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("Cannot atomically save"));
+            assert_eq!(std::fs::read(data.join("state.json")).unwrap(), before);
+            assert!(!path.exists());
+            drop(locked_receipt);
+        }
+
+        let replacement = staged();
+        let new_node = replacement.node.clone();
+        repair_runtime(
+            data,
+            &mut store,
+            replacement,
+            &cancel,
+            &|_| {},
+            |entry, launch, _| {
+                assert_eq!(entry.id, "pyright");
+                assert_eq!(launch.command, new_node);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let published = load(data).unwrap();
+        assert_eq!(published.managed_node.as_ref(), Some(&new_node));
+        assert_eq!(published.installed["pyright"].launch.command, new_node);
+        assert_eq!(published.previous["pyright"].launch.command, new_node);
+        assert_eq!(
+            published.installed["json-language-server"].launch.command,
+            system_node
+        );
+        cleanup(data, &published, &cancel, &|_| {}).unwrap();
+        assert!(old.exists());
+        drop(lease);
+        cleanup(data, &published, &cancel, &|_| {}).unwrap();
+        assert!(!old.exists());
+        assert!(new_node.is_file());
+    }
+
+    #[test]
+    fn delayed_workspace_authorization_rechecks_consent_directory_and_document() {
+        let temporary = tempfile::tempdir().unwrap();
+        let data = temporary.path().join("tools");
+        let workspace = temporary.path().join("project");
+        let nested = workspace.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let document = nested.join("main.py");
+        let outside = temporary.path().join("outside.py");
+        std::fs::write(&document, "").unwrap();
+        std::fs::write(&outside, "").unwrap();
+        let change = |trusted| {
+            execute(
+                &data,
+                &workspace,
+                &BTreeSet::new(),
+                Operation::TrustWorkspace(trusted),
+                &AtomicBool::new(false),
+                &|_| {},
+            )
+            .unwrap()
+        };
+
+        let approved = change(true).authorization.unwrap();
+        approved.check(&nested, Some(&document)).unwrap();
+        assert!(approved.check(&nested, Some(&outside)).is_err());
+        change(false);
+        assert!(approved.check(&nested, Some(&document)).is_err());
+        let approved = change(true).authorization.unwrap();
+        std::fs::rename(&workspace, temporary.path().join("old-project")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&document, "").unwrap();
+        assert!(approved.check(&nested, Some(&document)).is_err());
+    }
+
+    #[test]
+    fn manager_mutations_reject_a_concurrent_owner_without_touching_receipts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let data = temporary.path();
+        save(data, &Store::default()).unwrap();
+        let receipt = std::fs::read(data.join("state.json")).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(data.join("manager.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let cleanup = || {
+            execute(
+                data,
+                data,
+                &BTreeSet::new(),
+                Operation::Cleanup,
+                &AtomicBool::new(false),
+                &|_| {},
+            )
+        };
+        assert!(
+            cleanup()
+                .unwrap_err()
+                .to_string()
+                .contains("Another Filavim instance")
+        );
+        assert_eq!(std::fs::read(data.join("state.json")).unwrap(), receipt);
+        drop(lock);
+        cleanup().unwrap();
+    }
+
+    #[test]
+    fn pending_refresh_preserves_the_completed_manager_operation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let workspace = temporary.path().join("project");
+        let mut manager = Manager::at(temporary.path().join("tools"), workspace.clone());
+        manager.operation = Some(Operation::Cleanup);
+        manager.busy = true;
+        let paths = BTreeSet::from([workspace.join("document.py")]);
+        manager.observe(paths.clone());
+        manager
+            .tx
+            .send(Event::Complete(0, Box::new(Ok(Snapshot::default()))))
+            .unwrap();
+        assert!(manager.poll());
+        assert!(!manager.busy);
+        assert!(matches!(manager.operation, Some(Operation::Cleanup)));
+
+        manager.observe(paths);
+        assert!(manager.busy);
+        assert!(matches!(manager.operation, Some(Operation::Refresh)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.busy {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            manager.poll();
+        }
+    }
     #[test]
     #[ignore = "downloads real JSON server and Node runtime in an isolated directory"]
     fn real_runtime_repair_preserves_server_and_rollback_receipts() {
@@ -1906,439 +2318,6 @@ mod tests {
         cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
         assert!(!leased.exists());
         assert!(active.exists());
-    }
-
-    fn real_editor_navigation(
-        services: &mut crate::gui::services::Services,
-        docs: &mut crate::gui::documents::Documents,
-        id: &str,
-        capabilities: &Value,
-    ) {
-        use crate::gui::services::Kind;
-        let source = match id {
-            "rust-analyzer" => {
-                "fn greet(value:i32)->i32{value+1}\nfn main(){let _result=greet(1);}\n"
-            }
-            "clangd" => "int greet(int value){return value+1;}\nint main(){return greet(1);}\n",
-            "typescript-language-server" => {
-                "function greet(value:number){return value+1;}\nconst result=greet(1);\n"
-            }
-            "pyright" => "def greet(value: int) -> int:\n    return value+1\nresult=greet(1)\n",
-            "json-language-server" => "{\"$schema\":\"./schema.json\",\"property\":\"name\"}\n",
-            _ => return,
-        };
-        let path = docs.editor.buffer.path.clone().unwrap();
-        let disk = std::fs::read(&path).unwrap();
-        docs.editor.snippet = None;
-        docs.editor.set_mode(crate::editor::Mode::Normal);
-        let end = docs.editor.buffer.text.len_chars();
-        docs.editor.buffer.replace(0..end, source);
-        let symbol = if id == "json-language-server" {
-            "property"
-        } else {
-            "greet"
-        };
-
-        let symbol_at = source.rfind(symbol).unwrap();
-
-        for (capability, kind, position, params) in [
-            ("hoverProvider", Kind::Hover, symbol_at + 1, None),
-            (
-                "signatureHelpProvider",
-                Kind::Signature,
-                symbol_at + symbol.len() + 1,
-                None,
-            ),
-            ("referencesProvider", Kind::References, symbol_at + 1, None),
-            (
-                "documentSymbolProvider",
-                Kind::DocumentSymbols,
-                symbol_at + 1,
-                None,
-            ),
-            (
-                "workspaceSymbolProvider",
-                Kind::WorkspaceSymbols,
-                symbol_at + 1,
-                Some(json!({"query":symbol})),
-            ),
-            (
-                "renameProvider",
-                Kind::Rename,
-                symbol_at + 1,
-                Some(json!({"newName":"welcome"})),
-            ),
-            ("documentFormattingProvider", Kind::Formatting, 0, None),
-        ] {
-            if capabilities[capability].is_null() || capabilities[capability] == false {
-                continue;
-            }
-
-            services.dismiss();
-            docs.editor.buffer.cursor = position;
-            services.update(docs);
-            let deadline = Instant::now() + Duration::from_secs(8);
-            let mut next_request = Instant::now();
-            let verified = loop {
-                services.poll(docs);
-
-                if services.panel.as_ref().is_some_and(|p| {
-                    p.kind == kind
-                        && p.rows
-                            .iter()
-                            .any(|row| !row.label.is_empty() && row.label != "No information")
-                }) {
-                    break true;
-                }
-
-                let now = Instant::now();
-                if now >= deadline {
-                    break false;
-                }
-                if now >= next_request {
-                    services.request(docs, kind, params.clone());
-                    next_request = now + Duration::from_millis(500);
-                }
-
-                std::thread::sleep(Duration::from_millis(15));
-            };
-
-            if !verified {
-                eprintln!(
-                    "REAL EXTENDED {id} {}: advertised, no usable result for this fixture ({:?})",
-                    kind.method(),
-                    services.message
-                );
-                continue;
-            }
-
-            if matches!(kind, Kind::Rename | Kind::Formatting) {
-                let revision = docs.editor.buffer.revision;
-                services.accept(docs);
-                let deadline = Instant::now() + Duration::from_secs(8);
-                while services.workspace_active() && Instant::now() < deadline {
-                    services.poll(docs);
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-
-                assert!(
-                    !services.workspace_active(),
-                    "{id}: {} edit did not settle",
-                    kind.method()
-                );
-
-                if docs.editor.buffer.revision == revision {
-                    eprintln!(
-                        "REAL EXTENDED {id} {}: no buffer change ({:?})",
-                        kind.method(),
-                        services.message
-                    );
-                    continue;
-                }
-
-                if kind == Kind::Rename {
-                    assert_eq!(
-                        docs.editor.buffer.text.to_string(),
-                        source.replace("greet", "welcome")
-                    );
-                }
-
-                assert_eq!(std::fs::read(&path).unwrap(), disk);
-                docs.editor.buffer.undo();
-                assert_eq!(docs.editor.buffer.text.to_string(), source);
-            }
-
-            eprintln!("REAL EXTENDED {id} {}: verified", kind.method());
-        }
-    }
-
-    fn real_editor_completion(
-        data: &Path,
-        workspace: &Path,
-        id: &str,
-        file: &str,
-        text: &str,
-        expected: &str,
-    ) {
-        use crate::gui::{
-            documents::Documents,
-            model::Model,
-            services::{Kind, Services},
-        };
-
-        if !lsp_catalog::entry(id).unwrap().recommended {
-            execute(
-                data,
-                workspace,
-                &BTreeSet::new(),
-                Operation::Configure {
-                    workspace: false,
-                    change: Change::Select(id.into()),
-                },
-                &AtomicBool::new(false),
-                &|_| {},
-            )
-            .unwrap();
-        }
-
-        let path = workspace.join(file);
-        std::fs::write(&path, text).unwrap();
-        let mut docs = Documents::new(
-            Model::new(crate::config::Config {
-                syntax: false,
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        docs.add(
-            crate::buffer::Buffer::new(ropey::Rope::from_str(text), Some(path)),
-            true,
-        )
-        .unwrap();
-        docs.editor.set_mode(crate::editor::Mode::Insert);
-        docs.editor.buffer.cursor = text.chars().count();
-        let mut services = Services::new(workspace.into());
-        services.manager = Manager::at(data.into(), workspace.into());
-        execute(
-            data,
-            workspace,
-            &BTreeSet::new(),
-            Operation::TrustWorkspace(true),
-            &AtomicBool::new(false),
-            &|_| {},
-        )
-        .unwrap();
-        let started = Instant::now();
-        let mut request = Instant::now() - Duration::from_secs(2);
-
-        loop {
-            services.poll(&mut docs);
-            services.update(&docs);
-
-            if services.panel.as_ref().is_some_and(|p| {
-                p.kind == Kind::Completion && p.rows.iter().any(|r| r.label.starts_with(expected))
-            }) {
-                break;
-            }
-
-            assert!(
-                started.elapsed() < Duration::from_secs(35),
-                "{id} did not return {expected} completion: {:?}",
-                services.runtime(id)
-            );
-
-            if services.runtime(id).iter().any(|s| s.state == "Running")
-                && request.elapsed() > Duration::from_millis(500)
-            {
-                services.request(&docs, Kind::Completion, None);
-                request = Instant::now();
-            }
-
-            std::thread::sleep(Duration::from_millis(20));
-        }
-
-        eprintln!(
-            "REAL EDITOR {id}: received expected {expected} completion through Services/popup preparation"
-        );
-        // A real server list must remain usable after another typed character,
-        // including its original LSP replacement range and any resolve response.
-        let session = services.panel.as_ref().unwrap().request;
-        let prefix = crate::gui::completion::prefix(&docs.editor.buffer);
-        let query = docs
-            .editor
-            .buffer
-            .text
-            .slice(prefix..docs.editor.buffer.cursor)
-            .to_string();
-
-        if let Some(c) = expected.chars().nth(query.chars().count()) {
-            docs.editor.type_character(c);
-            services.update(&docs);
-            services.automatic_completion(&docs);
-            assert_eq!(services.panel.as_ref().unwrap().request, session);
-        }
-
-        let panel = services.panel.as_mut().unwrap();
-        panel.selected = panel
-            .rows
-            .iter()
-            .position(|r| r.label.starts_with(expected))
-            .unwrap();
-        let before_acceptance = docs.editor.buffer.revision;
-        services.accept(&mut docs);
-        let accept_started = Instant::now();
-
-        while docs.editor.buffer.revision == before_acceptance {
-            services.poll(&mut docs);
-            assert!(
-                accept_started.elapsed() < Duration::from_secs(10),
-                "{id} completion acceptance failed: {:?}",
-                services.message
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        assert!(!docs.editor.buffer.text.to_string().contains("${"));
-        eprintln!(
-            "REAL EDITOR {id}: retained session through typing and accepted rebased completion"
-        );
-
-        if [
-            "rust-analyzer",
-            "clangd",
-            "typescript-language-server",
-            "pyright",
-            "json-language-server",
-        ]
-        .contains(&id)
-        {
-            docs.editor.snippet = None;
-            let content = docs.editor.buffer.text.to_string();
-            docs.editor.buffer.cursor =
-                content[..content.rfind(expected).unwrap()].chars().count() + 1;
-            services.update(&docs);
-            let started = Instant::now();
-
-            while services
-                .current_diagnostics(docs.id(), docs.editor.buffer.revision)
-                .next()
-                .is_none()
-            {
-                services.poll(&mut docs);
-                assert!(
-                    started.elapsed() < Duration::from_secs(20),
-                    "{id}: no revision-current diagnostics received"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-
-            eprintln!("REAL EDITOR {id}: received revision-current diagnostics");
-
-            if services.runtime(id).iter().any(|r| {
-                r.capabilities["definitionProvider"] == true
-                    || r.capabilities["definitionProvider"].is_object()
-            }) {
-                services.request(&docs, Kind::Definition, None);
-                let started = Instant::now();
-                let mut requested = Instant::now();
-
-                loop {
-                    services.poll(&mut docs);
-                    if requested.elapsed() > Duration::from_millis(500) {
-                        services.request(&docs, Kind::Definition, None);
-                        requested = Instant::now();
-                    }
-
-                    if services
-                        .message
-                        .as_ref()
-                        .is_some_and(|m| m.contains("-32801"))
-                    {
-                        services.message = None;
-                        services.request(&docs, Kind::Definition, None);
-                    }
-
-                    if services
-                        .panel
-                        .as_ref()
-                        .is_some_and(|p| p.kind == Kind::Definition && !p.rows.is_empty())
-                    {
-                        break;
-                    }
-
-                    assert!(
-                        started.elapsed() < Duration::from_secs(20),
-                        "{id}: no definition location: {:?}",
-                        services.message
-                    );
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-
-                eprintln!("REAL EDITOR {id}: definition navigation returned a location");
-            } else {
-                eprintln!("REAL EDITOR {id}: definition unsupported");
-            }
-
-            let runtime = services.runtime(id);
-            let caps = &runtime
-                .iter()
-                .find(|server| server.state == "Running")
-                .unwrap()
-                .capabilities;
-
-            for capability in [
-                "hoverProvider",
-                "signatureHelpProvider",
-                "referencesProvider",
-                "documentSymbolProvider",
-                "workspaceSymbolProvider",
-                "documentFormattingProvider",
-                "renameProvider",
-                "codeActionProvider",
-            ] {
-                let advertised = !caps[capability].is_null() && caps[capability] != false;
-                eprintln!(
-                    "REAL CAPABILITY {id} {capability}: {}",
-                    if advertised {
-                        "advertised, behavior not exercised"
-                    } else {
-                        "unsupported"
-                    }
-                );
-            }
-
-            real_editor_navigation(&mut services, &mut docs, id, caps);
-            services.control(id, false, false);
-            services.update(&docs);
-            assert!(services.runtime(id).is_empty());
-            services.control(id, true, false);
-            let restart_started = Instant::now();
-
-            while !services
-                .runtime(id)
-                .iter()
-                .any(|server| server.state == "Running")
-            {
-                services.poll(&mut docs);
-                services.update(&docs);
-                assert!(
-                    restart_started.elapsed() < Duration::from_secs(20),
-                    "{id}: did not restart"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-
-            eprintln!("REAL EDITOR {id}: stopped and restarted");
-        }
-
-        if id == "basedpyright" {
-            let start = Instant::now();
-
-            while !services
-                .diagnostic_reports()
-                .any(|report| report.server.starts_with("ruff@") && !report.items.is_empty())
-            {
-                services.poll(&mut docs);
-                services.update(&docs);
-                assert!(
-                    start.elapsed() < Duration::from_secs(20),
-                    "Ruff did not publish diagnostics: {:?}",
-                    services.runtime("ruff")
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-
-            eprintln!("REAL EDITOR Ruff: nonempty diagnostics alongside basedpyright");
-        }
-
-        services.shutdown();
-        let stopped = Instant::now();
-
-        while !services.stopped() {
-            services.poll(&mut docs);
-            assert!(stopped.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     #[test]
@@ -2737,73 +2716,5 @@ mod tests {
         assert!(worker.join().unwrap().is_err());
         release_tx.send(()).unwrap();
         server.join().unwrap();
-    }
-
-    #[test]
-    #[ignore = "opt-in official downloads and real five-server completion acceptance"]
-    fn required_catalog_install_and_completion_acceptance() {
-        let temporary = tempfile::tempdir().unwrap();
-        let data = temporary.path().join("tools");
-        let workspace = temporary.path().join("project");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(workspace.join("Cargo.toml"), "[package]\nname=\"acceptance\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[[bin]]\nname=\"acceptance\"\npath=\"main.rs\"\n").unwrap();
-        std::fs::write(
-            workspace.join("tsconfig.json"),
-            "{\"compilerOptions\":{\"strict\":true}}",
-        )
-        .unwrap();
-        std::fs::write(
-            workspace.join("schema.json"),
-            r#"{"type":"object","properties":{"property":{"type":"string","description":"Name shown in the fixture"}}}"#,
-        )
-        .unwrap();
-
-        for (id, file, text, expected) in [
-            (
-                "rust-analyzer",
-                "main.rs",
-                "struct Widget { field: u32 }\nfn main() { let w = Widget { field: 1 }; w.fi",
-                "field",
-            ),
-            (
-                "clangd",
-                "main.cpp",
-                "struct Widget { int field; }; int main() { Widget w; w.fi",
-                "field",
-            ),
-            (
-                "typescript-language-server",
-                "main.ts",
-                "const widget = { property: 1 };\nwidget.pro",
-                "property",
-            ),
-            (
-                "pyright",
-                "main.py",
-                "class Thing:\n    def upper(self) -> str:\n        return 'hi'\ntext = Thing()\ntext.upp",
-                "upper",
-            ),
-            (
-                "json-language-server",
-                "test.json",
-                "{\"$schema\":\"./schema.json\",\"pro",
-                "property",
-            ),
-        ] {
-            let result = execute(
-                &data,
-                &workspace,
-                &BTreeSet::new(),
-                Operation::Install(id.into()),
-                &AtomicBool::new(false),
-                &|message| eprintln!("{id}: {message}"),
-            );
-            let snapshot = result.unwrap_or_else(|error| panic!("{id} install failed: {error:#}"));
-            eprintln!(
-                "REAL VERSION {id}: {}",
-                snapshot.store.installed[id].version
-            );
-            real_editor_completion(&data, &workspace, id, file, text, expected);
-        }
     }
 }

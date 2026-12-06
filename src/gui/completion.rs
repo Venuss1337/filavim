@@ -363,7 +363,10 @@ fn rebase_changes(
         }
     }
 
-    if let Some(edits) = value["additionalTextEdits"].as_array_mut() {
+    if let Some(edits) = value
+        .get_mut("additionalTextEdits")
+        .and_then(Value::as_array_mut)
+    {
         for edit in edits {
             transform(&mut edit["range"], false)?;
         }

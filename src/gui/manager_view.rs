@@ -869,7 +869,17 @@ impl EditorView {
                 .child(shortcuts),
         );
 
+        if self.services.manager.snapshot.managed_node_missing {
+            panel = panel.child(
+                div()
+                    .px(px(8.))
+                    .text_color(self.theme.warning)
+                    .child("Managed Node executable is missing. Use Repair Node runtime."),
+            );
+        }
+
         if busy {
+            let cancelling = self.services.manager.cancelling();
             panel = panel.child(
                 div()
                     .flex()
@@ -879,9 +889,13 @@ impl EditorView {
                     .child(self.services.manager.progress.clone())
                     .child(self.manager_button(
                         "lsp-cancel",
-                        "Cancel operation",
+                        if cancelling {
+                            "Cancellation requested"
+                        } else {
+                            "Cancel operation"
+                        },
                         Action::Cancel,
-                        true,
+                        !cancelling,
                         cx,
                     )),
             );
@@ -900,10 +914,10 @@ impl EditorView {
 
         if let Some(operation) = &self.manager_ui.confirmation {
             let message = match operation {
-                Operation::RepairRuntime => "Download and validate a fresh managed Node runtime for installed npm servers? Existing server receipts are preserved if validation fails.".into(),
+                Operation::RepairRuntime => "Download and verify a fresh managed Node runtime? Installed and rollback servers using managed Node are checked before switching.".into(),
                 Operation::Cleanup => "Remove unused owned generations? Active and rollback versions and leased generations are retained.".into(),
                 Operation::Install(id) => format!(
-                    "Install/update {id}? This downloads and runs executable software from its official source. npm lifecycle scripts and pip source builds are disabled. Only Filavim's private tools directory is changed; runtimes are not installed. Existing managed version stays active if validation fails."
+                    "Install/update {id}? This downloads and runs executable software from its official source. Managed runtimes are installed in FilaVim's private tools directory when needed. The existing managed version stays active if validation fails."
                 ),
                 Operation::Remove(id) => format!(
                     "Remove Filavim-managed {id} and its retained generations? External/project executables remain untouched. Stop any other Filavim instance using it first."

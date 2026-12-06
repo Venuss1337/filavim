@@ -151,6 +151,8 @@ pub struct Diagnostic {
     pub range: lsp_types::Range,
     pub severity: u32,
     pub message: String,
+    /// Original protocol diagnostic for code actions; display text is sanitized separately.
+    pub(super) protocol: Option<Box<Value>>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -480,11 +482,13 @@ mod tests {
                         range,
                         severity: 1,
                         message: "first error".into(),
+                        protocol: None,
                     },
                     Diagnostic {
                         range,
                         severity: 2,
                         message: "second warning".into(),
+                        protocol: None,
                     },
                 ],
             },

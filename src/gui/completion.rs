@@ -23,6 +23,18 @@ pub fn identifier(c: char) -> bool {
             && unicode_width::UnicodeWidthChar::width(c) == Some(0)
 }
 
+const MAX_VISIBLE_CANDIDATES: usize = 200;
+
+// Field order defines display priority. Provider and row index break remaining ties.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct RankedCandidate<'a> {
+    match_rank: u32,
+    lacks_preselection: bool,
+    sort_text: &'a str,
+    provider: &'a String,
+    row_index: usize,
+}
+
 const MAX_PREFIX_CHARS: usize = 256;
 
 pub fn prefix(buffer: &Buffer) -> usize {
@@ -186,21 +198,20 @@ impl Session {
                     &query,
                     matching,
                 ) {
-                    matches.push((
-                        rank,
-                        !value["preselect"].as_bool().unwrap_or(false),
-                        value["sortText"].as_str().unwrap_or(label),
-                        server,
-                        index,
-                    ));
+                    matches.push(RankedCandidate {
+                        match_rank: rank,
+                        lacks_preselection: !value["preselect"].as_bool().unwrap_or(false),
+                        sort_text: value["sortText"].as_str().unwrap_or(label),
+                        provider: server,
+                        row_index: index,
+                    });
                 }
             }
         }
 
-        // Tuple ordering includes the provider and row index to break ties.
-        if matches.len() > 200 {
-            matches.select_nth_unstable(200);
-            matches.truncate(200);
+        if matches.len() > MAX_VISIBLE_CANDIDATES {
+            matches.select_nth_unstable(MAX_VISIBLE_CANDIDATES);
+            matches.truncate(MAX_VISIBLE_CANDIDATES);
         }
 
         matches.sort_unstable();
@@ -212,9 +223,10 @@ impl Session {
             .collect();
         let mut rows = Vec::with_capacity(matches.len());
 
-        for (_, _, _, server, index) in matches {
+        for candidate in matches {
+            let server = candidate.provider;
             let source = &self.sources[server];
-            let mut row = source.rows[index].clone();
+            let mut row = source.rows[candidate.row_index].clone();
             let Choice::Completion(value) = &mut row.choice else {
                 continue;
             };

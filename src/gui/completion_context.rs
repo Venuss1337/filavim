@@ -1,6 +1,9 @@
 //! Conservative, bounded fallback for TypeScript type positions, independent of LSP.
 use crate::buffer::Buffer;
 
+const CONTEXT_LOOKBACK_LINES: usize = 64;
+const MAX_CONTEXT_CHARS: usize = 8192;
+
 const PRIMITIVES: &[&str] = &[
     "string",
     "number",
@@ -37,10 +40,10 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
     let anchor = super::completion::prefix(buffer);
     // Match the editor's conservative local lexical approach: bounded context, no
     // synchronous parser. This runs once per identifier session, not per keystroke.
-    let start = buffer
-        .text
-        .line_to_char(buffer.text.char_to_line(anchor).saturating_sub(64));
-    if anchor - start > 8192 {
+    let prefix_line = buffer.text.char_to_line(anchor);
+    let first_line = prefix_line.saturating_sub(CONTEXT_LOOKBACK_LINES);
+    let start = buffer.text.line_to_char(first_line);
+    if anchor - start > MAX_CONTEXT_CHARS {
         return &[];
     }
 
@@ -50,7 +53,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
     };
 
     let mut scopes = Vec::with_capacity(16);
-    let mut typed = false;
+    let mut expects_type = false;
     let mut variable = false;
     let mut alias = false;
     let mut interface = false;
@@ -73,18 +76,18 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
             "function" if declaration || tokens.get(index + 1) == Some(&"(") => function = true,
             "let" | "const" | "var" => variable = true,
             "=" => {
-                typed = alias;
+                expects_type = alias;
                 variable = false;
             }
             ":" => {
-                typed = matches!(
+                expects_type = matches!(
                     scopes.last(),
                     Some(Scope::Type | Scope::Class | Scope::Parameters)
                 ) || variable
                     || previous == ")";
             }
             "{" => {
-                let scope = if interface || typed && (!function || previous == ":") {
+                let scope = if interface || expects_type && (!function || previous == ":") {
                     Scope::Type
                 } else if class {
                     Scope::Class
@@ -95,7 +98,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
                 };
 
                 scopes.push(scope);
-                typed = false;
+                expects_type = false;
                 variable = false;
                 alias = false;
                 interface = false;
@@ -112,9 +115,9 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
                 } else {
                     Scope::Group
                 });
-                typed = false;
+                expects_type = false;
             }
-            "<" if typed => scopes.push(Scope::Generic),
+            "<" if expects_type => scopes.push(Scope::Generic),
             "[" => {
                 scopes.push(Scope::Array);
             }
@@ -129,16 +132,16 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
                 if token == ")" && ended == Some(Scope::Parameters) {
                     function = true;
                 }
-                typed = expected == Some(Scope::Generic) && ended == expected;
+                expects_type = expected == Some(Scope::Generic) && ended == expected;
             }
-            "," => typed = scopes.last() == Some(&Scope::Generic),
+            "," => expects_type = scopes.last() == Some(&Scope::Generic),
             ";" => {
-                typed = false;
+                expects_type = false;
                 variable = false;
                 alias = false;
                 function = false;
             }
-            "." | "?" | "+" | "-" | "!" | "/" => typed = false,
+            "." | "?" | "+" | "-" | "!" | "/" => expects_type = false,
             "|" | "&" => {}
             _ => {}
         }
@@ -146,7 +149,7 @@ pub fn keywords(buffer: &Buffer) -> &'static [&'static str] {
         previous = token;
     }
 
-    if typed { PRIMITIVES } else { &[] }
+    if expects_type { PRIMITIVES } else { &[] }
 }
 
 /// An unfinished comment or quoted literal suppresses type suggestions at the cursor.

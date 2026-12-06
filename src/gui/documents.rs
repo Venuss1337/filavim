@@ -22,7 +22,7 @@ pub struct Documents {
     active: Model,
     inactive: BTreeMap<u64, Model>,
     pub order: Vec<u64>,
-    serial: u64,
+    last_document_id: u64,
 
     pub action: Option<Action>,
     pub command: Option<String>,
@@ -49,16 +49,16 @@ impl Documents {
             active,
             inactive: BTreeMap::new(),
             order: vec![1],
-            serial: 1,
+            last_document_id: 1,
             action: None,
             command: None,
         }
     }
 
     fn assign_document_id(&mut self, model: &mut Model) -> u64 {
-        self.serial += 1;
-        model.editor.document_id = self.serial;
-        self.serial
+        self.last_document_id += 1;
+        model.editor.document_id = self.last_document_id;
+        self.last_document_id
     }
 
     pub fn id(&self) -> u64 {
@@ -158,9 +158,9 @@ impl Documents {
             return Ok(false);
         }
 
-        let active = self.id() == id;
+        let was_active = self.id() == id;
         self.close_document(id, true).map_err(anyhow::Error::msg)?;
-        self.add(buffer, active)?;
+        self.add(buffer, was_active)?;
         Ok(true)
     }
 

@@ -294,10 +294,16 @@ fn symbol_rows(value: &Value, encoding: Encoding, rows: &mut Vec<Row>, depth: us
 
 fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
     match job {
-        Job::Diagnostics { publication, value } => {
-            let source = value.as_array();
-            let truncated = source.is_some_and(|items| items.len() > MAX_DIAGNOSTICS_PER_RESPONSE);
+        Job::Diagnostics {
+            publication,
+            mut value,
+        } => {
+            let source = value.as_array_mut();
+            let truncated = source
+                .as_ref()
+                .is_some_and(|items| items.len() > MAX_DIAGNOSTICS_PER_RESPONSE);
             let mut items = Vec::new();
+            let mut action_budget = 256 * 1024;
 
             for (i, v) in source
                 .into_iter()
@@ -309,10 +315,20 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                     break;
                 }
                 if let Ok(range) = serde_json::from_value(v["range"].clone()) {
+                    let severity = v["severity"].as_u64().unwrap_or(3) as u32;
+                    let message = clean(v["message"].as_str().unwrap_or(""), 2048);
+                    let volume = lsp::value_volume(v);
+                    let protocol = if volume <= 16 * 1024 && volume <= action_budget {
+                        action_budget -= volume;
+                        Some(Box::new(v.take()))
+                    } else {
+                        None
+                    };
                     items.push(Diagnostic {
                         range,
-                        severity: v["severity"].as_u64().unwrap_or(3) as u32,
-                        message: clean(v["message"].as_str().unwrap_or(""), 2048),
+                        severity,
+                        message,
+                        protocol,
                     });
                 }
             }

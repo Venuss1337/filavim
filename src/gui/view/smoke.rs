@@ -343,6 +343,10 @@ impl EditorView {
                     + "widget.".len();
                 let start = text[..byte].chars().count();
                 self.model.editor.set_mode(Mode::Insert);
+                anyhow::ensure!(
+                    self.input_enabled(),
+                    "LSP smoke fixture could not accept editor input"
+                );
                 let range = self.model.to_utf16(start)..self.model.to_utf16(start + 3);
                 self.replace_text_in_range(Some(range), "co", window, cx);
 
@@ -368,6 +372,10 @@ impl EditorView {
                     if let Some(byte) = text.find("widget.co") {
                         let start = text[..byte + "widget.".len()].chars().count();
                         let end = self.model.editor.buffer.cursor;
+                        anyhow::ensure!(
+                            (start + 2..=start + 3).contains(&end),
+                            "LSP smoke cursor moved outside its completion prefix"
+                        );
                         let replacement = if end - start == 2 { "com" } else { "co" };
 
                         let range = self.model.to_utf16(start)..self.model.to_utf16(end);

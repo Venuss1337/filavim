@@ -15,7 +15,9 @@ A new project opens with language servers disabled. Open `:LspManager`, choose
 stored with the canonical folder path and its filesystem identity. A replacement
 directory at the same path requires a new approval. Trust includes contained
 nested project roots. Documents outside the approved folder do not participate.
-Revoking trust stops the current project's language servers.
+Revoking trust stops the current project's language servers. The launch worker
+rechecks persisted consent, the approved directory identity, and containment of
+the server root and document just before starting a process.
 
 Managed installation and update checks are available before trusting a project.
 Browsing an untrusted project does not probe project-local Node packages, Python
@@ -52,8 +54,10 @@ Windows storage is `%LOCALAPPDATA%/filavim/lsp`; `FILAVIM_LSP_HOME` overrides it
 Other platforms use the existing platform data-directory selection.
 `state.json` holds installation receipts and global/workspace preferences.
 `packages/<id>/generation-*` isolates versions; `runtimes/node` holds shared Node
-generations and an atomic current pointer. Per-package runtime associations survive
-restart. Transient progress and processes are not persisted.
+generations. The selected fallback and per-package runtime associations are
+published together in `state.json`. Older `runtimes/node/current.json` pointers
+are read when the state has no fallback recorded. Progress and process state
+are transient.
 
 A compatible system Node with npm is reused; otherwise the installer downloads
 official Node 24 LTS, verifies SHASUMS256, and invokes its npm CLI explicitly.
@@ -81,16 +85,18 @@ schema availability. Installing a server does not install project toolchains.
 
 The curl downloader streams to staging, enforces HTTPS and an explicit host/path
 policy on each redirect, checks exit status/size, reports bytes and known totals,
-and terminates owned work on cancellation/timeouts. ZIP/tar extraction rejects
-traversal, platform escape syntax, links/special files, duplicates, and excessive
-entry counts or expanded sizes. Node convenience links are skipped. npm performs
+and terminates owned work on cancellation or timeouts. Integrity checks and
+extraction check cancellation between bounded reads. ZIP/tar extraction checks
+paths, bounds entry counts and expanded sizes, and creates regular files and
+directories. Node convenience links are skipped. npm performs
 its own integrity verification and archive handling. Published checksums protect
 artifact consistency; they are not independent signatures against upstream account
 compromise. Node's manifest is obtained over trusted HTTPS, not signature-verified.
 
 A cross-process lock serializes mutations. Activation publishes a receipt only
-after launch validation and initialization. **Update / reinstall** stages a new
-copy without removing the active one. **Roll back** (Ctrl-B) checks the previous
+after launch validation, initialization, a shutdown acknowledgment, and a clean
+leader exit. **Update / reinstall** keeps the active copy during staging.
+**Roll back** (Ctrl-B) checks the previous
 managed generation in an empty temporary project, then swaps the active and
 previous receipts atomically. Failed validation retains the active receipt.
 
@@ -100,14 +106,23 @@ derived from the launch paths in both receipt sets. The currently selected Node
 runtime is retained as the fallback even when no server uses it. Generations
 created before runtime ownership markers were introduced remain on disk.
 
-**Repair Node runtime** downloads a new managed Node generation, probes the
-installed and rollback npm servers against it, and publishes all updated launch
-paths in one receipt write. A failed probe preserves server receipts and restores
-the preceding runtime pointer when present. Uninstall removes receipt ownership
+**Repair Node runtime** downloads and verifies a replacement, then probes active
+and rollback package generations that use managed Node. Receipts for system Node
+and native executables keep their launch paths. The selected fallback and updated
+launch paths are committed together after all probes succeed. A failed probe,
+cancellation before commitment, or a failed receipt write preserves the previous
+configuration. Uninstall removes receipt ownership
 before cleanup so interruption cannot leave an active receipt pointing to a
 partly deleted generation. Concurrent manager mutations share the existing lock.
-Process leases cover new server processes. Processes started by older editor
-versions cannot participate in this lease protocol. Download caches used by npm are temporary.
+Process leases cover new server processes and validation probes. Windows launches
+tools suspended and assigns them to a private Job Object before resuming them.
+Teardown terminates the job and checks that its active-process count is zero.
+Linux and macOS launch tools in dedicated process groups and signal the group
+before reaping the leader, which prevents group ID reuse during signalling.
+POSIX group ownership covers descendants that stay in the inherited group.
+The OS reaps orphaned descendants. POSIX group cleanup on abrupt application
+death is unverified, and a process can explicitly leave its inherited group.
+Older editor versions predate this lease protocol. npm uses temporary download caches.
 
 ## Features and current limits
 
@@ -120,8 +135,10 @@ IME composition and conflicting edits cancel sessions safely.
 Commands include Definition, Declaration, TypeDefinition, Implementation,
 References, DocumentSymbols, WorkspaceSymbols (optional query), DiagnosticNext,
 DiagnosticPrevious, CodeActions, Rename, Format and FormatRange.
-Code actions can resolve, apply validated text edits, and execute advertised
-commands after successful edits. Multi-file text edits remain unsaved editor changes.
+Code action requests include bounded diagnostics from the selected server and
+current revision. Actions can resolve, apply validated text edits, and execute
+advertised commands after successful edits. Same-position insertions preserve
+protocol array order. Multi-file text edits remain unsaved editor changes.
 Ordered text document changes are evaluated sequentially, including repeated edits
 to one document, then applied as one undoable change per document. Previously closed
 files retain their verified disk baseline when opened by a workspace edit, so later
@@ -134,8 +151,8 @@ execution. Approved resource changes can reach disk during execution. Text edits
 remain unsaved and undoable in the affected buffers. If execution fails or is
 cancelled mid-plan, completed operations can remain on disk. The client reconciles
 the applied prefix and reports failures and any retained backup paths. The mock
-and filesystem suites exercise these paths. The earlier five-tool real-server run
-predates this implementation.
+and filesystem suites exercise these paths. The Windows x64 acceptance below
+also exercises actual server actions through this path.
 
 Dynamic registration is limited to completion. A failed server gets at most two
 automatic retries, after 250 ms and one second. A server running for at least
@@ -162,59 +179,53 @@ bundling these artifacts in a future release requires a separate license review.
 
 ## Milestone 4.2 acceptance checklist
 
-- Verify the existing five managed recipes on Windows x64 with actual downloads,
-  editor activation, completion insertion, current diagnostics, advertised
-  definition behavior, and clean stop/restart. Record unsupported capabilities.
-- Complete real-server code-action and ordered resource-edit acceptance for the
-  applicable servers. The verified navigation and text-edit capabilities are in
-  the matrix below.
-- Verify failed updates preserve active receipts, managed rollback revalidates its
-  executable, and trust revocation stops processes. Test projects with replaced
-  directories and documents outside the trusted root.
-- Complete dependency leases, safe obsolete-generation cleanup, and a supported
-  runtime repair operation. Qualify transaction failure/cancellation against real
-  packages, including shared runtime dependencies.
-- Transport queues now fail explicitly on overflow. Verify complete descendant-process
-  cleanup and cancellation across platforms. Crash-loop and project switching have
-  local regression coverage.
-- [Red Hat YAML Language Server](https://github.com/redhat-developer/yaml-language-server)
-  is a candidate for the shared npm installer. [Taplo](https://taplo.tamasfe.dev/cli/installation/binary.html)
-  publishes TOML binaries and needs an artifact-integrity recipe. HTML/CSS, ESLint
-  and Tailwind need package provenance and project-plugin validation. LuaLS needs
-  binary and workspace configuration review. Gopls needs Go toolchain resolution.
-  These remain outside the managed catalog.
-
+- **Windows x64 managed tools.** All five official managed installs passed the
+  editor-service acceptance below in an isolated temporary installation home.
+  That run used managed Node 24.23.0.
+- **Real code actions.** rust-analyzer created a module through an ordered
+  resource edit. clangd corrected a misspelled identifier. TypeScript resolved
+  a command-backed Fix All action, applied the combined text edit, then
+  received a successful reply to the advertised command. The source files
+  stayed unchanged on disk. clangd and TypeScript text edits were undoable.
+  The TypeScript fixture also rejected a stale selection. Pyright offered
+  Create Type Stub, but its command was absent from `executeCommandProvider`
+  and FilaVim refused execution. JSON did not advertise code actions.
+  Destructive-operation approval is covered by mock and filesystem tests.
+- **Installation and runtime.** The real run cancelled a JSON server update
+  after staging, verified that its receipt stayed byte-for-byte unchanged,
+  and reinstalled successfully to exercise previous-generation retention.
+  It cancelled a Node repair partway through validation, then repaired the
+  three npm installations and the JSON rollback generation. The old runtime
+  survived cleanup with a live lease and was removed after lease release.
+  Local fault fixtures cover malformed archives, checksum mismatch, interrupted
+  HTTP transfers, output limits, failed probes, receipt write denial on Windows,
+  and concurrent mutation rejection. They do not model every network or OS
+  failure.
+- **Rollback and trust.** Local tests cover rollback to a healthy generation,
+  preservation when rollback fails, lease-aware cleanup, project replacement,
+  outside-workspace documents, revocation and delayed launch authorization.
+- **Process ownership.** Local Windows fixtures observe descendant connections
+  close after graceful shutdown, failed initialization, initialization timeout,
+  unexpected leader exit, Stop, Restart, trust revocation and project switching.
+  Installer fixtures cover success, cancellation, timeout and excessive output.
+  The configured Linux and macOS jobs run the same headless process fixtures.
+  Native desktop qualification is separate from those jobs.
+- Catalog expansion remains deferred to Milestone 4.3.
 
 ### Windows x64 real-server results
 
-All five versions below passed managed installation, initialization, completion
-insertion, revision-current diagnostics, hover, document symbols, stop, restart,
-and shutdown through the editor service. The npm tools used the managed Node 24
-LTS fallback. Rename and formatting updates were verified in editor buffers,
-with disk bytes preserved and the edit undoable.
+All five verified managed installation, editor activation, rebased completion
+insertion, revision-current diagnostics, hover, document symbols, explicit Stop
+and restart, and editor-service shutdown. Every managed install probe also
+verified LSP shutdown acknowledgment and clean leader exit. Unsupported means
+the tested server version did not advertise the capability.
 
-| Server | Version | Definition | Signature | References | Workspace symbols | Formatting | Rename and workspace text edit |
-|---|---|---|---|---|---|---|---|
-| rust-analyzer | 2026-11-23 | Pass | Pass | Pass | Pass | Pass | Pass |
-| clangd | 23.1.0 | Pass | Pass | Pass | Pass | Pass | Pass |
-| TypeScript Language Server | 6.1.0 | Pass | Pass | Pass | Pass | Pass | Pass |
-| Pyright | 1.1.414 | Pass | Pass | Pass | Pass | Unsupported | Pass |
-| JSON Language Server | 1.3.4 | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
+| Server | Version | Definition | Signature | References | Workspace symbols | Formatting | Rename and text edits | Code action |
+|---|---|---|---|---|---|---|---|---|
+| rust-analyzer | 2026-11-30 | Pass | Pass | Pass | Pass | Pass | Pass | Create module |
+| clangd | 23.1.0 | Pass | Pass | Pass | Pass | Pass | Pass | Typo quick fix |
+| TypeScript Language Server | 6.1.0 | Pass | Pass | Pass | Pass | Pass | Pass | Resolve, combined edit, command |
+| Pyright | 1.1.414 | Pass | Pass | Pass | Pass | Unsupported | Pass | Retrieved. Stub command unadvertised |
+| JSON Language Server | 1.3.4 | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
 
-A separate rust-analyzer create-module test passed the real code-action and
-ordered resource-edit path. clangd, TypeScript Language Server, and Pyright
-advertised code actions, which still need dedicated real fixtures. The JSON
-server did not advertise code actions. Managed rollback, crash limits, trust,
-and overload handling have local regression coverage. The live matrix did not
-induce network interruption or runtime corruption in the real installations.
-
-Milestone 4.2 remains open for the remaining qualification and infrastructure
-items above.
-
-
-The current cleanup regression covers active receipt retention, an unused
-generation, a live process lease, and cleanup after releasing that lease. The
-runtime repair path and real-package interruption matrix still require acceptance.
-Milestone 4.2 remains incomplete until those tests and descendant-process ownership
-are qualified. The additional catalog candidates remain deferred with the
-distribution and runtime blockers listed above.
+The opt-in test command and test boundaries are in [TESTING.md](TESTING.md).

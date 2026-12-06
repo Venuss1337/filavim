@@ -70,6 +70,7 @@ pub(super) fn download_from(
         let headers = tempfile::NamedTempFile::new()?;
         let mut c = Command::new(tool("curl")?);
         c.args([
+            "-q", // Ignore user curl configuration before processing any options.
             "--fail",
             "--silent",
             "--show-error",
@@ -93,11 +94,15 @@ pub(super) fn download_from(
         .arg(&url);
         let status = run_with_tick(c, cancel, 190, || {
             if let Ok(meta) = std::fs::metadata(dest) {
-                let total = std::fs::read_to_string(headers.path())
+                let mut header_text = String::new();
+                let total = headers
+                    .reopen()
                     .ok()
-                    .filter(|s| s.len() <= 65536)
-                    .and_then(|text| {
-                        text.lines()
+                    .and_then(|file| file.take(65_537).read_to_string(&mut header_text).ok())
+                    .filter(|size| *size <= 65_536)
+                    .and_then(|_| {
+                        header_text
+                            .lines()
                             .filter_map(|line| line.split_once(':'))
                             .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
                             .filter_map(|(_, v)| v.trim().parse::<u64>().ok())
@@ -174,12 +179,13 @@ pub(super) fn trusted(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn hash(path: &Path) -> Result<String> {
+fn hash(path: &Path, cancel: &AtomicBool) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut bytes = [0; 65536];
 
     loop {
+        check(cancel)?;
         let n = file.read(&mut bytes)?;
         if n == 0 {
             break;
@@ -191,17 +197,37 @@ fn hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn verify(path: &Path, digest: &str) -> Result<()> {
+pub(super) fn verify(path: &Path, digest: &str, cancel: &AtomicBool) -> Result<()> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
         "Publisher SHA-256 unavailable or malformed"
     );
     ensure!(
-        hash(path)?.eq_ignore_ascii_case(digest),
+        hash(path, cancel)?.eq_ignore_ascii_case(digest),
         "Artifact checksum mismatch"
     );
 
     Ok(())
+}
+
+pub(super) fn copy_artifact(
+    source: &mut impl Read,
+    destination: &mut impl Write,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    let mut buffer = [0; 65536];
+    let mut total = 0;
+    loop {
+        check(cancel)?;
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(total);
+        }
+        total += count as u64;
+        ensure!(total <= limit, "Uncompressed artifact exceeds limit");
+        destination.write_all(&buffer[..count])?;
+    }
 }
 
 fn validate_archive_path(path: &Path) -> Result<()> {
@@ -256,13 +282,17 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
                 "Archive extraction limit exceeded"
             );
             std::fs::create_dir_all(destination.parent().unwrap())?;
-            std::io::copy(
+            let size = member.size();
+            let copied = copy_artifact(
                 &mut member,
                 &mut std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .open(destination)?,
+                size,
+                cancel,
             )?;
+            ensure!(copied == size, "Incomplete ZIP member");
         }
     } else {
         let decoder = flate2::read::GzDecoder::new(std::fs::File::open(archive)?);
@@ -301,7 +331,9 @@ fn extract(archive: &Path, directory: &Path, zip: bool, cancel: &AtomicBool) -> 
                 .write(true)
                 .create_new(true)
                 .open(&destination)?;
-            std::io::copy(&mut entry, &mut file)?;
+            let size = entry.size();
+            let copied = copy_artifact(&mut entry, &mut file, size, cancel)?;
+            ensure!(copied == size, "Incomplete tar member");
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -338,6 +370,88 @@ pub(super) fn find_executable(root: &Path, name: &str) -> Result<PathBuf> {
     bail!("Expected executable {name} absent from installation")
 }
 
+pub(super) fn install_rust_analyzer(
+    release: &Value,
+    staging: &Path,
+    cancel: &AtomicBool,
+    report: &impl Fn(&str),
+) -> Result<()> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => bail!("rust-analyzer downloads support x86_64/aarch64 only"),
+    };
+    let target = match std::env::consts::OS {
+        "windows" => "pc-windows-msvc.zip",
+        "macos" => "apple-darwin.gz",
+        "linux" => "unknown-linux-gnu.gz",
+        _ => bail!("Unsupported rust-analyzer platform"),
+    };
+    let name = format!("rust-analyzer-{arch}-{target}");
+    let asset = release["assets"]
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["name"] == name))
+        .context("Release has no executable for this OS/architecture")?;
+    let url = asset["browser_download_url"]
+        .as_str()
+        .context("Missing download URL")?;
+    ensure!(
+        url.starts_with("https://github.com/rust-lang/rust-analyzer/releases/download/"),
+        "Unexpected release download host/path"
+    );
+    let digest = asset["digest"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .context("No publisher asset SHA-256 available; refusing unverified executable")?;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid SHA-256 digest"
+    );
+    let archive = staging.join("download");
+    report("Downloading official executable and verifying SHA-256");
+    download_progress(url, &archive, cancel, 128 * 1024 * 1024, report)?;
+    verify(&archive, digest, cancel)?;
+    let output = staging.join(if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    });
+
+    if cfg!(windows) {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive)?)?;
+        let mut member = zip.by_name("rust-analyzer.exe")?;
+        ensure!(
+            member.size() <= 256 * 1024 * 1024,
+            "Uncompressed executable exceeds limit"
+        );
+        let size = member.size();
+        let copied = copy_artifact(
+            &mut member,
+            &mut std::fs::File::create(&output)?,
+            size,
+            cancel,
+        )?;
+        ensure!(copied == size, "Incomplete rust-analyzer archive member");
+    } else {
+        let mut gzip = flate2::read::GzDecoder::new(std::fs::File::open(&archive)?);
+        copy_artifact(
+            &mut gzip,
+            &mut std::fs::File::create(&output)?,
+            256 * 1024 * 1024,
+            cancel,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    std::fs::remove_file(archive)?;
+
+    Ok(())
+}
+
 pub(super) fn install_clang(
     release: &Value,
     directory: &Path,
@@ -369,7 +483,7 @@ pub(super) fn install_clang(
     let archive = directory.join("download.zip");
     report(&format!("Downloading clangd {version}"));
     download_progress(url, &archive, cancel, 256 * 1024 * 1024, report)?;
-    verify(&archive, digest)?;
+    verify(&archive, digest, cancel)?;
     extract(&archive, directory, true, cancel)?;
     std::fs::remove_file(archive)?;
     let executable = find_executable(
@@ -391,7 +505,7 @@ pub(super) fn install_clang(
     Ok(())
 }
 
-fn existing_node(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+fn existing_node(data: &Path, store: &Store, cancel: &AtomicBool) -> Result<PathBuf> {
     if let Ok((node, _)) = npm()
         && compatible(&node, cancel)
     {
@@ -399,8 +513,11 @@ fn existing_node(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
     }
 
     let parent = data.join("runtimes/node").canonicalize()?;
-    let node: PathBuf = serde_json::from_slice(&std::fs::read(parent.join("current.json"))?)?;
-    let node = node.canonicalize()?;
+    let node = store
+        .managed_node
+        .as_ref()
+        .context("No managed Node runtime")?
+        .canonicalize()?;
     let relative = node
         .strip_prefix(&parent)
         .context("Managed Node is outside its runtime directory")?;
@@ -420,17 +537,22 @@ fn existing_node(data: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
 }
 
 fn compatible(node: &Path, cancel: &AtomicBool) -> bool {
-    let mut probe = command(node, &["--version".into()]);
-    probe.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
-    run(probe, cancel, 5).is_ok_and(|s| {
+    node_version(node, cancel).is_ok_and(|s| {
         let components: Vec<_> = s
             .trim()
             .trim_start_matches('v')
             .split('.')
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect();
+            .map(str::parse::<u32>)
+            .collect::<Result<_, _>>()
+            .unwrap_or_default();
         matches!(components.as_slice(), [major, minor, patch] if (*major, *minor, *patch) >= (22, 22, 2))
     })
+}
+
+fn node_version(node: &Path, cancel: &AtomicBool) -> Result<String> {
+    let mut probe = command(node, &["--version".into()]);
+    probe.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+    run(probe, cancel, 5)
 }
 
 fn npm_cli(node: &Path) -> Result<PathBuf> {
@@ -447,24 +569,35 @@ fn npm_cli(node: &Path) -> Result<PathBuf> {
 
 pub(super) fn node(
     data: &Path,
+    store: &Store,
     cancel: &AtomicBool,
     report: &impl Fn(&str),
-) -> Result<(PathBuf, PathBuf)> {
-    if let Ok(node) = existing_node(data, cancel)
+) -> Result<NodeRuntime> {
+    if let Ok(node) = existing_node(data, store, cancel)
         && let Ok(cli) = npm_cli(&node)
     {
-        return Ok((node, cli));
+        return Ok(NodeRuntime {
+            node,
+            cli,
+            staging: None,
+        });
     }
 
     check(cancel)?;
     download_node(data, cancel, report)
 }
 
+pub(super) struct NodeRuntime {
+    pub node: PathBuf,
+    pub cli: PathBuf,
+    pub staging: Option<tempfile::TempDir>,
+}
+
 pub(super) fn download_node(
     data: &Path,
     cancel: &AtomicBool,
     report: &impl Fn(&str),
-) -> Result<(PathBuf, PathBuf)> {
+) -> Result<NodeRuntime> {
     report("Resolving managed Node 24 LTS runtime");
     let releases = json_url("https://nodejs.org/dist/index.json", cancel)?;
     let release = releases
@@ -533,27 +666,22 @@ pub(super) fn download_node(
         128 * 1024 * 1024,
         report,
     )?;
-    verify(&archive, digest)?;
+    verify(&archive, digest, cancel)?;
     extract(&archive, staging.path(), zip, cancel)?;
     std::fs::remove_file(archive)?;
-    let node = find_executable(staging.path(), if zip { "node.exe" } else { "node" })?;
+    let node =
+        find_executable(staging.path(), if zip { "node.exe" } else { "node" })?.canonicalize()?;
 
     ensure!(
-        compatible(&node, cancel),
-        "Downloaded Node failed runtime verification"
+        node_version(&node, cancel)?.trim() == version,
+        "Downloaded Node did not report the expected runtime version {version}"
     );
     let cli = npm_cli(&node)?;
-    let directory = staging.keep();
-
-    if let Err(error) = crate::files::save(
-        &parent.join("current.json"),
-        &ropey::Rope::from_str(&serde_json::to_string(&node)?),
-    ) {
-        std::fs::remove_dir_all(directory)?;
-        return Err(error);
-    }
-
-    Ok((node, cli))
+    Ok(NodeRuntime {
+        node,
+        cli,
+        staging: Some(staging),
+    })
 }
 
 pub(super) fn isolate_npm(command: &mut Command, directory: &Path) -> Result<()> {
@@ -648,21 +776,50 @@ mod tests {
     #[test]
     fn checksums_are_verified_against_actual_bytes() {
         let file = tempfile::NamedTempFile::new().unwrap();
+        let cancel = AtomicBool::new(false);
         std::fs::write(file.path(), b"abc").unwrap();
         verify(
             file.path(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            &cancel,
         )
         .unwrap();
         std::fs::write(file.path(), b"abd").unwrap();
         assert!(
             verify(
                 file.path(),
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                &cancel
             )
             .is_err()
         );
-        assert!(verify(file.path(), "unknown").is_err());
+        assert!(verify(file.path(), "unknown", &cancel).is_err());
+    }
+
+    #[test]
+    fn artifact_copy_checks_actual_size_and_cancellation_during_reads() {
+        let cancel = AtomicBool::new(false);
+        let mut output = Vec::new();
+        let error = copy_artifact(&mut &b"too long"[..], &mut output, 3, &cancel).unwrap_err();
+        assert!(error.to_string().contains("exceeds limit"));
+        assert!(output.is_empty());
+
+        struct InterruptAfterChunk<'a>(&'a AtomicBool);
+        impl Read for InterruptAfterChunk<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(
+                    !self.0.swap(true, Ordering::AcqRel),
+                    "read continued after cancellation"
+                );
+                buffer[0] = b'x';
+                Ok(1)
+            }
+        }
+
+        let error =
+            copy_artifact(&mut InterruptAfterChunk(&cancel), &mut output, 3, &cancel).unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(output, b"x");
     }
 
     fn archive(name: &str, content: &[u8]) -> tempfile::NamedTempFile {

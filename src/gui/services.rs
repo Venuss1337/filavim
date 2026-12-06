@@ -161,7 +161,7 @@ impl Services {
     /// Server collection rotates its starting point and yields after its budget;
     /// additional work wakes the view again instead of waiting for an idle timer.
     pub fn poll(&mut self, docs: &mut Documents) -> bool {
-        self.runtimes.reap_stopped(&mut self.preparation);
+        let reaped = self.runtimes.reap_stopped(&mut self.preparation);
 
         let mut changed = self.poll_manager(docs);
         changed |= self.syntax.poll(docs, &mut self.epoch);
@@ -171,7 +171,7 @@ impl Services {
         if transport.retry_completion {
             self.request_completion(docs, false);
         }
-        if self.runtimes.retry_due() {
+        if reaped || self.runtimes.retry_due() {
             self.update(docs);
             changed = true;
         }

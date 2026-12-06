@@ -359,12 +359,9 @@ impl EditorView {
         self.services.shutdown();
         let executor = cx.background_executor().clone();
         cx.spawn(async move |view, cx| {
-            for tick in 0..100 {
+            for _ in 0..100 {
                 executor.timer(std::time::Duration::from_millis(50)).await;
-                let (stopped, installing) = view
-                    .update(cx, |v, _| (v.services.stopped(), v.services.manager.busy))
-                    .unwrap_or((true, false));
-                if stopped || tick >= 29 && !installing {
+                if view.update(cx, |v, _| v.services.stopped()).unwrap_or(true) {
                     break;
                 }
             }

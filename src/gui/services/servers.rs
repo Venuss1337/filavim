@@ -72,12 +72,14 @@ impl Server {
         config: lsp::ServerConfig,
         timeout_ms: u64,
         retries: usize,
+        authorize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
     ) -> Self {
         Self {
-            client: lsp::Client::start(
+            client: lsp::Client::start_checked(
                 config.clone(),
                 root.clone(),
                 Duration::from_millis(timeout_ms),
+                authorize,
             ),
             ready: false,
             encoding: Encoding::Utf16,
@@ -329,7 +331,8 @@ impl ServerRuntimes {
         events
     }
 
-    pub(super) fn reap_stopped(&mut self, worker: &mut ResponseWorker) {
+    pub(super) fn reap_stopped(&mut self, worker: &mut ResponseWorker) -> bool {
+        let retiring = self.retired.len();
         for client in std::mem::take(&mut self.retired) {
             if client.stopped.load(Ordering::Acquire) {
                 worker.retire(client);
@@ -337,6 +340,7 @@ impl ServerRuntimes {
                 self.retired.push(client);
             }
         }
+        self.retired.len() != retiring
     }
 
     pub(super) fn retry_due(&self) -> bool {
@@ -387,22 +391,23 @@ impl Services {
         // Resolution and root-marker scans happen on the manager worker, never here.
         self.manager.set_workspace(&self.root);
         self.manager.observe(paths);
+        self.runtimes
+            .retiring
+            .retain(|_, stopped| !stopped.load(Ordering::Acquire));
 
-        if !self.manager.snapshot.trusted {
+        let Some(authorization) = &self.manager.snapshot.authorization else {
             let obsolete: Vec<_> = self.runtimes.active.keys().cloned().collect();
             for key in obsolete {
                 self.stop_instance(&key);
             }
             return;
-        }
+        };
+        let authorization = authorization.clone();
 
         if !self.manager.has_snapshot {
             return;
         }
 
-        self.runtimes
-            .retiring
-            .retain(|_, stopped| !stopped.load(Ordering::Acquire));
         let mut desired = BTreeSet::new();
         let defaults = lsp::Config::default();
         let preferences = self.manager.preferences();
@@ -466,12 +471,16 @@ impl Services {
                 }
 
                 let server = self.runtimes.active.entry(key).or_insert_with(|| {
+                    let authorization = authorization.clone();
+                    let root = resolved.root.clone();
+                    let document = path.clone();
                     Server::start(
                         resolved.id,
                         resolved.root,
                         config,
                         e.config.lsp.timeout_ms,
                         retries,
+                        move || authorization.check(&root, Some(&document)),
                     )
                 });
                 server.sync_document(*id, path, language, &e.buffer);
@@ -656,10 +665,14 @@ impl Services {
                     crate::lsp_manager::Operation::Install(_)
                         | crate::lsp_manager::Operation::Remove(_)
                         | crate::lsp_manager::Operation::Rollback(_)
+                        | crate::lsp_manager::Operation::RepairRuntime
+                        | crate::lsp_manager::Operation::Cleanup
                 )
             ) {
                 if let Some(error) = self.manager.error.clone() {
                     self.notification(toast::Category::Error, "Language tools", &error);
+                } else if let Some(notice) = self.manager.snapshot.operation_notice.take() {
+                    self.notification(toast::Category::Information, "Language tools", &notice);
                 } else {
                     let message = match &operation {
                         Some(crate::lsp_manager::Operation::Install(id)) => {
@@ -670,6 +683,12 @@ impl Services {
                         }
                         Some(crate::lsp_manager::Operation::Rollback(id)) => {
                             format!("Previous managed {id} version activated")
+                        }
+                        Some(crate::lsp_manager::Operation::RepairRuntime) => {
+                            "Managed Node runtime verified and activated".into()
+                        }
+                        Some(crate::lsp_manager::Operation::Cleanup) => {
+                            "Unused tool cleanup completed".into()
                         }
                         _ => unreachable!(),
                     };

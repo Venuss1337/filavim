@@ -7,6 +7,7 @@
 #[path = "lsp_workspace.rs"]
 pub mod workspace;
 
+use crate::lsp_process::OwnedProcess;
 pub use crate::paths::path_key;
 use anyhow::{Context, Result, anyhow, bail};
 use lsp_types::{Position, Range, TextEdit};
@@ -194,6 +195,8 @@ pub fn offset(text: &Rope, p: Position, encoding: Encoding) -> Result<usize> {
 }
 
 /// Convert edits against one snapshot into disjoint scalar ranges, rightmost first.
+/// LSP permits inserts at one position in array order, optionally followed by
+/// one replacement at that position. Merge them before applying backwards.
 pub fn ranges(
     text: &Rope,
     edits: &[TextEdit],
@@ -210,18 +213,23 @@ pub fn ranges(
             Ok((start..end, e.new_text.clone()))
         })
         .collect::<Result<Vec<_>>>()?;
-    result.sort_by_key(|(r, _)| (r.start, r.end));
-
-    for pair in result.windows(2) {
-        let (previous, next) = (&pair[0].0, &pair[1].0);
-        if previous.end > next.start || previous.start == next.start {
-            bail!("Overlapping/ambiguous LSP edits")
+    result.sort_by_key(|(range, _)| range.start);
+    let mut disjoint: Vec<(std::ops::Range<usize>, String)> = Vec::with_capacity(result.len());
+    for (range, text) in result {
+        if let Some((previous, replacement)) = disjoint.last_mut() {
+            if previous.end > range.start {
+                bail!("Overlapping/ambiguous LSP edits");
+            }
+            if previous.start == range.start {
+                replacement.push_str(&text);
+                previous.end = range.end;
+                continue;
+            }
         }
+        disjoint.push((range, text));
     }
-
-    result.reverse();
-
-    Ok(result)
+    disjoint.reverse();
+    Ok(disjoint)
 }
 
 pub fn read_message(reader: &mut impl BufRead) -> Result<Value> {
@@ -306,6 +314,8 @@ enum Input {
 
 const QUEUE_DEPTH: usize = 256;
 const QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct DocumentUpdate {
     uri: String,
@@ -347,13 +357,14 @@ pub struct Client {
     pub input_metrics: crate::queue::Metrics,
     pub event_metrics: crate::queue::Metrics,
     pub stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
     process: SharedProcess,
     documents: DocumentSlots,
     stderr: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
 }
 
 type SharedLog = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>;
-type SharedProcess = std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>;
+type SharedProcess = std::sync::Arc<std::sync::Mutex<Option<OwnedProcess>>>;
 
 struct Events(crate::queue::Sender<Event>);
 
@@ -378,6 +389,15 @@ impl Events {
 
 impl Client {
     pub fn start(config: ServerConfig, root: PathBuf, timeout: Duration) -> Self {
+        Self::start_checked(config, root, timeout, || Ok(()))
+    }
+
+    pub(crate) fn start_checked(
+        config: ServerConfig,
+        root: PathBuf,
+        timeout: Duration,
+        authorize: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Self {
         let (tx, rx) = crate::queue::bounded(QUEUE_DEPTH, QUEUE_BYTES, Some(|| Input::Overloaded));
         let (events_tx, events) = crate::queue::bounded(QUEUE_DEPTH, QUEUE_BYTES, None);
         let input_metrics = tx.metrics();
@@ -385,19 +405,27 @@ impl Client {
         let wire = tx.clone();
         let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = stopped.clone();
+        let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_requested = stopping.clone();
         let process = SharedProcess::default();
         let worker_process = process.clone();
         let stderr = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
         let worker_stderr = stderr.clone();
         thread::spawn(move || {
             if let Err(e) = serve(
-                config,
-                root,
+                (config, root),
                 timeout,
                 rx,
                 wire,
                 Events(events_tx.clone()),
                 (worker_process, worker_stderr),
+                move || {
+                    authorize()?;
+                    if stop_requested.load(std::sync::atomic::Ordering::Acquire) {
+                        bail!("Language server startup cancelled");
+                    }
+                    Ok(())
+                },
             ) {
                 let _ = events_tx.send_terminal(Event::Stopped(format!("{e:#}")));
             }
@@ -411,6 +439,7 @@ impl Client {
             input_metrics,
             event_metrics,
             stopped,
+            stopping,
             process,
             documents: Default::default(),
             stderr,
@@ -546,6 +575,12 @@ impl Client {
     }
 
     pub fn shutdown(&self) {
+        if self
+            .stopping
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         self.seal_documents();
         let _ = self.tx.send(Input::Stop);
 
@@ -553,12 +588,14 @@ impl Client {
             let process = self.process.clone();
             let stopped = self.stopped.clone();
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(800));
+                thread::sleep(
+                    SHUTDOWN_ACK_TIMEOUT + SHUTDOWN_EXIT_TIMEOUT + Duration::from_millis(100),
+                );
 
                 if !stopped.load(std::sync::atomic::Ordering::Acquire)
                     && let Some(child) = process.lock().unwrap().as_mut()
                 {
-                    let _ = child.kill();
+                    let _ = child.terminate();
                 }
             });
         }
@@ -574,17 +611,21 @@ impl Drop for Client {
 struct Process(SharedProcess);
 
 impl Process {
-    fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        self.0.lock().unwrap().as_mut().unwrap().try_wait()
+    fn exited(&self) -> std::io::Result<bool> {
+        self.0.lock().unwrap().as_ref().unwrap().exited()
+    }
+
+    fn finish(&self) -> std::io::Result<std::process::ExitStatus> {
+        let process = self.0.lock().unwrap().take().unwrap();
+        process.finish()
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Drop the owner outside the mutex so the deadline watchdog can retire.
+        let process = self.0.lock().unwrap().take();
+        drop(process);
     }
 }
 
@@ -679,44 +720,72 @@ fn shutdown_server(
     writer: &mut impl Write,
     rx: &crate::queue::Receiver<Input>,
     child: &Process,
+    settings: &Value,
 ) -> Result<()> {
-    const SHUTDOWN_ID: u64 = 9_007_199_254_740_991;
+    // Keep this outside the numeric request sequence and within the LSP ID
+    // type. Servers such as rust-analyzer reject numbers wider than i32.
+    const SHUTDOWN_ID: &str = "filavim/shutdown";
     write_message(
         writer,
         &json!({"jsonrpc":"2.0","id":SHUTDOWN_ID,"method":"shutdown","params":null}),
     )?;
-    let until = Instant::now() + Duration::from_millis(500);
+    let until = Instant::now() + SHUTDOWN_ACK_TIMEOUT;
 
-    while Instant::now() < until {
-        if let Ok(Input::Wire(Ok(v))) = rx.recv_timeout(Duration::from_millis(20))
-            && v["id"].as_u64() == Some(SHUTDOWN_ID)
-        {
-            break;
+    let acknowledged = loop {
+        if Instant::now() >= until {
+            break false;
         }
-    }
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(Input::Wire(Ok(v))) if v["id"].as_str() == Some(SHUTDOWN_ID) => {
+                break v.get("result").is_some_and(Value::is_null);
+            }
+            Ok(Input::Wire(Ok(v))) if v["method"].is_string() && !v["id"].is_null() => {
+                // Some servers request workspace settings as startup work
+                // finishes, while the probe is already asking them to stop.
+                let id = &v["id"];
+                let reply = if let Some(result) = automatic_server_reply(&v, settings) {
+                    json!({"jsonrpc":"2.0","id":id,"result":result})
+                } else {
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32800,"message":"Client is shutting down"}})
+                };
+                write_message(writer, &reply)?;
+            }
+            Ok(Input::Wire(Err(_))) => break false,
+            _ => {}
+        }
+    };
 
     write_message(writer, &json!({"jsonrpc":"2.0","method":"exit"}))?;
-    let until = Instant::now() + Duration::from_millis(200);
+    let until = Instant::now() + SHUTDOWN_EXIT_TIMEOUT;
 
     while Instant::now() < until {
-        if child.try_wait()?.is_some() {
+        if child.exited()? {
+            anyhow::ensure!(acknowledged, "Language server did not acknowledge shutdown");
             return Ok(());
         }
 
         thread::sleep(Duration::from_millis(10));
     }
 
-    Ok(())
+    bail!("Language server did not exit after shutdown")
+}
+
+fn automatic_server_reply(request: &Value, settings: &Value) -> Option<Value> {
+    match request["method"].as_str()? {
+        "workspace/configuration" => Some(configuration_values(settings, &request["params"])),
+        "window/workDoneProgress/create" => Some(Value::Null),
+        _ => None,
+    }
 }
 
 fn serve(
-    config: ServerConfig,
-    root: PathBuf,
+    (config, root): (ServerConfig, PathBuf),
     timeout: Duration,
     rx: crate::queue::Receiver<Input>,
     wire: crate::queue::Sender<Input>,
     events: Events,
     (process, log): (SharedProcess, SharedLog),
+    authorize: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let executable = crate::setup::executable(&config.command)
         .with_context(|| format!("{} is missing; open :LspManager", config.command))?;
@@ -728,13 +797,21 @@ fn serve(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    crate::setup::hide_window(&mut command);
-    let mut spawned = command.spawn()?;
-    let stdin = spawned.stdin.take().unwrap();
-    let stdout = spawned.stdout.take().unwrap();
-    let mut stderr = spawned.stderr.take().unwrap();
+    authorize()?;
+    let mut spawned = OwnedProcess::spawn(&mut command)?;
+    let stdin = spawned.child_mut().stdin.take().unwrap();
+    let stdout = spawned.child_mut().stdout.take().unwrap();
+    let mut stderr = spawned.child_mut().stderr.take().unwrap();
+    let exit = wire.clone();
+    spawned.watch_exit(move |result| {
+        let reason = match result {
+            Ok(()) => "Language server process exited".into(),
+            Err(error) => format!("Cannot observe language server exit: {error}"),
+        };
+        let _ = exit.send(Input::Wire(Err(reason)));
+    })?;
     *process.lock().unwrap() = Some(spawned);
-    let mut stdin = DeadlineWriter {
+    let stdin = DeadlineWriter {
         inner: stdin,
         process: process.clone(),
         timeout,
@@ -777,6 +854,25 @@ fn serve(
             }
         }
     });
+    let result = serve_protocol(config, root, timeout, rx, events, stdin, &child);
+    let status = child
+        .finish()
+        .context("Language server process cleanup failed")?;
+    if result? {
+        anyhow::ensure!(status.success(), "Language server exited with {status}");
+    }
+    Ok(())
+}
+
+fn serve_protocol(
+    config: ServerConfig,
+    root: PathBuf,
+    timeout: Duration,
+    rx: crate::queue::Receiver<Input>,
+    events: Events,
+    mut stdin: DeadlineWriter,
+    child: &Process,
+) -> Result<bool> {
     let root_uri = uri(&root)?;
     write_message(&mut stdin, &initialize_request(&root, &root_uri, &config))?;
     let mut initialized = false;
@@ -834,9 +930,9 @@ fn serve(
             Some(Input::Overloaded) => bail!("Language server input queue overloaded"),
             Some(Input::Stop) => {
                 if initialized {
-                    shutdown_server(&mut stdin, &rx, &child)?;
+                    shutdown_server(&mut stdin, &rx, child, &config.settings)?;
                 }
-                return Ok(());
+                return Ok(initialized);
             }
             Some(Input::Send(v)) => sync.send(&mut stdin, &v)?,
             Some(Input::Saved(uri, text)) => {
@@ -869,17 +965,9 @@ fn serve(
             Some(Input::Wire(Ok(v))) => {
                 if let Some(method) = v["method"].as_str() {
                     if let Some(id) = v.get("id") {
-                        let result = match method {
-                            "workspace/configuration" => {
-                                Some(configuration_values(&config.settings, &v["params"]))
-                            }
-                            // Capability changes must reach the editor before it
-                            // acknowledges them; an ACK alone leaves completion disabled.
-                            "window/workDoneProgress/create" => Some(Value::Null),
-                            _ => None,
-                        };
-
-                        if let Some(result) = result {
+                        // Capability changes must reach the editor before it
+                        // acknowledges them; an ACK alone leaves completion disabled.
+                        if let Some(result) = automatic_server_reply(&v, &config.settings) {
                             write_message(
                                 &mut stdin,
                                 &json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -1354,6 +1442,7 @@ mod performance_tests {
             tx,
             events,
             stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            stopping: Default::default(),
             process: Default::default(),
             stderr: Default::default(),
             documents: Default::default(),
@@ -1446,7 +1535,7 @@ mod performance_tests {
     }
 }
 
-fn value_volume(value: &Value) -> usize {
+pub(crate) fn value_volume(value: &Value) -> usize {
     match value {
         Value::String(s) => s.len(),
         Value::Array(items) => items.iter().map(value_volume).sum::<usize>() + items.len() * 8,
@@ -1461,7 +1550,7 @@ fn value_volume(value: &Value) -> usize {
 // One lazy watchdog shared by all language servers. It sleeps on a condition
 // variable when no write is active; there is no idle polling or UI-thread wait.
 type WriteRegistry = std::sync::Arc<(std::sync::Mutex<WriteState>, std::sync::Condvar)>;
-type WeakProcess = std::sync::Weak<std::sync::Mutex<Option<std::process::Child>>>;
+type WeakProcess = std::sync::Weak<std::sync::Mutex<Option<OwnedProcess>>>;
 
 #[derive(Default)]
 struct WriteState {
@@ -1502,7 +1591,7 @@ fn write_registry() -> &'static WriteRegistry {
                 if let Some(process) = expired.upgrade()
                     && let Some(child) = process.lock().unwrap().as_mut()
                 {
-                    let _ = child.kill();
+                    let _ = child.terminate();
                 }
             }
         });
@@ -1559,6 +1648,29 @@ impl Write for DeadlineWriter {
 #[cfg(test)]
 mod configuration_tests {
     use super::*;
+
+    #[test]
+    fn same_position_inserts_preserve_order_and_may_precede_one_replacement() {
+        let text = Rope::from_str("abc");
+        let edit = |start, end, new_text: &str| TextEdit {
+            range: Range::new(Position::new(0, start), Position::new(0, end)),
+            new_text: new_text.into(),
+        };
+        let edits = [edit(1, 1, "<"), edit(1, 1, ">"), edit(1, 2, "B")];
+        assert_eq!(
+            ranges(&text, &edits, Encoding::Utf16).unwrap(),
+            [(1..2, "<>B".into())]
+        );
+        assert!(
+            ranges(
+                &text,
+                &[edits[2].clone(), edits[0].clone()],
+                Encoding::Utf16
+            )
+            .is_err()
+        );
+        assert!(ranges(&text, &[edit(0, 2, "A"), edit(1, 3, "B")], Encoding::Utf16).is_err());
+    }
 
     #[test]
     fn requested_configuration_sections_preserve_order_and_unknown_sections() {

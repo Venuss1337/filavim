@@ -22,13 +22,18 @@ $file=Join-Path $root 'src/main.rs'
 $before=(Get-FileHash -LiteralPath $file).Hash
 $report=Join-Path $root 'native-lsp-report.txt'
 $previousOffline=$env:CARGO_NET_OFFLINE
+$previousConfig=$env:FILAVIM_GPUI_CONFIG
 try {
     $env:CARGO_NET_OFFLINE='true'
+    $env:FILAVIM_GPUI_CONFIG=Join-Path (Join-Path $root ([Guid]::NewGuid().ToString())) 'config.toml'
     $process=Start-Process -FilePath $executablePath -ArgumentList @('--lsp-smoke-test',('"'+$report+'"'),('"'+$file+'"')) -WindowStyle Normal -RedirectStandardError (Join-Path $root 'stderr.txt') -PassThru
-    if(!$process.WaitForExit(80000)) { & taskkill /PID $process.Id /T /F | Out-Null; throw 'Real LSP smoke exceeded its bounded deadline' }
+    if(!$process.WaitForExit(80000)) { $process.Kill($true); $process.WaitForExit(); throw 'Real LSP smoke exceeded its bounded deadline' }
     $process.Refresh()
     Get-Content -LiteralPath $report
     if($process.ExitCode -ne 0) {throw "Real LSP smoke failed, exit $($process.ExitCode); inspect $report"}
     if((Get-FileHash -LiteralPath $file).Hash -ne $before){throw 'LSP smoke modified the disk fixture'}
     'Disk fixture unchanged.'
-} finally { $env:CARGO_NET_OFFLINE=$previousOffline }
+} finally {
+    $env:CARGO_NET_OFFLINE=$previousOffline
+    $env:FILAVIM_GPUI_CONFIG=$previousConfig
+}

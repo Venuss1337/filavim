@@ -2316,12 +2316,10 @@ mod tests {
             services.update(&docs);
             let started = Instant::now();
 
-            while !services
-                .diagnostics
-                .iter()
-                .any(|((_, document), (revision, _, _))| {
-                    *document == docs.id() && *revision == docs.editor.buffer.revision
-                })
+            while services
+                .current_diagnostics(docs.id(), docs.editor.buffer.revision)
+                .next()
+                .is_none()
             {
                 services.poll(&mut docs);
                 assert!(
@@ -2434,11 +2432,8 @@ mod tests {
             let start = Instant::now();
 
             while !services
-                .diagnostics
-                .iter()
-                .any(|((server, _), (_, _, items))| {
-                    server.starts_with("ruff@") && !items.is_empty()
-                })
+                .diagnostic_reports()
+                .any(|report| report.server.starts_with("ruff@") && !report.items.is_empty())
             {
                 services.poll(&mut docs);
                 services.update(&docs);

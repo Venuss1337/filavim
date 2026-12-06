@@ -155,12 +155,14 @@ struct DiagnosticSource {
     document: u64,
 }
 
-pub struct DiagnosticReport {
+pub(super) struct StoredDiagnostics {
     pub revision: u64,
     pub encoding: Encoding,
     pub items: Vec<Diagnostic>,
 }
-pub(in crate::gui) struct CurrentDiagnostics<'a> {
+pub struct DiagnosticReport<'a> {
+    pub document: u64,
+    pub revision: u64,
     pub server: &'a str,
     pub encoding: Encoding,
     pub items: &'a [Diagnostic],
@@ -169,7 +171,7 @@ pub(in crate::gui) struct CurrentDiagnostics<'a> {
 #[derive(Default)]
 pub(super) struct DiagnosticStore {
     epochs: BTreeMap<u64, u64>,
-    reports: BTreeMap<DiagnosticSource, DiagnosticReport>,
+    reports: BTreeMap<DiagnosticSource, StoredDiagnostics>,
 }
 
 impl DiagnosticStore {
@@ -180,7 +182,7 @@ impl DiagnosticStore {
     pub(super) fn remove_closed(
         &mut self,
         live: &BTreeSet<u64>,
-    ) -> impl Iterator<Item = DiagnosticReport> {
+    ) -> impl Iterator<Item = StoredDiagnostics> {
         self.epochs.retain(|id, _| live.contains(id));
         self.reports
             .extract_if(.., |source, _| !live.contains(&source.document))
@@ -210,20 +212,16 @@ impl DiagnosticStore {
                 .retire(old);
         }
     }
-    pub(super) fn current(
-        &self,
-        document: u64,
-        revision: u64,
-    ) -> impl Iterator<Item = CurrentDiagnostics<'_>> {
-        self.reports.iter().filter_map(move |(source, report)| {
-            (source.document == document && report.revision == revision).then_some(
-                CurrentDiagnostics {
-                    server: &source.server,
-                    encoding: report.encoding,
-                    items: &report.items,
-                },
-            )
-        })
+    fn reports(&self) -> impl Iterator<Item = DiagnosticReport<'_>> {
+        self.reports
+            .iter()
+            .map(|(source, stored)| DiagnosticReport {
+                server: &source.server,
+                document: source.document,
+                revision: stored.revision,
+                encoding: stored.encoding,
+                items: &stored.items,
+            })
     }
 }
 
@@ -244,16 +242,17 @@ impl Services {
         self.syntax.pairing_token(docs)
     }
 
-    pub fn diagnostic_reports(&self) -> impl Iterator<Item = &DiagnosticReport> {
-        self.diagnostics.reports.values()
+    pub fn diagnostic_reports(&self) -> impl Iterator<Item = DiagnosticReport<'_>> {
+        self.diagnostics.reports()
     }
 
-    pub(in crate::gui) fn current_diagnostics(
+    pub fn current_diagnostics(
         &self,
         document: u64,
         revision: u64,
-    ) -> impl Iterator<Item = CurrentDiagnostics<'_>> {
-        self.diagnostics.current(document, revision)
+    ) -> impl Iterator<Item = DiagnosticReport<'_>> {
+        self.diagnostic_reports()
+            .filter(move |report| report.document == document && report.revision == revision)
     }
     pub fn navigate_diagnostic(&mut self, docs: &mut Documents, backwards: bool) {
         let text = &docs.editor.buffer.text;
@@ -368,7 +367,7 @@ impl Services {
 
 pub(super) struct DiagnosticPublication {
     source: DiagnosticSource,
-    server_started: std::time::Instant,
+    server_started: Option<std::time::Instant>,
     epoch: u64,
     revision: u64,
     encoding: Encoding,
@@ -395,7 +394,7 @@ impl Services {
                             server: key.to_owned(),
                             document,
                         },
-                        server_started: s.started,
+                        server_started: Some(s.started),
                         epoch: self.diagnostics.epoch(document),
                         revision: synced.revision,
                         encoding: s.encoding,
@@ -415,22 +414,21 @@ impl Services {
     ) -> bool {
         let source = publication.source;
         if self.diagnostics.epoch(source.document) != publication.epoch
-            || !self
-                .runtimes
-                .active
-                .get(&source.server)
-                .is_some_and(|server| {
-                    server.started == publication.server_started && !server.stopped
-                })
-            || !docs
+            || publication.server_started.is_some_and(|started| {
+                self.runtimes
+                    .active
+                    .get(&source.server)
+                    .is_none_or(|server| server.started != started || server.stopped)
+            })
+            || docs
                 .get(source.document)
-                .is_some_and(|editor| editor.buffer.revision == publication.revision)
+                .is_none_or(|editor| editor.buffer.revision != publication.revision)
         {
             self.retire(items);
             return false;
         }
 
-        let report = DiagnosticReport {
+        let report = StoredDiagnostics {
             revision: publication.revision,
             encoding: publication.encoding,
             items,
@@ -475,7 +473,7 @@ mod tests {
                 server: "fixture".into(),
                 document: d.id(),
             },
-            DiagnosticReport {
+            StoredDiagnostics {
                 revision: 0,
                 encoding: Encoding::Utf16,
                 items: vec![
@@ -501,5 +499,83 @@ mod tests {
         s.dismiss();
         assert!(s.panel.is_none());
         assert_eq!(d.editor.buffer.text, before);
+    }
+}
+
+#[cfg(test)]
+mod replay_benchmark {
+    use super::*;
+    use crate::buffer::Buffer;
+    use serde_json::json;
+
+    #[test]
+    #[ignore = "release-only individual-sample backend/services replay; excludes GPU/display"]
+    fn native_services_latency_replay() {
+        for loaded in [false, true] {
+            let mut config = crate::config::Config::default();
+            config.lsp.enabled = false;
+            config.syntax = loaded;
+            let mut docs = Documents::new(crate::gui::model::Model::new(config).unwrap());
+            docs.add(
+                Buffer::new(
+                    ropey::Rope::from_str(&"fn main() { let value = 42; }\n".repeat(10_000)),
+                    Some("replay.rs".into()),
+                ),
+                true,
+            )
+            .unwrap();
+            let mut services = Services::new(PathBuf::from("."));
+
+            if loaded {
+                let diagnostic = json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"message":"synthetic diagnostic","severity":1});
+                services.submit(
+                    "stress".into(),
+                    Job::Diagnostics {
+                        publication: DiagnosticPublication {
+                            source: DiagnosticSource {
+                                server: "fixture".into(),
+                                document: docs.id(),
+                            },
+                            server_started: None,
+                            epoch: 0,
+                            revision: 0,
+                            encoding: Encoding::Utf16,
+                        },
+                        value: Value::Array(vec![diagnostic; 50_000]),
+                    },
+                );
+            }
+
+            let mut samples = Vec::with_capacity(10_000);
+
+            for i in 0..10_000 {
+                let start = std::time::Instant::now();
+                docs.editor.buffer.insert("x");
+                if i % 64 == 0 {
+                    docs.editor.buffer.end_group();
+                }
+                services.update(&docs);
+                services.poll(&mut docs);
+                let e = &docs.editor;
+                let _fragment = crate::gui::viewport::VisibleLine::new(
+                    &e.buffer,
+                    0,
+                    e.buffer.column(4).saturating_sub(60),
+                    80,
+                    4,
+                );
+                samples.push(start.elapsed().as_nanos());
+            }
+
+            samples.sort_unstable();
+            println!(
+                "services_replay loaded={loaded} samples={} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
+                samples.len(),
+                samples[5000],
+                samples[9500],
+                samples[9900],
+                samples[9999]
+            );
+        }
     }
 }

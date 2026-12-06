@@ -1,8 +1,7 @@
 //! Runtime selection, process lifetime and document synchronization. Server events are
 //! collected fairly before dispatch, so applying an event cannot change the collection order.
 use super::{
-    Buffer, Choice, Documents, Encoding, Kind, Row, ServerPoll, Services, Value, background, json,
-    lsp,
+    Buffer, Choice, Documents, Encoding, Row, ServerPoll, Services, Value, background, json, lsp,
 };
 use crate::gui::toast;
 use std::{
@@ -462,12 +461,7 @@ impl Services {
             desired.extend(self.runtimes.active.keys().cloned());
         }
         desired.extend(self.workspace.leased_servers().iter().cloned());
-        desired.extend(
-            self.pending
-                .values()
-                .filter(|p| p.kind == Kind::Execute)
-                .map(|p| p.server.clone()),
-        );
+        desired.extend(self.pending.executing_servers().cloned());
         let obsolete: Vec<_> = self
             .runtimes
             .active
@@ -540,7 +534,7 @@ impl Services {
         server.record_stop(&message, self.shutting_down);
 
         self.diagnostics.remove_server(key);
-        self.pending.retain(|_, p| p.server != key);
+        self.pending.forget_server(key);
         if let Some(session) = &mut self.completion {
             session.sources.remove(key);
         }
@@ -759,7 +753,7 @@ impl Services {
                 .retiring
                 .insert(key.into(), server.client.stopped.clone());
             self.runtimes.retired.push(server.client);
-            self.pending.retain(|_, p| p.server != key);
+            self.pending.forget_server(key);
             self.diagnostics.remove_server(key);
 
             if self
@@ -859,7 +853,7 @@ impl Services {
             self.runtimes.retired.push(server.client);
         }
 
-        self.pending.clear();
+        self.pending = Default::default();
         self.accept_when_ready = None;
         self.diagnostics.retire_reports(&mut self.preparation);
         self.panel = None;

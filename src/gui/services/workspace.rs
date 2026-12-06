@@ -408,20 +408,8 @@ impl Services {
             .filter(|d| approval.plan.steps.iter().any(|s| s.touches(&d.path)))
             .map(|d| d.id)
             .collect();
-        let cancelled: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|(_, p)| p.kind != Kind::Execute && affected.contains(&p.document))
-            .map(|(id, _)| *id)
-            .collect();
-
-        for id in cancelled {
-            if let Some(p) = self.pending.remove(&id)
-                && let Some(server) = self.runtimes.active.get(&p.server)
-            {
-                server.client.cancel(id);
-            }
-        }
+        self.pending
+            .cancel_workspace_conflicts(&self.runtimes, &affected);
 
         self.completion = None;
         self.panel = None;

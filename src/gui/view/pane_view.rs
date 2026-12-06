@@ -80,12 +80,10 @@ impl EditorView {
                 };
                 self.model.panes.grow(amount);
             }
-            Action::CloseView => {
-                if self.model.close_pane() {
-                    self.split_bounds.clear();
-                    self.dragging_split = None;
-                    self.changed_pane(old, cx);
-                }
+            Action::CloseView if self.model.close_pane() => {
+                self.split_bounds.clear();
+                self.dragging_split = None;
+                self.changed_pane(old, cx);
             }
             _ => {}
         }

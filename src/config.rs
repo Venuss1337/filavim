@@ -201,7 +201,8 @@ impl Config {
             cursor.remove("intensity");
         }
 
-        let mut options = toml::map::Map::new();
+        // Named appearance options share the theme table with per-role color overrides.
+        let mut appearance_options = toml::map::Map::new();
 
         if let Some(theme) = document
             .get_mut("theme")
@@ -216,12 +217,13 @@ impl Config {
                 "surfaces",
             ] {
                 if let Some(value) = theme.remove(key) {
-                    options.insert(key.into(), value);
+                    appearance_options.insert(key.into(), value);
                 }
             }
         }
 
-        let appearance: crate::appearance::ThemeConfig = toml::Value::Table(options).try_into()?;
+        let appearance: crate::appearance::ThemeConfig =
+            toml::Value::Table(appearance_options).try_into()?;
         let mut config: Self = document.try_into()?;
         config.appearance = appearance;
         config.validate()?;

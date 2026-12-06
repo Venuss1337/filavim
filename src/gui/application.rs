@@ -349,7 +349,7 @@ pub(super) fn drag_window(window: &Window) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows_sys::Win32::UI::{
             Input::KeyboardAndMouse::ReleaseCapture,
-            WindowsAndMessaging::{PostMessageW, SC_MOVE, WM_SYSCOMMAND},
+            WindowsAndMessaging::{HTCAPTION, PostMessageW, SC_MOVE, WM_SYSCOMMAND},
         };
         let Ok(handle) = HasWindowHandle::window_handle(window) else {
             return;
@@ -365,7 +365,7 @@ pub(super) fn drag_window(window: &Window) {
             PostMessageW(
                 handle.hwnd.get() as _,
                 WM_SYSCOMMAND,
-                (SC_MOVE | 2) as usize,
+                (SC_MOVE | HTCAPTION) as usize,
                 0,
             );
         }

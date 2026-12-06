@@ -12,7 +12,8 @@ pub fn hide_window(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
     let _ = command;
@@ -44,8 +45,8 @@ pub fn executable(name: &str) -> Option<PathBuf> {
 }
 
 struct Captured {
-    output: Vec<u8>,
-    error: Vec<u8>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
     truncated: bool,
 }
 
@@ -91,10 +92,10 @@ fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Capt
 
         thread::sleep(Duration::from_millis(10));
     };
-    let (output, out_cut) = stdout
+    let (output, stdout_truncated) = stdout
         .join()
         .map_err(|_| anyhow::anyhow!("Output reader stopped"))??;
-    let (error, err_cut) = stderr
+    let (error, stderr_truncated) = stderr
         .join()
         .map_err(|_| anyhow::anyhow!("Error reader stopped"))??;
 
@@ -106,18 +107,18 @@ fn capture(mut command: Command, timeout: Duration, limit: usize) -> Result<Capt
     }
 
     Ok(Captured {
-        output,
-        error,
-        truncated: out_cut || err_cut,
+        stdout: output,
+        stderr: error,
+        truncated: stdout_truncated || stderr_truncated,
     })
 }
 
 /// Bounded human-readable output, with an explicit truncation notice.
 pub fn run(command: Command, timeout: Duration) -> Result<String> {
     let captured = capture(command, timeout, 512 * 1024)?;
-    let mut text = String::from_utf8_lossy(&captured.output).into_owned();
-    if !captured.error.is_empty() {
-        text.push_str(&String::from_utf8_lossy(&captured.error));
+    let mut text = String::from_utf8_lossy(&captured.stdout).into_owned();
+    if !captured.stderr.is_empty() {
+        text.push_str(&String::from_utf8_lossy(&captured.stderr));
     }
     if captured.truncated {
         text.push_str("\n[output truncated]\n");
@@ -132,7 +133,7 @@ pub fn run_data(command: Command, timeout: Duration, limit: usize) -> Result<Str
     if captured.truncated {
         bail!("Process output exceeds {limit} bytes; data unavailable");
     }
-    String::from_utf8(captured.output).context("Process data is not UTF-8")
+    String::from_utf8(captured.stdout).context("Process data is not UTF-8")
 }
 
 pub struct Package {

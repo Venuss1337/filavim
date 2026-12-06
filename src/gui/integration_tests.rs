@@ -100,7 +100,7 @@ fn gpui_async_save_preserves_newer_edits(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.editor.buffer.text.to_string(), "newseed");
         assert!(v.model.editor.buffer.dirty());
-        assert!(!v.busy);
+        assert!(!v.files.has_pending_job());
     });
 }
 #[gpui::test]
@@ -391,15 +391,15 @@ fn gpui_recovery_opens_dirty_copy_and_changed_disk_enters_conflict_flow(cx: &mut
 fn gpui_forced_close_does_not_retire_a_pending_save_owner(cx: &mut TestAppContext) {
     let (view, cx) = fixture(cx, "pending", None);
     let id = view.read_with(cx, |v, _| v.model.id());
-    view.update(cx, |v, _| v.busy = true);
+    view.update(cx, |v, _| v.files.job_document = Some(v.model.id()));
     cx.update(|window, app| view.update(app, |v, cx| v.command("q!".into(), window, cx)));
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.id(), id);
-        assert!(!v.quitting);
+        assert!(!v.files.quitting);
         assert_eq!(v.model.editor.buffer.text.to_string(), "pending");
         assert!(v.model.editor.error);
     });
-    view.update(cx, |v, _| v.busy = false);
+    view.update(cx, |v, _| v.files.job_document = None);
 }
 
 #[gpui::test(seeds(0, 23))]
@@ -476,7 +476,7 @@ fn gpui_search_does_not_block_save_and_tab_switch_preserves_both_owners(cx: &mut
         v.model.editor.last_search = "match".into();
         let save = v.model.editor.save(Some(path.clone()), false).unwrap();
         v.request(save, cx);
-        assert!(v.busy);
+        assert!(v.files.has_pending_job());
         v.document_search(false, None, cx);
         v.model
             .add(Buffer::new(Rope::from_str("other"), None), true)
@@ -521,7 +521,7 @@ fn gpui_cancel_application_close_preserves_multiple_dirty_documents(cx: &mut Tes
     cx.simulate_keystrokes("escape");
     view.read_with(cx, |v, _| {
         assert_eq!(v.model.dirty_ids(), ids);
-        assert!(!v.quit_when_clean);
+        assert!(!v.files.quit_when_clean);
         assert!(v.confirmation.is_none());
         assert!(
             v.model
@@ -733,7 +733,7 @@ fn gpui_workspace_approve_rename_blocks_input_and_save_until_reconciled(cx: &mut
     view.update(cx, |v, cx| {
         let request = v.model.editor.save(None, false).unwrap();
         v.request(request, cx);
-        assert!(!v.busy);
+        assert!(!v.files.has_pending_job());
     });
     workspace_finish(&view, cx);
     view.read_with(cx, |v, _| {

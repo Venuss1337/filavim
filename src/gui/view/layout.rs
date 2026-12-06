@@ -330,7 +330,7 @@ impl Render for EditorView {
             if editor.buffer.dirty() { "  [+]" } else { "" },
             if let Some(status) = self.services.workspace_status() {
                 format!("  ·  {status}")
-            } else if self.busy || self.tool_busy {
+            } else if self.files.has_pending_job() || self.tool_busy {
                 "  ·  Working…".into()
             } else {
                 String::new()

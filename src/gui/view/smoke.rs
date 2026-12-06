@@ -29,7 +29,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.busy && self.model.editor.document_id > 0,
+            !self.files.has_pending_job() && self.model.editor.document_id > 0,
             "fixture has not loaded"
         );
         let initial = self.model.id();
@@ -172,7 +172,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.busy, "native save still pending");
+        anyhow::ensure!(!self.files.has_pending_job(), "native save still pending");
         anyhow::ensure!(self.model.order.len() == 2, "native tab state lost");
         anyhow::ensure!(
             !self.model.editor.buffer.dirty(),
@@ -332,7 +332,7 @@ impl EditorView {
                     manager.submit(crate::lsp_manager::Operation::TrustWorkspace(true));
                 }
 
-                if self.busy || !self.services.completion_ready(&self.model) {
+                if self.files.has_pending_job() || !self.services.completion_ready(&self.model) {
                     return Ok(0);
                 }
 
@@ -559,7 +559,7 @@ impl EditorView {
             self.model.editor.buffer.text.len_chars(),
             self.model.editor.buffer.text.len_lines(),
             self.viewport.cache.as_ref().map_or(0, |c| c.lines.len()),
-            self.busy,
+            self.files.has_pending_job(),
             self.model.editor.error,
             self.model.editor.message,
             self.viewport.shaped_rows,

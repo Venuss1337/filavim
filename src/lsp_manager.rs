@@ -1460,8 +1460,18 @@ fn cleanup(data: &Path, store: &Store, cancel: &AtomicBool, report: &impl Fn(&st
     Ok(())
 }
 
+pub(crate) struct GenerationLease(std::fs::File);
+
+impl Drop for GenerationLease {
+    fn drop(&mut self) {
+        // A fork can briefly share this open file description. End our lease at
+        // server teardown even if another descriptor has yet to close.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold managed generations against cleanup for the lifetime of a server process.
-pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<std::fs::File>> {
+pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<GenerationLease>> {
     let mut directories = BTreeSet::new();
 
     for path in std::iter::once(command).chain(args.iter().map(Path::new)) {
@@ -1485,7 +1495,7 @@ pub(crate) fn generation_leases(command: &Path, args: &[String]) -> Result<Vec<s
             file.try_lock_shared()
                 .context("Managed generation is being removed; refresh language tools")?;
 
-            Ok(file)
+            Ok(GenerationLease(file))
         })
         .collect()
 }
@@ -1882,11 +1892,17 @@ mod tests {
             },
         );
         let leases = generation_leases(&leased.join("server"), &[]).unwrap();
+        // Model a duplicated descriptor surviving its owner, as can happen across fork.
+        let _duplicate = leases[0].0.try_clone().unwrap();
+        let other_server = generation_leases(&leased.join("server"), &[]).unwrap();
         cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
         assert!(active.exists());
         assert!(leased.exists());
         assert!(!unused.exists());
         drop(leases);
+        cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert!(leased.exists());
+        drop(other_server);
         cleanup(temp.path(), &store, &AtomicBool::new(false), &|_| {}).unwrap();
         assert!(!leased.exists());
         assert!(active.exists());

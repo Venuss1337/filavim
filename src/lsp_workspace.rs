@@ -133,6 +133,7 @@ struct ApprovalBaseline {
     parents: BTreeMap<PathBuf, DirectoryIdentity>,
 }
 
+/// Ordered steps and the observations the worker must revalidate after approval.
 pub struct Plan {
     pub steps: Vec<Step>,
     pub confirmations: Vec<String>,
@@ -162,6 +163,8 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
+/// One change to reconcile. Displaced paths must be detached from their open buffers
+/// before replaying the operation. An overwrite can displace a file even if its rename fails.
 pub struct Applied {
     pub step: Step,
     pub baselines: BTreeMap<PathBuf, DiskState>,
@@ -185,6 +188,8 @@ impl Applied {
     }
 }
 
+/// Effects in execution order, including any irreversible part of the failing change.
+/// Baselines and backup locations describe what the worker actually observed on disk.
 pub struct Outcome {
     pub applied: Vec<Applied>,
     pub failure: Option<Failure>,

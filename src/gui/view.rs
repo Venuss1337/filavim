@@ -9,6 +9,7 @@ mod files;
 mod interaction;
 mod layout;
 mod overlays;
+mod pane_view;
 mod rendering;
 mod smoke;
 
@@ -84,14 +85,13 @@ pub struct EditorView {
     wallpaper: Entity<super::wallpaper::Wallpaper>,
 
     viewport: TextViewport,
+    parked_viewports: std::collections::BTreeMap<super::panes::PaneId, TextViewport>,
+    split_bounds: std::collections::BTreeMap<u64, Bounds<Pixels>>,
+    dragging_split: Option<(u64, super::panes::Axis)>,
 
     files: FileLifecycle,
     prompt: bool,
     dragging: bool,
-    // Wheel events can move less than one row or column. Carry the remainder to the next event.
-    scroll_y: f32,
-    scroll_x: f32,
-
     pub painted_frames: u64,
 
     confirmation: Option<Confirmation>,
@@ -174,11 +174,12 @@ impl EditorView {
             wallpaper,
             focus,
             viewport: TextViewport::new(),
+            parked_viewports: Default::default(),
+            split_bounds: Default::default(),
+            dragging_split: None,
             files: Default::default(),
             prompt: false,
             dragging: false,
-            scroll_y: 0.,
-            scroll_x: 0.,
             painted_frames: 0,
             confirmation: None,
             recovery: if cfg!(test) {

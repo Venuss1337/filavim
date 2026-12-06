@@ -126,6 +126,21 @@ search has its own debounced generation/task and never holds the file busy flag.
 Ordinary Open adds or switches a document; reload uses document/revision validation.
 Save/search results route to their owning document, including inactive tabs.
 
+[Documents](../src/gui/documents.rs) owns one model per live tab. A
+[pane](../src/gui/panes.rs) holds the ID of a displayed document and its parked
+cursor, selection and scroll position. Focus parks the outgoing position and
+projects the next one through the document's bounded edit journal. All edits,
+undo history, revisions, saving, recovery and LSP identity belong to the document.
+Closing or collapsing panes changes the layout alone. Closing a tab reconciles
+every pane showing it.
+
+[Pane rendering](../src/gui/view/pane_view.rs) uses one viewport cache per visible
+pane. The focused cache owns current hit testing and input geometry. Parked
+caches shape visible rows from the same authoritative buffers. Parsed syntax
+generations invalidate only the matching document's visible caches. The focused
+pane owns completion and other document-scoped popups. Changing pane focus
+cancels the outgoing pending requests before synchronizing the next view.
+
 File-backed Buffers retain the disk state returned by a verified open or save.
 `files::DiskState` combines streaming SHA-256 content verification with creation
 and modification metadata plus platform file identity; typing does not read disk. Save jobs carry the expected

@@ -31,6 +31,11 @@ Opening another file preserves unsaved documents in independent tabs. Document
 and window closure offer Save/Discard/Cancel. Ctrl-Tab switches documents; Ctrl-W
 closes one. Ctrl-Shift-O opens a project and Ctrl-E focuses its explorer.
 
+Use `:Split` for stacked panes or `:VSplit` for side-by-side panes. `Space s h`
+and `Space s v` are the default shortcuts. Click a pane or use `Space s n` and
+`Space s p` to change focus. Drag a divider or use `Space s +` and `Space s -`
+to resize it. `Space s x` closes the active pane. `:OnlyPane` returns to one pane.
+
 The viewport uses embedded **Agave Nerd Font Mono**, native text shaping,
 line numbers, mouse positioning/Visual selection, two-axis scrolling and a
 native block/bar cursor with optional Neovide-inspired animated cursor smear. The default theme is Cyberdream Dark; Muted, Light and Rosé Pine Moon remain selectable.
@@ -40,7 +45,7 @@ highlighting, project search, language intelligence, and Git commands.
 `:Commands` lists available commands. Try `:Files query`, `:Grep regex`,
 `:Diagnostics`, `:LspInfo`, or `:GitStatus`.
 
-Splits, recent-file history, snippet browsing, and Git hunk controls remain
+Recent-file history, snippet browsing, and Git hunk controls remain
 outstanding. Font provenance and licenses are in [assets/fonts](assets/fonts/README.md).
 Historical checkpoints [1](GPUI_CHECKPOINT1.md), [2](GPUI_CHECKPOINT2.md), and
 [3–4](GPUI_CHECKPOINTS_3_4.md) record earlier development and validation.

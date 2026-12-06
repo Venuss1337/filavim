@@ -185,6 +185,14 @@ impl EditorView {
             "new" | "enew" | "new!" => {
                 let _ = self.model.add(crate::buffer::Buffer::default(), true);
             }
+            "VSplit" => self.pane_action(Action::SplitVertical, cx),
+            "Split" => self.pane_action(Action::SplitHorizontal, cx),
+            "NextPane" => self.pane_action(Action::FocusNext, cx),
+            "PreviousPane" => self.pane_action(Action::FocusPrevious, cx),
+            "GrowPane" => self.pane_action(Action::GrowSplit, cx),
+            "ShrinkPane" => self.pane_action(Action::ShrinkSplit, cx),
+            "ClosePane" => self.pane_action(Action::CloseView, cx),
+            "OnlyPane" => self.keep_active_pane(cx),
             "Buffers" => {
                 let rows = self
                     .model
@@ -214,6 +222,14 @@ impl EditorView {
                     "OpenProject",
                     "Explorer",
                     "Buffers",
+                    "Split",
+                    "VSplit",
+                    "NextPane",
+                    "PreviousPane",
+                    "GrowPane",
+                    "ShrinkPane",
+                    "ClosePane",
+                    "OnlyPane",
                     "Files",
                     "Diagnostics",
                     "DiagnosticNext",
@@ -371,6 +387,9 @@ impl EditorView {
 
                         if appearance {
                             v.viewport.invalidate_appearance();
+                            for viewport in v.parked_viewports.values_mut() {
+                                viewport.invalidate_appearance();
+                            }
                             v.wallpaper.update(cx, |wallpaper, cx| {
                                 wallpaper.configure(&config, v.theme, false, cx)
                             });

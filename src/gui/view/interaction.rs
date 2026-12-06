@@ -288,6 +288,13 @@ impl EditorView {
                 Action::SignatureHelp => self.services.request(&self.model, Kind::Signature, None),
                 Action::LspInfo => self.services.info(&self.model),
                 Action::Projects => self.project_picker(cx),
+                Action::SplitVertical
+                | Action::SplitHorizontal
+                | Action::FocusNext
+                | Action::FocusPrevious
+                | Action::GrowSplit
+                | Action::ShrinkSplit
+                | Action::CloseView => self.pane_action(action, cx),
                 Action::NextBuffer => self.model.cycle(false),
                 Action::PreviousBuffer => self.model.cycle(true),
                 Action::CloseBuffer => self.close_document(self.model.id(), window, cx),
@@ -380,33 +387,7 @@ impl EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dismiss_popup();
-        let delta = event.delta.pixel_delta(px(self.line_height()));
-        let mut x: f32 = delta.x.into();
-        let mut y: f32 = delta.y.into();
-        if event.modifiers.shift && x == 0. {
-            std::mem::swap(&mut x, &mut y);
-        }
-        self.scroll_y -= y / self.line_height();
-        self.scroll_x -= x / f32::from(self.viewport.cell).max(1.);
-        let whole_rows = self.scroll_y.trunc() as isize;
-        let whole_columns = self.scroll_x.trunc() as isize;
-        self.scroll_y -= whole_rows as f32;
-        self.scroll_x -= whole_columns as f32;
-
-        if whole_columns != 0 || whole_rows != 0 {
-            let editor = &mut self.model.editor;
-            editor.top = editor
-                .top
-                .saturating_add_signed(whole_rows)
-                .min(editor.buffer.text.len_lines().saturating_sub(1));
-            editor.left = editor
-                .left
-                .saturating_add_signed(whole_columns)
-                .min(10_000_000);
-            self.viewport.follow_cursor = false;
-            cx.notify();
-        }
+        self.scroll_pane(self.model.panes.active(), event, cx);
     }
 
     pub(super) fn input_enabled(&self) -> bool {

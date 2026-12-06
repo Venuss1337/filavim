@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 /// Parser output for one document revision. Highlight ranges are UTF-8 bytes.
 pub struct SyntaxSnapshot {
+    pub generation: u64,
     pub revision: u64,
     pub highlights: Vec<Highlight>,
 }
@@ -34,6 +35,9 @@ impl DocumentSyntax {
     pub(super) fn retain_documents(&mut self, live: &BTreeSet<u64>) {
         self.snapshots.retain(|id, _| live.contains(id));
         self.requests.retain(|id, _| live.contains(id));
+        if let Some(worker) = &self.worker {
+            worker.retain_documents(live);
+        }
     }
 
     pub(super) fn invalidate(&mut self, document: u64) {
@@ -41,11 +45,7 @@ impl DocumentSyntax {
         self.snapshots.remove(&document);
     }
 
-    pub(super) fn schedule(&mut self, editor: &crate::editor::Editor, live: &BTreeSet<u64>) {
-        if let Some(worker) = &self.worker {
-            worker.retain_documents(live);
-        }
-
+    pub(super) fn schedule(&mut self, editor: &crate::editor::Editor) {
         let id = editor.document_id;
         let buffer = &editor.buffer;
 
@@ -84,7 +84,7 @@ impl DocumentSyntax {
         );
     }
 
-    pub(super) fn poll(&mut self, docs: &Documents, epoch: &mut u64) -> bool {
+    pub(super) fn poll(&mut self, docs: &Documents) -> bool {
         let mut changed = false;
 
         if let Some(syntax) = &self.worker {
@@ -98,11 +98,11 @@ impl DocumentSyntax {
                     self.snapshots.insert(
                         result.document,
                         SyntaxSnapshot {
+                            generation: result.generation,
                             revision: result.revision,
                             highlights: result.highlights,
                         },
                     );
-                    *epoch += 1;
                     changed = true;
                 }
             }

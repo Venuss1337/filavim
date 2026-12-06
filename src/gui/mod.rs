@@ -11,6 +11,7 @@ pub mod documents;
 pub mod explorer;
 pub mod io;
 pub mod model;
+pub mod panes;
 pub mod popup;
 pub mod services;
 pub mod toast;

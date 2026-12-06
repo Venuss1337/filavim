@@ -408,16 +408,13 @@ impl Action {
         use Action::*;
 
         match self {
-            SplitVertical | SplitHorizontal | FocusNext | FocusPrevious | GrowSplit
-            | ShrinkSplit => Some("Split editors are not available in the native application yet"),
             Terminal => Some("The native terminal is planned for a later milestone"),
             Snippets => Some("The native snippet browser is not available yet"),
             RecentFiles => Some("Native recent-file history is not available yet"),
             NewTab | NextTab | PreviousTab => {
                 Some("Tab-page actions are not available; use document buffer actions")
             }
-            CloseView | Refresh | CreateFile | CreateDirectory | RenameFile | DeleteFile
-            | ParentDirectory => {
+            Refresh | CreateFile | CreateDirectory | RenameFile | DeleteFile | ParentDirectory => {
                 Some("This action has no native keyboard implementation; use the explorer controls")
             }
             ToggleComment | Unindent | ClearInput | Complete | Hover | Definition
@@ -428,7 +425,8 @@ impl Action {
             | Delete | Backspace | DeleteLine | Newline | OpenBelow | Tab | Undo | Redo | Copy
             | Cut | Paste | Save | Quit | New | Help | Submit | SearchNext | Noop | FindFiles
             | LiveGrep | Buffers | Palette | Projects | Explorer | CloseBuffer | NextBuffer
-            | PreviousBuffer => None,
+            | PreviousBuffer | SplitVertical | SplitHorizontal | FocusNext | FocusPrevious
+            | GrowSplit | ShrinkSplit | CloseView => None,
         }
     }
 }
@@ -793,7 +791,6 @@ mod availability_tests {
 
         for action in [
             Action::Terminal,
-            Action::SplitVertical,
             Action::Snippets,
             Action::RecentFiles,
             Action::NewTab,

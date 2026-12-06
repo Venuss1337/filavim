@@ -84,6 +84,54 @@ fn gpui_completion_persists_navigates_accepts_and_keeps_focus(cx: &mut TestAppCo
     });
 }
 #[gpui::test]
+fn gpui_panes_share_edits_and_keep_dirty_tabs(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "one", None);
+    let command = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, app| view.update(app, |v, cx| v.command(name.into(), window, cx)));
+        cx.run_until_parked();
+    };
+
+    let original = view.read_with(cx, |v, _| (v.model.id(), v.model.panes.active()));
+    command(cx, "VSplit");
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("é");
+    cx.simulate_keystrokes("escape");
+    command(cx, "PreviousPane");
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.model.id(), v.model.panes.active()), original);
+        assert_eq!(v.model.editor.buffer.text.to_string(), "éone");
+        assert!(v.viewport.cache.is_some());
+        assert_eq!(v.parked_viewports.len(), 1);
+    });
+    cx.simulate_keystrokes("u");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.text.to_string(), "one")
+    });
+
+    command(cx, "Split");
+    let other = view.update(cx, |v, cx| {
+        let id = v.model.add(Buffer::new(Rope::new(), None), true).unwrap();
+        v.reconcile_editor_state(cx);
+        id
+    });
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("dirty second tab");
+    cx.simulate_keystrokes("escape");
+    command(cx, "ClosePane");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.id(), original.0);
+        let editor = v.model.get(other).unwrap();
+        assert_eq!(editor.buffer.text.to_string(), "dirty second tab");
+        assert!(editor.buffer.dirty());
+    });
+    command(cx, "OnlyPane");
+    view.read_with(cx, |v, _| {
+        assert!(v.model.panes.neighbor(false).is_none());
+        assert_eq!(v.model.order.len(), 2);
+    });
+}
+
+#[gpui::test]
 fn gpui_async_save_preserves_newer_edits(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("saved.txt");

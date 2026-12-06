@@ -103,41 +103,6 @@ impl EditorView {
             .into_any_element()
     }
 
-    fn editor_pane(&self, cx: &Context<Self>) -> Div {
-        let pre = cx.entity();
-        let paint = cx.entity();
-        div()
-            .relative()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_hidden()
-            .cursor(CursorStyle::IBeam)
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _, _, _| view.dragging = false),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|view, _, _, _| view.dragging = false),
-            )
-            .on_scroll_wheel(cx.listener(Self::wheel))
-            .child(
-                canvas(
-                    move |b, w, cx| {
-                        pre.update(cx, |view, cx| view.prepare(b, w, cx));
-                    },
-                    move |b, (), w, cx| {
-                        let focus = paint.read(cx).focus.clone();
-                        w.handle_input(&focus, ElementInputHandler::new(b, paint.clone()), cx);
-                        paint.update(cx, |view, cx| view.paint(b, w, cx));
-                    },
-                )
-                .size_full(),
-            )
-    }
-
     fn title_bar(&self, title_height: f32, cx: &Context<Self>) -> Stateful<Div> {
         let tabs = self.document_tabs(title_height, cx);
         div()
@@ -393,6 +358,14 @@ impl Render for EditorView {
                     }
                 }
 
+                if let Some((id, axis)) = v.dragging_split {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        v.resize_split(id, axis, event.position, cx);
+                    } else {
+                        v.dragging_split = None;
+                    }
+                }
+
                 if v.resizing {
                     v.explorer.width = f32::from(event.position.x).clamp(140., 600.);
                     cx.notify();
@@ -402,6 +375,7 @@ impl Render for EditorView {
                 MouseButton::Left,
                 cx.listener(|v, _, _, _| {
                     v.resizing = false;
+                    v.dragging_split = None;
                     v.title_drag = None;
                 }),
             )
@@ -409,6 +383,7 @@ impl Render for EditorView {
                 MouseButton::Left,
                 cx.listener(|v, _, _, _| {
                     v.resizing = false;
+                    v.dragging_split = None;
                     v.title_drag = None;
                 }),
             )
@@ -425,7 +400,14 @@ impl Render for EditorView {
                             cx.listener(|v, _, _, _| v.resizing = true),
                         ))
                     })
-                    .child(self.editor_pane(cx)),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.pane_layout(self.model.panes.layout(), cx)),
+                    ),
             )
             .children(self.manager_notice(cx))
             .child(

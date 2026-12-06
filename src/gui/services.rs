@@ -100,7 +100,6 @@ pub struct Services {
     preparation: ResponseWorker,
 
     serial: u64,
-    pub epoch: u64,
     pub message: Option<String>,
 
     shutting_down: bool,
@@ -130,7 +129,6 @@ impl Services {
             diagnostics: Default::default(),
             panel: None,
             serial: 0,
-            epoch: 0,
             message: None,
             shutting_down: false,
             completion: None,
@@ -159,7 +157,9 @@ impl Services {
         self.syntax.retain_documents(&live);
         self.diagnostics
             .retain_documents(&live, &mut self.preparation);
-        self.syntax.schedule(&docs.editor, &live);
+        for editor in docs.panes.documents().filter_map(|id| docs.get(id)) {
+            self.syntax.schedule(editor);
+        }
         self.reconcile_language_ui(docs);
 
         self.synchronize_servers(docs, &live);
@@ -172,7 +172,7 @@ impl Services {
         let reaped = self.runtimes.reap_stopped(&mut self.preparation);
 
         let mut changed = self.poll_manager(docs);
-        changed |= self.syntax.poll(docs, &mut self.epoch);
+        changed |= self.syntax.poll(docs);
         let transport = self.poll_language_servers(docs);
         changed |= transport.changed;
         changed |= self.publish_prepared(docs);

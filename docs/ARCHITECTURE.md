@@ -84,7 +84,7 @@ Model's text methods. User character typing reaches `Editor::type_character` and
 paths so pairing is not recursively applied. Do not add another Vim dispatcher.
 
 Buffer edits update revision, undo state, bounded edit history and display caches.
-`EditorView::changed` calls `Services::update`, advances automatic completion when
+`EditorView::reconcile_editor_state` calls `Services::update`, advances automatic completion when
 logical identity changes, and requests a GPUI update. Rendering consumes the real
 buffer through visible fragments, not a second document representation.
 
@@ -136,7 +136,7 @@ Dirty close/quit uses the existing confirmation flow; never bypass it to simplif
 
 ### Recovery snapshots
 
-`recovery.rs` owns a coalescing local snapshot worker. `EditorView::changed`
+`recovery.rs` owns a coalescing local snapshot worker. `EditorView::reconcile_editor_state`
 publishes changed Rope roots for active and inactive documents, and publishes
 removals after save or deliberate close/discard. A 750ms debounce is capped at
 two seconds during sustained typing. Each document snapshot is limited to 16 MiB
@@ -165,7 +165,7 @@ operations. Managed tools can be staged and probed in isolated temporary workspa
 
 Completion flow:
 
-1. `changed` / typed triggers / explicit invocation reach `automatic_completion`
+1. `reconcile_editor_state` / typed triggers / explicit invocation reach `automatic_completion`
    or `request_completion` after document reconciliation.
 2. A compatible `Session` persists across prefix edits. Existing sources filter
    immediately; contextual local TypeScript keywords can publish without an LSP.
@@ -251,7 +251,7 @@ server. Confirm wallpaper remains visible through the panel and idle work stops.
 
 Use the ownership table to choose a file, search its responsible symbol and callers,
 then inspect the closest tests. For example, completion flicker starts at Session,
-`Services::publish_completion` and `EditorView::changed`/`accept_popup`; a misplaced
+`Services::publish_completion` and `EditorView::reconcile_editor_state`/`accept_popup`; a misplaced
 popup starts at `popup::place`/`assistance` and the view's caret geometry. A save
 race starts at `Request::Save`, `gui::io::apply` and document routing, not paint.
 

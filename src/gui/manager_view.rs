@@ -68,7 +68,7 @@ impl EditorView {
         cx.notify();
     }
 
-    pub(super) fn manager_ids(&self) -> Vec<&'static lsp_catalog::Entry> {
+    pub(super) fn filtered_catalog_entries(&self) -> Vec<&'static lsp_catalog::Entry> {
         let query = self.manager_ui.query.to_lowercase();
         CATALOG
             .iter()
@@ -108,7 +108,7 @@ impl EditorView {
                 _ => {}
             }
         } else {
-            let count = self.manager_ids().len();
+            let count = self.filtered_catalog_entries().len();
 
             match k.key.as_str() {
                 "escape" => self.manager_ui.open = false,
@@ -171,7 +171,10 @@ impl EditorView {
     }
 
     fn manager_action(&mut self, action: Action, cx: &mut Context<Self>) {
-        let entry = self.manager_ids().get(self.manager_ui.selected).copied();
+        let entry = self
+            .filtered_catalog_entries()
+            .get(self.manager_ui.selected)
+            .copied();
 
         if matches!(action, Action::Cancel) {
             self.manager_ui.confirmation = None;
@@ -621,7 +624,7 @@ impl EditorView {
             (viewport.width - px(width)) / 2.,
             (viewport.height - px(height)) / 2.,
         );
-        let entries = self.manager_ids();
+        let entries = self.filtered_catalog_entries();
         self.manager_ui.selected = self
             .manager_ui
             .selected

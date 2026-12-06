@@ -103,10 +103,10 @@ impl EditorView {
         }
 
         let generation = self.search_generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let token = self.search_generation.clone();
+        let current_generation = self.search_generation.clone();
         self.search_key = Some(key.clone());
 
-        let cursor = self.model.editor.buffer.cursor;
+        let cursor_at_request = self.model.editor.buffer.cursor;
         let executor = cx.background_executor().clone();
         self.search_task = Some(cx.spawn(async move |view, cx| {
             if automatic {
@@ -115,7 +115,7 @@ impl EditorView {
 
             let result = executor
                 .spawn(async move {
-                    job.run_cancellable(|| token.load(Ordering::Relaxed) != generation)
+                    job.run_cancellable(|| current_generation.load(Ordering::Relaxed) != generation)
                 })
                 .await;
 
@@ -134,7 +134,7 @@ impl EditorView {
                     }) => {
                         view.model.editor.search_error = false;
                         // A late navigation result must not move the cursor back.
-                        let cursor_moved = view.model.editor.buffer.cursor != cursor;
+                        let cursor_moved = view.model.editor.buffer.cursor != cursor_at_request;
 
                         if automatic || (cursor_moved && results.replacement.is_none()) {
                             let editor = &mut view.model.editor;
@@ -153,7 +153,7 @@ impl EditorView {
                         }
 
                         view.cache = None;
-                        view.changed(cx);
+                        view.reconcile_editor_state(cx);
                     }
                     Err(error) => {
                         view.model.editor.search_error = true;

@@ -93,7 +93,7 @@ fn gpui_async_save_preserves_newer_edits(cx: &mut TestAppContext) {
         v.request(request, cx);
         // Edit before the deterministic executor is allowed to finish the save.
         v.model.editor.buffer.insert("new");
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     assert_eq!(std::fs::read_to_string(path).unwrap(), "seed");
@@ -307,7 +307,7 @@ fn gpui_regex_replace_all_is_one_undo_and_stale_results_are_rejected(cx: &mut Te
     view.update(cx, |v, cx| {
         v.document_search(false, Some(("stale".into(), true)), cx);
         v.model.editor.buffer.insert("newer");
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
@@ -461,7 +461,7 @@ fn gpui_new_query_at_same_revision_supersedes_old_results_and_clear_cancels(
     view.update(cx, |v, cx| {
         v.document_search(false, None, cx);
         v.model.editor.last_search.clear();
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert!(v.model.editor.search_ranges.is_empty()));
@@ -481,7 +481,7 @@ fn gpui_search_does_not_block_save_and_tab_switch_preserves_both_owners(cx: &mut
         v.model
             .add(Buffer::new(Rope::from_str("other"), None), true)
             .unwrap();
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
@@ -493,7 +493,7 @@ fn gpui_search_does_not_block_save_and_tab_switch_preserves_both_owners(cx: &mut
     assert_eq!(std::fs::read_to_string(path).unwrap(), "match");
     view.update(cx, |v, cx| {
         v.model.switch(original);
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
     cx.executor()
@@ -557,7 +557,7 @@ fn gpui_invalid_search_does_not_rescan_on_idle_or_damage_command_input(cx: &mut 
         v.search_generation
             .load(std::sync::atomic::Ordering::Relaxed)
     });
-    view.update(cx, |v, cx| v.changed(cx));
+    view.update(cx, |v, cx| v.reconcile_editor_state(cx));
     cx.run_until_parked();
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(1));
@@ -582,11 +582,14 @@ fn gpui_language_manager_filters_and_restores_editor_focus(cx: &mut TestAppConte
             crate::lsp_manager::Manager::at(isolated.path().join("tools"), isolated.path().into());
         v.model.editor.buffer.cursor = 4;
         v.open_manager(cx);
-        assert_eq!(v.manager_ids().len(), crate::lsp_catalog::CATALOG.len());
+        assert_eq!(
+            v.filtered_catalog_entries().len(),
+            crate::lsp_catalog::CATALOG.len()
+        );
     });
     cx.simulate_keystrokes("p y r i g h t");
     view.read_with(cx, |v, _| {
-        let ids: Vec<_> = v.manager_ids().iter().map(|e| e.id).collect();
+        let ids: Vec<_> = v.filtered_catalog_entries().iter().map(|e| e.id).collect();
         assert!(ids.contains(&"pyright"));
         assert!(!ids.contains(&"clangd"));
         assert_eq!(v.model.editor.buffer.cursor, 4);
@@ -611,7 +614,7 @@ fn gpui_snippet_tab_precedes_completion_and_preserves_final_stop(cx: &mut TestAp
             0,
             &v.model.editor.buffer,
         ));
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.simulate_keystrokes("tab");
     view.read_with(cx, |v, _| {
@@ -641,7 +644,7 @@ fn workspace_stage(
             .workspace_edit(&v.model, value, crate::lsp::Encoding::Utf16, None);
         v.services.wait_workspace_task();
         v.services.poll(&mut v.model);
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
 }
@@ -649,7 +652,7 @@ fn workspace_finish(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
     view.update(cx, |v, cx| {
         v.services.wait_workspace_task();
         v.services.poll(&mut v.model);
-        v.changed(cx);
+        v.reconcile_editor_state(cx);
     });
     cx.run_until_parked();
 }

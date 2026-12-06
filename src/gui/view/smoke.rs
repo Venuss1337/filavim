@@ -85,7 +85,7 @@ impl EditorView {
         self.model.editor.execute_command("3");
         self.press_smoke_key("end", window, cx)?;
         window.resize(size(px(920.), px(640.)));
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
 
         Ok(())
     }
@@ -182,7 +182,7 @@ impl EditorView {
         );
         self.explorer.width = 320.;
         window.resize(size(px(1100.), px(700.)));
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
 
         Ok(())
     }
@@ -211,7 +211,7 @@ impl EditorView {
             self.services.panel.is_some(),
             "picker key escaped modal input policy"
         );
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
 
         Ok(())
     }
@@ -281,7 +281,7 @@ impl EditorView {
         );
         self.model.act(Action::Undo);
         self.services.diagnostics_at(&self.model);
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
 
         Ok(())
     }
@@ -417,7 +417,7 @@ impl EditorView {
                 );
                 self.press_smoke_key("escape", window, cx)?;
                 self.model.editor.buffer.cursor = text[..byte + "widget.co".len()].chars().count();
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 self.command("Hover".into(), window, cx);
 
                 Ok(4)
@@ -471,7 +471,7 @@ impl EditorView {
                     .find("_wrong")
                     .ok_or_else(|| anyhow::anyhow!("fixture needs _wrong diagnostic marker"))?;
                 self.model.editor.buffer.cursor = text[..byte].chars().count();
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 self.services.diagnostics_at(&self.model);
                 cx.notify();
 
@@ -533,7 +533,7 @@ impl EditorView {
                 .buffer
                 .text
                 .line_to_char(10.min(self.model.editor.buffer.text.len_lines() - 1));
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             return Ok(());
         }
 

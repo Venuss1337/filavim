@@ -1,6 +1,6 @@
 //! GPUI integration point for input, documents, asynchronous services and presentation.
 //!
-//! `changed` reconciles logical state with services; `request` dispatches effects;
+//! `reconcile_editor_state` reconciles logical state with services; `request` dispatches effects;
 //! `prepare` caches visible shaped rows and `paint` draws the editor. Worker wakes
 //! are coalesced through a bounded async channel. Cursor animation is a sibling
 //! entity, not another editing authority or a reason to reshape document text.
@@ -21,6 +21,19 @@ use crate::{
 use gpui::{prelude::*, *};
 use manager_ui::ManagerUi;
 use std::{ops::Range, path::PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CompletionPosition {
+    document_id: u64,
+    revision: u64,
+    cursor_char: usize,
+}
+
+struct NavigationTarget {
+    path: PathBuf,
+    position: lsp_types::Position,
+    encoding: crate::lsp::Encoding,
+}
 
 enum Decision {
     Workspace {
@@ -136,14 +149,14 @@ pub struct EditorView {
     quit_when_clean: bool,
     quit_window: Option<WindowHandle<super::application::NativeWindow>>,
 
-    destination: Option<(PathBuf, lsp_types::Position, crate::lsp::Encoding)>,
+    destination: Option<NavigationTarget>,
     reload: Option<(u64, u64)>,
 
     tool_busy: bool,
     typed_character: Option<char>,
     #[cfg(feature = "perf")]
     input_started: Option<std::time::Instant>,
-    completion_identity: Option<(u64, u64, usize)>,
+    completion_identity: Option<CompletionPosition>,
 
     resizing: bool,
     title_drag: Option<Point<Pixels>>,
@@ -258,7 +271,7 @@ impl EditorView {
         self.service_notifications(cx);
         self.poll_recovery(cx);
         if services_changed || explorer_changed {
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
         }
     }
 
@@ -342,7 +355,11 @@ impl EditorView {
                     position,
                     encoding,
                 } => {
-                    self.destination = Some((path.clone(), position, encoding));
+                    self.destination = Some(NavigationTarget {
+                        path: path.clone(),
+                        position,
+                        encoding,
+                    });
                     self.request(
                         Request::Open {
                             path,
@@ -361,14 +378,18 @@ impl EditorView {
 
         if accepting_completion && revision != self.model.editor.buffer.revision {
             // Acceptance is a programmatic edit, not another typed prefix.
-            self.completion_identity = Some((
-                self.model.id(),
-                self.model.editor.buffer.revision,
-                self.model.editor.buffer.cursor,
-            ));
+            self.completion_identity = Some(self.completion_position());
         }
 
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
+    }
+
+    fn completion_position(&self) -> CompletionPosition {
+        CompletionPosition {
+            document_id: self.model.id(),
+            revision: self.model.editor.buffer.revision,
+            cursor_char: self.model.editor.buffer.cursor,
+        }
     }
 
     fn line_height(&self) -> f32 {
@@ -395,7 +416,7 @@ impl EditorView {
                     v.services.root = path.clone();
                     v.explorer
                         .open(path, v.model.editor.config.navigation.clone());
-                    v.changed(cx);
+                    v.reconcile_editor_state(cx);
                 } else {
                     v.request(
                         Request::Open {
@@ -441,7 +462,7 @@ impl EditorView {
     }
 
     /// Reconcile after input or an applied result; completion follows logical identity.
-    fn changed(&mut self, cx: &mut Context<Self>) {
+    fn reconcile_editor_state(&mut self, cx: &mut Context<Self>) {
         self.services.file_busy = self.workspace_file_busy();
         self.workspace_confirmation(cx);
         self.refresh_search(cx);
@@ -464,7 +485,11 @@ impl EditorView {
 
         self.poll_recovery(cx);
 
-        if let Some((path, position, encoding)) = &self.destination
+        if let Some(NavigationTarget {
+            path,
+            position,
+            encoding,
+        }) = &self.destination
             && self
                 .model
                 .editor
@@ -488,11 +513,7 @@ impl EditorView {
         if let Some(message) = self.services.message.take() {
             self.model.editor.notify(message, false);
         }
-        let identity = (
-            self.model.id(),
-            self.model.editor.buffer.revision,
-            self.model.editor.buffer.cursor,
-        );
+        let identity = self.completion_position();
 
         if self.completion_identity != Some(identity) {
             self.completion_identity = Some(identity);
@@ -544,7 +565,7 @@ impl EditorView {
             && let Some(id) = self.model.find(path)
         {
             self.model.switch(id);
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             return;
         }
 
@@ -579,7 +600,7 @@ impl EditorView {
 
                 let id = self.model.id();
                 let _ = self.model.close_document(id, false);
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
             }
             r => {
                 let Some(mut job) = io::Job::from_request(r, self.model.editor.document_id) else {
@@ -716,7 +737,7 @@ impl EditorView {
         }
 
         self.continue_quit(cx);
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
     }
 
     fn save(&mut self, quit: bool, force_path: bool, cx: &mut Context<Self>) {
@@ -890,7 +911,7 @@ impl EditorView {
 
         if !editor.buffer.dirty() {
             let _ = self.model.close_document(id, false);
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             return;
         }
 
@@ -961,14 +982,14 @@ impl EditorView {
             self.services.file_busy = self.workspace_file_busy();
             self.services
                 .workspace_answer(&self.model, token, answer == 0);
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             return;
         }
 
         if let Decision::Recovery(entries) = confirm.decision {
             if answer == 0 {
                 self.restore_documents(entries);
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
             } else {
                 if answer == 1
                     && let Some(recovery) = &self.recovery
@@ -1052,7 +1073,7 @@ impl EditorView {
             1 => {
                 let _ = self.model.close_document(confirm.document, true);
                 self.continue_quit(cx);
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
             }
             _ => {
                 self.quit_when_clean = false;
@@ -1085,7 +1106,7 @@ impl EditorView {
                     v.services.root = root.clone();
                     v.explorer
                         .open(root, v.model.editor.config.navigation.clone());
-                    v.changed(cx);
+                    v.reconcile_editor_state(cx);
                 }
             });
         })
@@ -1152,7 +1173,7 @@ impl EditorView {
                     Err(e) => v.model.editor.notify(format!("{e:#}"), true),
                 }
 
-                v.changed(cx);
+                v.reconcile_editor_state(cx);
             });
         })
         .detach();
@@ -1377,17 +1398,17 @@ impl EditorView {
         match name {
             "Comment" | "comment" => {
                 self.model.editor.toggle_comment();
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 return;
             }
             "Indent" | "indent" => {
                 self.model.editor.indent_lines(false);
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 return;
             }
             "Unindent" | "unindent" => {
                 self.model.editor.indent_lines(true);
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 return;
             }
             "find" | "find-regex" => {
@@ -1427,7 +1448,7 @@ impl EditorView {
                 self.model.editor.search_ranges.clear();
                 self.model.editor.notify("Search cleared", false);
                 self.cache = None;
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
                 return;
             }
 
@@ -1711,7 +1732,7 @@ impl EditorView {
             }
         }
 
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
     }
 
     fn route_confirmation_key(
@@ -1888,7 +1909,7 @@ impl EditorView {
         {
             if event.keystroke.key == "escape" {
                 self.services.cancel_workspace(&self.model);
-                self.changed(cx);
+                self.reconcile_editor_state(cx);
             }
 
             window.prevent_default();
@@ -1918,7 +1939,7 @@ impl EditorView {
             self.dismiss_popup();
             self.model.editor.set_mode(Mode::Command);
             self.model.editor.command = if k.key == "f" { "find " } else { "replace " }.into();
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1941,7 +1962,7 @@ impl EditorView {
             && self.model.editor.snippet_next(k.modifiers.shift)
         {
             self.dismiss_popup();
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -1994,7 +2015,7 @@ impl EditorView {
                 }
                 "tab" => {
                     self.model.cycle(k.modifiers.shift);
-                    self.changed(cx);
+                    self.reconcile_editor_state(cx);
                     window.prevent_default();
                     return;
                 }
@@ -2006,7 +2027,7 @@ impl EditorView {
                 "space" => {
                     self.services
                         .request(&self.model, super::services::Kind::Completion, None);
-                    self.changed(cx);
+                    self.reconcile_editor_state(cx);
                     window.prevent_default();
                     return;
                 }
@@ -2042,7 +2063,7 @@ impl EditorView {
                     if let Some(r) = self.model.act(action) {
                         self.request(r, cx);
                     }
-                    self.changed(cx);
+                    self.reconcile_editor_state(cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
@@ -2055,7 +2076,7 @@ impl EditorView {
                     };
 
                     self.model.act(action);
-                    self.changed(cx);
+                    self.reconcile_editor_state(cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
@@ -2068,7 +2089,7 @@ impl EditorView {
                             self.model.replace_input(None, &text, false, None);
                         }
 
-                        self.changed(cx);
+                        self.reconcile_editor_state(cx);
                     }
 
                     cx.stop_propagation();
@@ -2096,7 +2117,7 @@ impl EditorView {
             .is_some()
         {
             self.model.editor.type_character(c);
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -2163,7 +2184,7 @@ impl EditorView {
         if handled || !self.input_enabled() {
             cx.stop_propagation();
             window.prevent_default();
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
         }
     }
 
@@ -3780,7 +3801,7 @@ impl EditorView {
                             v.model.switch(id);
                             v.explorer.focused = false;
                             v.focus(w, cx);
-                            v.changed(cx);
+                            v.reconcile_editor_state(cx);
                         }),
                     )
                     .text_color(if active {
@@ -4149,7 +4170,7 @@ impl EntityInputHandler for EditorView {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.model.unmark();
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
     }
 
     fn replace_text_in_range(
@@ -4192,7 +4213,7 @@ impl EntityInputHandler for EditorView {
             self.model.replace_input(r, text, false, None);
         }
 
-        self.changed(cx);
+        self.reconcile_editor_state(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -4207,7 +4228,7 @@ impl EntityInputHandler for EditorView {
             self.typed_character = None;
             self.dismiss_popup();
             self.model.replace_input(r, text, true, selected);
-            self.changed(cx);
+            self.reconcile_editor_state(cx);
         }
     }
 

@@ -669,7 +669,8 @@ pub(super) fn download_node(
     verify(&archive, digest, cancel)?;
     extract(&archive, staging.path(), zip, cancel)?;
     std::fs::remove_file(archive)?;
-    let node = find_executable(staging.path(), if zip { "node.exe" } else { "node" })?;
+    let node =
+        find_executable(staging.path(), if zip { "node.exe" } else { "node" })?.canonicalize()?;
 
     ensure!(
         node_version(&node, cancel)?.trim() == version,

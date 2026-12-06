@@ -734,7 +734,10 @@ fn required_catalog_install_and_completion_acceptance() {
         return;
     };
     let launch = &snapshot.store.installed[json].launch;
-    assert_eq!(&launch.command, old_node);
+    assert_eq!(
+        launch.command.canonicalize().unwrap(),
+        old_node.canonicalize().unwrap()
+    );
     let running = crate::lsp::Client::start(
         ServerConfig {
             name: json.into(),

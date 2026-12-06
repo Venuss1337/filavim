@@ -1540,6 +1540,11 @@ fn repair_runtime(
     validate: impl Fn(&Entry, &Launch, &AtomicBool) -> Result<()>,
 ) -> Result<()> {
     let runtime_root = data.join("runtimes/node");
+    let root_key = crate::paths::path_key(&runtime_root);
+    let canonical_root_key = runtime_root
+        .canonicalize()
+        .ok()
+        .map(|root| crate::paths::path_key(&root));
     let mut updated = store.clone();
     for (id, installation) in updated
         .installed
@@ -1550,12 +1555,12 @@ fn repair_runtime(
         // Match the receipted path, even if the old runtime executable is gone.
         // A system Node or a native executable from an npm package stays intact.
         if !installation.launch.command.ancestors().any(|parent| {
-            parent
-                .parent()
-                .is_some_and(|p| crate::paths::path_key(p) == crate::paths::path_key(&runtime_root))
-                && parent
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("generation-"))
+            parent.parent().is_some_and(|p| {
+                let key = crate::paths::path_key(p);
+                key == root_key || canonical_root_key.as_ref() == Some(&key)
+            }) && parent
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("generation-"))
         }) {
             continue;
         }

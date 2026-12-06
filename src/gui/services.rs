@@ -112,11 +112,33 @@ pub struct Panel {
     pub mode: crate::editor::Mode,
 }
 
+struct SyncedDocument {
+    uri: String,
+    revision: u64,
+}
+
+struct SyntaxRequest {
+    revision: u64,
+    generation: u64,
+    path: Option<PathBuf>,
+}
+
+struct ServerPoll {
+    changed: bool,
+    retry_completion: bool,
+}
+
+pub(super) struct CurrentDiagnostics<'a> {
+    pub server: &'a str,
+    pub encoding: Encoding,
+    pub items: &'a [Diagnostic],
+}
+
 struct Server {
     client: lsp::Client,
     ready: bool,
     encoding: Encoding,
-    documents: BTreeMap<u64, (String, u64)>,
+    documents: BTreeMap<u64, SyncedDocument>,
     stopped: bool,
     resolve: bool,
     save: Option<bool>,
@@ -141,16 +163,14 @@ impl Server {
 
         let previous = self.documents.get(&id);
 
-        if previous
-            .is_some_and(|(old_uri, revision)| *old_uri == uri && *revision == buffer.revision)
-        {
+        if previous.is_some_and(|synced| synced.uri == uri && synced.revision == buffer.revision) {
             return;
         }
 
         // A path change closes the old URI before opening the same buffer under its new name.
         let previous_revision = match previous {
-            Some((old_uri, revision)) if old_uri == &uri => Some(*revision),
-            Some((old_uri, _)) => {
+            Some(synced) if synced.uri == uri => Some(synced.revision),
+            Some(SyncedDocument { uri: old_uri, .. }) => {
                 self.client.notify(
                     "textDocument/didClose",
                     json!({"textDocument": {"uri": old_uri}}),
@@ -172,9 +192,20 @@ impl Server {
             previous_revision.is_none(),
             changes,
         );
-        self.documents.insert(id, (uri, buffer.revision));
+        self.documents.insert(
+            id,
+            SyncedDocument {
+                uri,
+                revision: buffer.revision,
+            },
+        );
     }
 }
+
+const MAX_EVENTS_PER_POLL: usize = 32;
+const EVENT_COLLECTION_BUDGET: Duration = Duration::from_millis(2);
+const MAX_DIAGNOSTICS_PER_RESPONSE: usize = 50_000;
+const MAX_ITEMS_PER_COMPLETION_RESPONSE: usize = 20_000;
 
 const LSP_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 
@@ -522,10 +553,15 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
             value,
         } => {
             let source = value.as_array();
-            let truncated = source.is_some_and(|v| v.len() > 50_000);
+            let truncated = source.is_some_and(|items| items.len() > MAX_DIAGNOSTICS_PER_RESPONSE);
             let mut items = Vec::new();
 
-            for (i, v) in source.into_iter().flatten().take(50_000).enumerate() {
+            for (i, v) in source
+                .into_iter()
+                .flatten()
+                .take(MAX_DIAGNOSTICS_PER_RESPONSE)
+                .enumerate()
+            {
                 if i % 64 == 0 && cancel.cancelled() {
                     break;
                 }
@@ -567,9 +603,9 @@ fn prepare(job: Job, cancel: &background::Cancel) -> Prepared {
                     }
                     .unwrap_or_default();
 
-                    pending.incomplete |= items.len() > 20_000;
+                    pending.incomplete |= items.len() > MAX_ITEMS_PER_COMPLETION_RESPONSE;
 
-                    for item in items.iter_mut().take(20_000) {
+                    for item in items.iter_mut().take(MAX_ITEMS_PER_COMPLETION_RESPONSE) {
                         if !item.is_object() || !item["label"].is_string() {
                             continue;
                         }
@@ -760,8 +796,9 @@ pub struct Services {
     retiring: BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
 
     syntax: Option<SyntaxService>,
+    /// Document ID maps to the parsed revision and its UTF-8 byte spans.
     pub syntax_spans: BTreeMap<u64, (u64, Vec<Highlight>)>,
-    syntax_sent: BTreeMap<u64, (u64, u64, Option<PathBuf>)>,
+    syntax_sent: BTreeMap<u64, SyntaxRequest>,
 
     servers: BTreeMap<String, Server>,
     retired_servers: Vec<lsp::Client>,
@@ -769,13 +806,14 @@ pub struct Services {
     preparation: Option<KeyedWorker<String, Job, Prepared>>,
 
     diagnostic_epochs: BTreeMap<u64, u64>,
+    /// (Server instance, document ID) maps to the revision, wire encoding and sorted diagnostics.
     pub diagnostics: BTreeMap<(String, u64), (u64, Encoding, Vec<Diagnostic>)>,
 
     pub panel: Option<Panel>,
     pub signature: Option<Panel>,
 
     serial: u64,
-    turn: usize,
+    first_server_index: usize,
     pub epoch: u64,
     pub message: Option<String>,
 
@@ -819,7 +857,7 @@ impl Services {
             diagnostics: BTreeMap::new(),
             panel: None,
             serial: 0,
-            turn: 0,
+            first_server_index: 0,
             epoch: 0,
             message: None,
             shutting_down: false,
@@ -865,14 +903,14 @@ impl Services {
 
         let previous = self.syntax_sent.get(&id);
 
-        if previous
-            .is_some_and(|(revision, _, path)| *revision == buffer.revision && *path == buffer.path)
-        {
+        if previous.is_some_and(|request| {
+            request.revision == buffer.revision && request.path == buffer.path
+        }) {
             return;
         }
 
         let changes = previous
-            .and_then(|(revision, _, _)| buffer.changes_since(*revision))
+            .and_then(|request| buffer.changes_since(request.revision))
             .unwrap_or_default();
         let syntax = self.syntax.get_or_insert_with(SyntaxService::new);
         let generation = syntax.request_changes(
@@ -882,8 +920,14 @@ impl Services {
             buffer.path.as_deref(),
             changes,
         );
-        self.syntax_sent
-            .insert(id, (buffer.revision, generation, buffer.path.clone()));
+        self.syntax_sent.insert(
+            id,
+            SyntaxRequest {
+                revision: buffer.revision,
+                generation,
+                path: buffer.path.clone(),
+            },
+        );
     }
 
     fn reconcile_language_ui(&mut self, docs: &Documents) {
@@ -1012,7 +1056,7 @@ impl Services {
                 .collect();
 
             for id in closed {
-                if let Some((uri, _)) = server.documents.remove(&id) {
+                if let Some(SyncedDocument { uri, .. }) = server.documents.remove(&id) {
                     server
                         .client
                         .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
@@ -1333,20 +1377,22 @@ impl Services {
 
         self.manual_start = true;
         self.update(docs);
-        let e = &docs.editor;
-        if e.mode != crate::editor::Mode::Insert && !manual {
+        let editor = &docs.editor;
+        if editor.mode != crate::editor::Mode::Insert && !manual {
             return;
         }
 
-        let Some(path) = &e.buffer.path else { return };
+        let Some(path) = &editor.buffer.path else {
+            return;
+        };
 
         if self.completion.is_none() {
             self.serial += 1;
             self.completion = Some(super::completion::Session::new(
                 self.serial,
                 docs.id(),
-                &e.buffer,
-                e.mode,
+                &editor.buffer,
+                editor.mode,
             ));
 
             #[cfg(feature = "perf")]
@@ -1365,7 +1411,7 @@ impl Services {
                 .as_mut()
                 .expect("session initialized")
                 .local_checked = true;
-            let rows: Vec<_> = super::completion_context::keywords(&e.buffer)
+            let rows: Vec<_> = super::completion_context::keywords(&editor.buffer)
                 .iter()
                 .map(|word| {
                     completion_row(json!({"label":word,"insertText":word,"kind":14,
@@ -1382,8 +1428,8 @@ impl Services {
                         local_key.into(),
                         super::completion::Source {
                             rows,
-                            text: e.buffer.text.clone(),
-                            revision: e.buffer.revision,
+                            text: editor.buffer.text.clone(),
+                            revision: editor.buffer.revision,
                             encoding: Encoding::Utf16,
                             incomplete: false,
                             query: String::new(),
@@ -1411,11 +1457,11 @@ impl Services {
         }
 
         let session = self.completion.as_ref().expect("session initialized");
-        let last = e
+        let preceding_char = editor
             .buffer
             .cursor
             .checked_sub(1)
-            .map(|at| e.buffer.text.char(at).to_string());
+            .map(|at| editor.buffer.text.char(at).to_string());
         let mut requests = Vec::new();
 
         for (key, server) in &self.servers {
@@ -1446,14 +1492,14 @@ impl Services {
 
             if !manual
                 && source.is_some_and(|s| {
-                    s.reusable(&e.buffer, &session.query)
-                        && (s.revision == e.buffer.revision || visible)
+                    s.reusable(&editor.buffer, &session.query)
+                        && (s.revision == editor.buffer.revision || visible)
                 })
             {
                 continue;
             }
 
-            let trigger = last.as_ref().filter(|c| {
+            let trigger = preceding_char.as_ref().filter(|c| {
                 server.capabilities["completionProvider"]["triggerCharacters"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(c)))
@@ -1476,7 +1522,7 @@ impl Services {
             let id = self.serial;
             let params = json!({
                 "textDocument": {"uri": lsp::uri(path).unwrap_or_default()},
-                "position": lsp::position(&e.buffer.text, e.buffer.cursor, encoding),
+                "position": lsp::position(&editor.buffer.text, editor.buffer.cursor, encoding),
                 "context": context
             });
             self.servers[&key]
@@ -1488,12 +1534,12 @@ impl Services {
                     id,
                     server: key,
                     document: docs.id(),
-                    revision: e.buffer.revision,
-                    cursor: e.buffer.cursor,
+                    revision: editor.buffer.revision,
+                    cursor: editor.buffer.cursor,
                     kind: Kind::Completion,
                     encoding,
-                    source_revision: e.buffer.revision,
-                    snapshot: e.buffer.text.clone(),
+                    source_revision: editor.buffer.revision,
+                    snapshot: editor.buffer.text.clone(),
                     session: session_id,
                     incomplete: false,
                     candidate: None,
@@ -1503,7 +1549,7 @@ impl Services {
                     prepared: std::time::Instant::now(),
                     parent: 0,
                     selected: 0,
-                    mode: e.mode,
+                    mode: editor.mode,
                 },
             );
         }
@@ -1519,32 +1565,35 @@ impl Services {
     }
 
     pub fn automatic_completion(&mut self, docs: &Documents) {
-        let e = &docs.editor;
+        let editor = &docs.editor;
 
-        if e.mode != crate::editor::Mode::Insert
-            || !e.config.completion.enabled
-            || !e.config.completion.auto_trigger
+        if editor.mode != crate::editor::Mode::Insert
+            || !editor.config.completion.enabled
+            || !editor.config.completion.auto_trigger
         {
             return;
         }
 
-        let prefix = e.buffer.cursor - super::completion::prefix(&e.buffer);
-        let last = e
+        let prefix_chars = editor.buffer.cursor - super::completion::prefix(&editor.buffer);
+        let preceding_char = editor
             .buffer
             .cursor
             .checked_sub(1)
-            .map(|at| e.buffer.text.char(at).to_string());
-        let trigger = last.as_ref().is_some_and(|c| {
+            .map(|at| editor.buffer.text.char(at).to_string());
+        let trigger = preceding_char.as_ref().is_some_and(|c| {
             self.servers.values().any(|s| {
                 s.capabilities["completionProvider"]["triggerCharacters"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(c)))
             })
         });
-        let type_position = prefix == 0
-            && e.config.completion.minimum_prefix <= 1
-            && !super::completion_context::keywords(&e.buffer).is_empty();
-        if trigger || type_position || prefix >= e.config.completion.minimum_prefix.max(1) {
+        let type_position = prefix_chars == 0
+            && editor.config.completion.minimum_prefix <= 1
+            && !super::completion_context::keywords(&editor.buffer).is_empty();
+        if trigger
+            || type_position
+            || prefix_chars >= editor.config.completion.minimum_prefix.max(1)
+        {
             self.request_completion(docs, false);
         }
     }
@@ -1710,10 +1759,10 @@ impl Services {
 
         let mut changed = self.poll_manager(docs);
         changed |= self.poll_syntax(docs);
-        let (transport_changed, refresh_completion) = self.poll_language_servers(docs);
-        changed |= transport_changed;
+        let transport = self.poll_language_servers(docs);
+        changed |= transport.changed;
         changed |= self.publish_prepared(docs);
-        if refresh_completion {
+        if transport.retry_completion {
             self.request_completion(docs, false);
         }
         if self.servers.values().any(|server| {
@@ -1814,8 +1863,9 @@ impl Services {
                 if self
                     .syntax_sent
                     .get(&result.document)
-                    .is_some_and(|(rev, generation, _)| {
-                        *rev == result.revision && *generation == result.generation
+                    .is_some_and(|request| {
+                        request.revision == result.revision
+                            && request.generation == result.generation
                     })
                     && docs
                         .get(result.document)
@@ -1832,8 +1882,8 @@ impl Services {
         changed
     }
 
-    /// The second flag defers a completion retry until prepared replies have been published.
-    fn poll_language_servers(&mut self, docs: &mut Documents) -> (bool, bool) {
+    /// Defer completion retries until the caller has published prepared replies.
+    fn poll_language_servers(&mut self, docs: &mut Documents) -> ServerPoll {
         let mut changed = false;
         let mut refresh_completion = false;
         let keys: Vec<_> = self.servers.keys().cloned().collect();
@@ -1845,13 +1895,15 @@ impl Services {
                 let mut found = false;
 
                 for i in 0..keys.len() {
-                    let key = &keys[(i + self.turn) % keys.len()];
+                    let key = &keys[(i + self.first_server_index) % keys.len()];
                     if let Ok(event) = self.servers[key].client.events.try_recv() {
                         events.push((key.clone(), event));
                         found = true;
                     }
 
-                    if events.len() >= 32 || start.elapsed() >= Duration::from_millis(2) {
+                    if events.len() >= MAX_EVENTS_PER_POLL
+                        || start.elapsed() >= EVENT_COLLECTION_BUDGET
+                    {
                         background::wake();
                         break 'drain;
                     }
@@ -1861,7 +1913,7 @@ impl Services {
                     break;
                 }
             }
-            self.turn = (self.turn + 1) % keys.len();
+            self.first_server_index = (self.first_server_index + 1) % keys.len();
         }
 
         for (key, event) in events {
@@ -2056,11 +2108,13 @@ impl Services {
                     let uri = params["uri"].as_str().unwrap_or("");
                     let s = &self.servers[&key];
 
-                    if let Some((&document, (_, revision))) = s
+                    if let Some((&document, synced)) = s
                         .documents
                         .iter()
-                        .find(|(_, p)| same_document_uri(&p.0, uri))
-                        && params["version"].as_u64().is_none_or(|v| v == *revision)
+                        .find(|(_, synced)| same_document_uri(&synced.uri, uri))
+                        && params["version"]
+                            .as_u64()
+                            .is_none_or(|v| v == synced.revision)
                     {
                         self.submit(
                             format!("d:{key}:{document}"),
@@ -2069,7 +2123,7 @@ impl Services {
                                 owner: Some(s.started),
                                 server: key.clone(),
                                 document,
-                                revision: *revision,
+                                revision: synced.revision,
                                 encoding: s.encoding,
                                 value: params["diagnostics"].take(),
                             },
@@ -2115,7 +2169,10 @@ impl Services {
             }
         }
 
-        (changed, refresh_completion)
+        ServerPoll {
+            changed,
+            retry_completion: refresh_completion,
+        }
     }
 
     fn finish_workspace_commit(
@@ -2979,7 +3036,7 @@ impl Services {
 
         for server in self.servers.values_mut() {
             for id in &affected {
-                if let Some((uri, _)) = server.documents.remove(id) {
+                if let Some(SyncedDocument { uri, .. }) = server.documents.remove(id) {
                     server
                         .client
                         .notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
@@ -3177,16 +3234,29 @@ impl Services {
         }
     }
 
+    pub(super) fn current_diagnostics(
+        &self,
+        document: u64,
+        revision: u64,
+    ) -> impl Iterator<Item = CurrentDiagnostics<'_>> {
+        self.diagnostics.iter().filter_map(
+            move |((server, id), (reported_revision, encoding, items))| {
+                (*id == document && *reported_revision == revision).then_some(CurrentDiagnostics {
+                    server,
+                    encoding: *encoding,
+                    items,
+                })
+            },
+        )
+    }
+
     pub fn navigate_diagnostic(&mut self, docs: &mut Documents, backwards: bool) {
+        let text = &docs.editor.buffer.text;
         let mut positions: Vec<_> = self
-            .diagnostics
-            .iter()
-            .filter(|((_, id), (revision, _, _))| {
-                *id == docs.id() && *revision == docs.editor.buffer.revision
-            })
-            .flat_map(|(_, (_, encoding, items))| {
-                items.iter().filter_map(|d| {
-                    lsp::offset(&docs.editor.buffer.text, d.range.start, *encoding).ok()
+            .current_diagnostics(docs.id(), docs.editor.buffer.revision)
+            .flat_map(|report| {
+                report.items.iter().filter_map(move |diagnostic| {
+                    lsp::offset(text, diagnostic.range.start, report.encoding).ok()
                 })
             })
             .collect();
@@ -3219,11 +3289,10 @@ impl Services {
         let row = docs.editor.buffer.row() as u32;
         let mut rows = Vec::new();
 
-        for ((server, id), (revision, _, items)) in &self.diagnostics {
-            if *id != docs.id() || *revision != docs.editor.buffer.revision {
-                continue;
-            }
-            for d in items
+        for report in self.current_diagnostics(docs.id(), docs.editor.buffer.revision) {
+            let server = report.server;
+            for d in report
+                .items
                 .iter()
                 .filter(|d| d.range.start.line <= row && d.range.end.line >= row)
                 .take(100)
@@ -3270,7 +3339,7 @@ impl Services {
 
         for server in self.servers.values() {
             if let Some(include) = server.save
-                && let Some((uri, _)) = server.documents.get(&document)
+                && let Some(SyncedDocument { uri, .. }) = server.documents.get(&document)
             {
                 if include && editor.buffer.dirty() {
                     continue;

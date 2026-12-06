@@ -3440,12 +3440,9 @@ impl EditorView {
             for row in &cache.lines {
                 let diagnostic = self
                     .services
-                    .diagnostics
-                    .iter()
-                    .filter(|((_, id), (revision, _, _))| {
-                        *id == editor.document_id && *revision == editor.buffer.revision
-                    })
-                    .find_map(|(_, (_, _, items))| {
+                    .current_diagnostics(editor.document_id, editor.buffer.revision)
+                    .find_map(|report| {
+                        let items = report.items;
                         let i =
                             items.partition_point(|d| d.range.start.line < (row.source.row as u32));
                         items
@@ -3889,12 +3886,8 @@ impl Render for EditorView {
             .map_or_else(|| "[No Name]".into(), |p| p.display().to_string());
         let diagnostic_count: usize = self
             .services
-            .diagnostics
-            .iter()
-            .filter(|((_, id), (revision, _, _))| {
-                *id == editor.document_id && *revision == editor.buffer.revision
-            })
-            .map(|(_, (_, _, d))| d.len())
+            .current_diagnostics(editor.document_id, editor.buffer.revision)
+            .map(|report| report.items.len())
             .sum();
         let search_status = if editor.last_search.is_empty() {
             String::new()

@@ -44,7 +44,7 @@ flowchart TD
 | Cursor | [gui/cursor.rs](../src/gui/cursor.rs) is time-based four-corner simulation; [cursor_view.rs](../src/gui/cursor_view.rs) owns GPUI scheduling/clipping. The root caches editor content separately from cursor frames. No particles. |
 | Language services | [gui/services.rs](../src/gui/services.rs) coordinates document updates, worker wakes and publication on the editor thread. The language-service module map below identifies the owners of each step. |
 | Completion | [gui/completion.rs](../src/gui/completion.rs), `Session`/`Source`: context lifetime, provider snapshots, matching, edit rebasing and application of the selected completion as one undo group. [completion_context.rs](../src/gui/completion_context.rs) provides conservative local TypeScript type keywords. |
-| Popup policy/chrome | [gui/popup.rs](../src/gui/popup.rs): headless placement and input routing. [floating.rs](../src/gui/floating.rs): shared GPUI styling/content helpers. The view owns focus, keyboard/mouse dispatch and popup rendering. |
+| Popup policy/chrome | [gui/popup.rs](../src/gui/popup.rs): headless placement and input routing. [view/overlays.rs](../src/gui/view/overlays.rs) owns routing and hit bounds. [popup_view.rs](../src/gui/view/popup_view.rs) and [dialog_view.rs](../src/gui/view/dialog_view.rs) render the surfaces using [design.rs](../src/gui/design.rs) tokens and [floating.rs](../src/gui/floating.rs) helpers. |
 | Notifications | [gui/toast.rs](../src/gui/toast.rs): controlled-time, bounded lifetime/stack model. [toast_view.rs](../src/gui/toast_view.rs): native translucent overlay, independent entity and single owned animation timer. Services queues application notices; command feedback remains in Editor. |
 | LSP transport | [lsp.rs](../src/lsp.rs), `Client`: process threads, framed JSON-RPC, initialization, synchronization, cancellation, events and shutdown. It never mutates editor state. |
 | Language tool processes | [lsp_process.rs](../src/lsp_process.rs) owns Windows jobs and POSIX process groups for transport and installer workers. Transport watches the leader independently of its pipes and keeps generation leases through teardown. |
@@ -54,7 +54,7 @@ flowchart TD
 | Explorer/project search | [gui/explorer.rs](../src/gui/explorer.rs) owns native tree state and indexing/projection workers. [navigation.rs](../src/navigation.rs) implements ignore-aware indexing, fuzzy ranking, regex grep, rows and bounded previews. |
 | Git/utilities | [git.rs](../src/git.rs) provides subprocess jobs/results. Native commands in `EditorView` dispatch supported operations and present rows through Services; transport/installation does not own this UI. |
 | Settings/appearance | [config.rs](../src/config.rs): validated native/core settings. [appearance.rs](../src/appearance.rs): theme/background options and persistence; [palette.rs](../src/palette.rs): RGB palettes; [gui/theme.rs](../src/gui/theme.rs): resolved semantic GPUI colors. |
-| Wallpaper/font | [gui/wallpaper.rs](../src/gui/wallpaper.rs) bounds decoding off-thread and retains a reusable GPUI image with stale-load protection. Embedded Agave constants are in `gui/mod.rs`; provenance/notices are in [assets/fonts](../assets/fonts/README.md). |
+| Wallpaper/font | [gui/wallpaper.rs](../src/gui/wallpaper.rs) loads a bounded wallpaper or generates the [procedural backdrop](../src/gui/backdrop.rs) off-thread and retains a reusable GPUI image with stale-load protection. Chrome uses the system UI font. Agave remains the code and icon font, with provenance in [assets/fonts](../assets/fonts/README.md). |
 | Shared worker primitives | [background.rs](../src/background.rs): replaceable/keyed jobs, cooperative cancellation and wakes. [queue.rs](../src/queue.rs): depth and payload admission limits, terminal delivery and queue metrics. |
 
 Within `Services::poll`, manager changes are applied before syntax results and
@@ -81,7 +81,7 @@ recovery, deferred navigation, service updates and completion after editor chang
 | A command schedules a file change | [commands.rs](../src/gui/view/commands.rs) dispatches application commands. [files.rs](../src/gui/view/files.rs) prepares the job, applies its result, and carries close or quit intent through conflict and recovery decisions. |
 | A popup changes selection | [overlays.rs](../src/gui/view/overlays.rs) owns mounted request identity, scroll handles and hit bounds. Services owns the selected row and resolves or accepts it. Mouse callbacks carry the request ID captured by their row. |
 | Scrolling, cursor placement or IME geometry looks wrong | [rendering.rs](../src/gui/view/rendering.rs) owns shaped rows and the content compatibility check. Prepaint positions reused rows before deriving the cursor target. Platform ranges and pointer hit tests use those same shaped lines. |
-| Change window chrome or layout | [layout.rs](../src/gui/view/layout.rs) composes the title bar, document tabs, explorer, canvases and status area. The cursor entity remains a sibling of the cached editor content. |
+| Change window chrome or layout | [layout.rs](../src/gui/view/layout.rs) composes the backdrop and docked surfaces. [title_view.rs](../src/gui/view/title_view.rs) owns tabs and window controls, [sidebar_view.rs](../src/gui/view/sidebar_view.rs) presents the explorer, and [status_view.rs](../src/gui/view/status_view.rs) presents the status and command capsule. The cursor entity remains a sibling of the cached editor content. |
 
 ## Input, coordinates and rendering
 
@@ -288,9 +288,9 @@ background work. Services has a bounded queue drained by EditorView; do not call
 GPUI entities directly from process threads. `EditorView::toast` is the native helper.
 
 Toasts are deferred above editor/popups in the top-right, below the custom title
-row, and do not reserve editor layout or request keyboard focus. Surfaces use a
-28% theme-base alpha tint, not an opaque imitation of the wallpaper. Shared strings
-are retained; the overlay does not notify/rebuild the editor on lifetime frames.
+row, and do not reserve editor layout or request keyboard focus. They use the
+same themed surface as other floating controls. Shared strings are retained and
+the overlay does not rebuild the editor on lifetime frames.
 One owned GPUI executor timer requests updates around 60 Hz only while needed.
 Reduced motion (`cursor.reduced_motion`) removes slide/fade; lifetime progress
 remains, updating around 30 Hz. Hover pauses countdown and stops timer work once
@@ -318,7 +318,7 @@ For manual appearance checks: use `:set theme.variant=muted` (restore with
 `:set theme.variant=dark`), hover
 the notice to pause its line, move off to resume, then use ×; type in Insert and
 command modes while it is visible. LSP readiness/failure notices require an enabled
-server. Confirm wallpaper remains visible through the panel and idle work stops.
+server. Check notice readability over code and confirm idle work stops.
 
 ## Finding the right change and keeping this map current
 

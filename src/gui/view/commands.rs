@@ -198,67 +198,8 @@ impl EditorView {
             "SearchResults" => self.reopen_search_results(cx),
             "JumpBack" | "JumpForward" => self.jump_history(name == "JumpBack", cx),
             "Commands" => {
-                let rows = [
-                    "OpenProject",
-                    "RecentFiles",
-                    "RecentProjects",
-                    "ClearRecent",
-                    "SaveSession",
-                    "RestoreSession",
-                    "Explorer",
-                    "ExplorerActions",
-                    "ExplorerRefresh",
-                    "ExplorerReveal",
-                    "Buffers",
-                    "Snippets",
-                    "Split",
-                    "VSplit",
-                    "NextPane",
-                    "PreviousPane",
-                    "GrowPane",
-                    "ShrinkPane",
-                    "ClosePane",
-                    "OnlyPane",
-                    "Files",
-                    "Grep",
-                    "SearchResults",
-                    "JumpBack",
-                    "JumpForward",
-                    "ProjectReplace",
-                    "ProjectReplaceRegex",
-                    "ReplacementPreview",
-                    "Diagnostics",
-                    "DiagnosticNext",
-                    "DiagnosticPrevious",
-                    "Hover",
-                    "Definition",
-                    "Declaration",
-                    "TypeDefinition",
-                    "Implementation",
-                    "DocumentSymbols",
-                    "WorkspaceSymbols",
-                    "FormatRange",
-                    "References",
-                    "Format",
-                    "CodeActions",
-                    "LspManager",
-                    "LspInfo",
-                    "LspRestart",
-                    "GitChanges",
-                    "GitStatus",
-                    "GitCommit",
-                    "GitDiff",
-                    "GitStage",
-                    "GitUnstage",
-                ]
-                .into_iter()
-                .map(|command| crate::gui::services::Row {
-                    label: command.into(),
-                    detail: String::new(),
-                    choice: crate::gui::services::Choice::Command(command.into()),
-                })
-                .collect();
-                self.services.show(&self.model, "Commands", rows);
+                self.services
+                    .show(&self.model, "Commands", super::command_palette::rows());
             }
             "ProjectReplace" | "ProjectReplaceRegex" => {
                 self.prompt_replacement(arg, name == "ProjectReplaceRegex", cx);

@@ -27,9 +27,15 @@ pub const FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/AgaveNerdFontMo
 #[cfg(feature = "native")]
 mod application;
 #[cfg(feature = "native")]
+mod backdrop;
+#[cfg(feature = "native")]
 mod cursor_view;
 #[cfg(feature = "native")]
+mod design;
+#[cfg(feature = "native")]
 mod floating;
+#[cfg(feature = "native")]
+mod icons;
 #[cfg(feature = "native")]
 pub mod input;
 #[cfg(feature = "native")]

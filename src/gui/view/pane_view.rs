@@ -1,6 +1,13 @@
 //! Pane rendering and focus route through the editor's existing input and viewport.
 use super::*;
-use crate::gui::panes::{Axis, Layout, PaneId, ViewPosition};
+use crate::gui::{
+    design::{self, Metrics, space},
+    icons::{self, Tone},
+    panes::{Axis, Layout, PaneId, ViewPosition},
+};
+
+/// Pointer reach of a split divider around its one-pixel line.
+const DIVIDER_REACH: f32 = 7.;
 
 impl EditorView {
     fn pane_switch_allowed(&self) -> bool {
@@ -124,15 +131,27 @@ impl EditorView {
                 )
                 .absolute()
                 .size_full();
+                // A hairline inside a wider hit area; it lights up while hovered or dragged.
+                let group = SharedString::from(format!("split-{id}"));
+                let dragging = self.dragging_split.is_some_and(|(split, _)| split == id);
+                let lit = self.theme.accent.opacity(0.6);
+                let line = div()
+                    .bg(if dragging { lit } else { self.theme.border })
+                    .group_hover(group.clone(), move |line| line.bg(lit));
                 let divider = div()
+                    .id(("split-divider", id))
+                    .group(group)
                     .absolute()
-                    .bg(self.theme.gutter.opacity(0.35))
+                    .flex()
+                    .justify_center()
+                    .items_center()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _, _, cx| {
                             if view.pane_switch_allowed() {
                                 view.dragging_split = Some((id, axis));
                                 cx.stop_propagation();
+                                cx.notify();
                             }
                         }),
                     );
@@ -158,10 +177,11 @@ impl EditorView {
                         .child(
                             divider
                                 .top(relative(fraction))
-                                .mt(px(-2.))
-                                .h(px(4.))
+                                .mt(px(-DIVIDER_REACH / 2.))
+                                .h(px(DIVIDER_REACH))
                                 .w_full()
-                                .cursor(CursorStyle::ResizeUpDown),
+                                .cursor(CursorStyle::ResizeUpDown)
+                                .child(line.h(px(1.)).w_full()),
                         ),
                     Axis::Columns => container
                         .flex_row()
@@ -171,10 +191,11 @@ impl EditorView {
                         .child(
                             divider
                                 .left(relative(fraction))
-                                .ml(px(-2.))
-                                .w(px(4.))
+                                .ml(px(-DIVIDER_REACH / 2.))
+                                .w(px(DIVIDER_REACH))
                                 .h_full()
-                                .cursor(CursorStyle::ResizeLeftRight),
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .child(line.w(px(1.)).h_full()),
                         ),
                 }
                 .into_any_element()
@@ -240,12 +261,119 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Document name above each pane of a split; the focused pane's name is underlined.
+    fn pane_header(&self, id: PaneId, metrics: Metrics) -> Option<impl IntoElement> {
+        if matches!(self.model.panes.layout(), Layout::Pane(_)) {
+            return None;
+        }
+
+        let active = id == self.model.panes.active();
+        let document = if active {
+            self.model.id()
+        } else {
+            self.model.panes.get(id)?.document
+        };
+        let buffer = &self.model.get(document)?.buffer;
+        let theme = self.theme;
+        let name = buffer
+            .path
+            .as_deref()
+            .and_then(|path| path.file_name())
+            .map_or_else(
+                || "Untitled".into(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+        let (glyph, tone) = buffer
+            .path
+            .as_deref()
+            .map_or((icons::FILE, Tone::Muted), icons::file);
+
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .h(px(metrics.row))
+                .px(px(space::MD))
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(px(metrics.small + 0.5))
+                .child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .min_w_0()
+                        .text_color(if active { theme.text } else { theme.muted })
+                        .child(design::icon(
+                            glyph,
+                            metrics.icon - 2.,
+                            if active {
+                                tone.color(&theme)
+                            } else {
+                                theme.muted
+                            },
+                        ))
+                        .child(div().min_w_0().truncate().child(name))
+                        .when(buffer.dirty(), |label| {
+                            label.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(6.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme.accent),
+                            )
+                        })
+                        .when(active, |label| {
+                            label.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(-1.))
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .rounded(px(1.))
+                                    .bg(theme.accent),
+                            )
+                        }),
+                ),
+        )
+    }
+
     fn editor_pane(&self, id: PaneId, cx: &Context<Self>) -> Div {
+        let metrics = self.metrics();
+        let active = id == self.model.panes.active();
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(self.pane_header(id, metrics))
+            .child(self.pane_text(id, cx))
+            // Panes without focus recede behind a veil that ignores the pointer.
+            .when(!active, |pane| {
+                pane.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(self.theme.inactive_pane),
+                )
+            })
+    }
+
+    fn pane_text(&self, id: PaneId, cx: &Context<Self>) -> Div {
         let pre = cx.entity();
         let paint = cx.entity();
         div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(

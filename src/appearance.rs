@@ -1,11 +1,26 @@
 //! Theme options are independent of GPUI; legacy Moon overrides remain readable.
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// Selectable palettes. Fathom is FilaVim's own default; the others remain supported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeName {
+    #[default]
+    Fathom,
     Cyberdream,
     RosePineMoon,
+}
+
+impl ThemeName {
+    /// Parses the legacy top-level `theme_name` selector.
+    pub fn legacy(name: &str) -> Option<Self> {
+        match name {
+            "fathom" => Some(Self::Fathom),
+            "cyberdream" => Some(Self::Cyberdream),
+            "rose-pine-moon" => Some(Self::RosePineMoon),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -18,20 +33,24 @@ pub enum Variant {
     Light,
 }
 
+/// Glass opacity for each surface family in transparent mode. Text is never faded.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Surfaces {
+    /// Editor island, including its tab strip and pane headers.
     pub editor_opacity: f32,
+    /// Floating surfaces: completion, pickers, dialogs and notifications.
     pub popup_opacity: f32,
+    /// Explorer and status islands.
     pub sidebar_opacity: f32,
 }
 
 impl Default for Surfaces {
     fn default() -> Self {
         Self {
-            editor_opacity: 0.,
-            popup_opacity: 0.30,
-            sidebar_opacity: 0.,
+            editor_opacity: 0.82,
+            popup_opacity: 0.94,
+            sidebar_opacity: 0.68,
         }
     }
 }
@@ -69,6 +88,7 @@ pub enum Fit {
     Stretch,
 }
 
+/// Backdrop settings. Without an image, FilaVim draws its procedural aurora backdrop.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BackgroundConfig {
@@ -77,6 +97,8 @@ pub struct BackgroundConfig {
     pub fit: Fit,
     pub opacity: f32,
     pub overlay_opacity: f32,
+    /// Frosting applied once when a wallpaper image is decoded, in logical pixels.
+    pub blur: f32,
 }
 
 impl Default for BackgroundConfig {
@@ -87,9 +109,13 @@ impl Default for BackgroundConfig {
             fit: Fit::Cover,
             opacity: 1.,
             overlay_opacity: 0.45,
+            blur: 14.,
         }
     }
 }
+
+/// Largest accepted wallpaper blur, in logical pixels.
+pub const MAX_BLUR: f32 = 64.;
 
 pub fn unit(value: f32) -> bool {
     value.is_finite() && (0.0..=1.).contains(&value)
@@ -108,18 +134,44 @@ mod tests {
         assert_eq!(c.background.fit, Fit::Contain);
         let old = Config::parse("theme_name='rose-pine-moon'\n[theme]\ntext='#e0def4'").unwrap();
         assert_eq!(old.theme["text"], "#e0def4");
+        assert_eq!(old.theme_name(), ThemeName::RosePineMoon);
 
         for text in [
             "[theme]\nname='unknown'",
             "[theme]\nvariant='dawn'",
             "[background]\nopacity=1.1",
+            "[background]\nblur=65",
+            "[background]\nblur=-1",
             "[theme.surfaces]\npopup_opacity=-0.1",
             "[background]\nfit='tile'",
             "[theme]\nsaturation=nan",
             "[theme]\nvaraint='dark'",
+            "theme_name='solarized'",
         ] {
             assert!(Config::parse(text).is_err(), "accepted {text}");
         }
+    }
+
+    #[test]
+    fn fathom_is_the_default_and_explicit_names_take_precedence() {
+        assert_eq!(Config::default().theme_name(), ThemeName::Fathom);
+        assert_eq!(
+            Config::parse("theme_name='cyberdream'")
+                .unwrap()
+                .theme_name(),
+            ThemeName::Cyberdream
+        );
+        assert_eq!(
+            Config::parse("theme_name='cyberdream'\n[theme]\nname='fathom'")
+                .unwrap()
+                .theme_name(),
+            ThemeName::Fathom
+        );
+
+        let defaults = Config::default();
+        assert_eq!(defaults.appearance.surfaces, Surfaces::default());
+        assert!(defaults.appearance.surfaces.popup_opacity >= 0.9);
+        assert_eq!(defaults.background.blur, 14.);
     }
 
     #[test]

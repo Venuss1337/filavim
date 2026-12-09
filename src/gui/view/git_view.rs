@@ -207,8 +207,9 @@ fn git_rows(event: Event) -> (String, Vec<Row>) {
                 .into_iter()
                 .take(2000)
                 .map(|(path, status)| {
+                    // The picker shows the status code as a badge beside the path.
                     let relative = path.strip_prefix(&state.root).unwrap_or(&path);
-                    let label = format!("{status} {}", relative.display());
+                    let label = relative.display().to_string();
                     row(&label, "", GitChoice::File { path, status })
                 })
                 .collect();

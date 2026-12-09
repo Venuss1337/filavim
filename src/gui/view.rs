@@ -4,7 +4,14 @@
 //! `prepare` caches visible shaped rows and `paint` draws the editor. Worker wakes
 //! are coalesced through a bounded async channel. Cursor animation is a sibling
 //! entity, not another editing authority or a reason to reshape document text.
+//!
+//! Presentation is split by surface: `layout` composes the window from the title row
+//! (`title_view`), the explorer (`sidebar_view`), panes (`pane_view`), the status island
+//! and command capsule (`status_view`) and the empty state (`welcome_view`). Floating
+//! surfaces live in `popup_view` and `dialog_view`; `overlays` routes their keys.
+mod command_palette;
 mod commands;
+mod dialog_view;
 mod explorer_view;
 mod files;
 mod git_view;
@@ -13,11 +20,16 @@ mod layout;
 mod navigation_view;
 mod overlays;
 mod pane_view;
+mod popup_view;
 mod project_state_view;
 mod rendering;
 mod replacement_view;
+mod sidebar_view;
 mod smoke;
 mod snippet_view;
+mod status_view;
+mod title_view;
+mod welcome_view;
 
 #[cfg(all(test, feature = "gpui-tests"))]
 #[path = "integration_tests.rs"]
@@ -129,6 +141,9 @@ pub struct EditorView {
     completion_identity: Option<CompletionPosition>,
 
     resizing: bool,
+    /// Where a title-row press started, until it becomes a platform window move.
+    /// Windows needs none: the title row is a native caption area there.
+    #[cfg(not(windows))]
     title_drag: Option<Point<Pixels>>,
     explorer_scroll: UniformListScrollHandle,
 }
@@ -177,6 +192,7 @@ impl EditorView {
             input_started: None,
             completion_identity: None,
             resizing: false,
+            #[cfg(not(windows))]
             title_drag: None,
             explorer_scroll: UniformListScrollHandle::new(),
             model: super::documents::Documents::new(model),

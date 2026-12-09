@@ -113,6 +113,10 @@ impl EditorView {
             .notify("Recent files and projects cleared", false);
     }
 
+    pub(super) fn has_recents(&self, kind: RecentKind) -> bool {
+        !self.project_state.state.recent(kind).is_empty()
+    }
+
     pub(super) fn show_recents(&mut self, kind: RecentKind, query: String, cx: &mut Context<Self>) {
         self.project_state.history_generation += 1;
         let generation = self.project_state.history_generation;

@@ -27,6 +27,14 @@ impl ReplacementView {
             cancelled.store(true, Ordering::Relaxed);
         }
     }
+
+    /// Whether the previewed match at `index` will be replaced.
+    pub(super) fn selected(&self, index: usize) -> bool {
+        self.preview
+            .as_ref()
+            .and_then(|preview| preview.matches.get(index))
+            .is_some_and(|entry| entry.selected)
+    }
 }
 
 impl EditorView {
@@ -282,7 +290,8 @@ fn replacement_rows(preview: &Preview) -> Vec<Row> {
     };
     std::iter::once(apply)
         .chain(preview.matches.iter().enumerate().map(|(index, row)| Row {
-            label: format!("{} {}", if row.selected { "[x]" } else { "[ ]" }, row.label),
+            // The picker draws the checkbox from the preview's selection.
+            label: row.label.clone(),
             detail: row.detail.clone(),
             choice: Choice::Replacement(index),
         }))

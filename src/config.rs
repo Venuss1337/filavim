@@ -148,7 +148,7 @@ impl Default for Config {
             auto_indent: true,
             detect_indentation: true,
             line_numbers: true,
-            theme_name: "cyberdream".into(),
+            theme_name: "fathom".into(),
             appearance: Default::default(),
             background: Default::default(),
             theme: BTreeMap::new(),
@@ -160,6 +160,14 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The selected palette: `theme.name`, then the legacy `theme_name` selector.
+    pub fn theme_name(&self) -> crate::appearance::ThemeName {
+        self.appearance
+            .name
+            .or_else(|| crate::appearance::ThemeName::legacy(&self.theme_name))
+            .unwrap_or_default()
+    }
+
     pub fn path() -> PathBuf {
         if let Some(p) = std::env::var_os("FILAVIM_GPUI_CONFIG") {
             return p.into();
@@ -270,8 +278,17 @@ impl Config {
             );
         }
 
-        if !matches!(self.theme_name.as_str(), "rose-pine-moon" | "cyberdream") {
-            bail!("Theme must be cyberdream or rose-pine-moon");
+        if crate::appearance::ThemeName::legacy(&self.theme_name).is_none() {
+            bail!("Theme must be fathom, cyberdream or rose-pine-moon");
+        }
+
+        if !self.background.blur.is_finite()
+            || !(0.0..=crate::appearance::MAX_BLUR).contains(&self.background.blur)
+        {
+            bail!(
+                "background.blur must be within 0..{}",
+                crate::appearance::MAX_BLUR
+            );
         }
         let surface = &self.appearance.surfaces;
 

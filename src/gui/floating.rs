@@ -1,40 +1,19 @@
 //! Shared native floating chrome; content and input remain owned by the editor.
-use super::{FONT_FAMILY, theme::Theme};
+use super::{design, theme::Theme};
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
-pub fn frame(theme: Theme, id: &'static str, font_size: f32) -> Stateful<Div> {
-    div()
+/// A floating popup column in the chrome type. Pointer presses inside it stop here,
+/// so clicking a popup never moves the caret underneath.
+pub fn frame(theme: &Theme, id: &'static str) -> Stateful<Div> {
+    design::floating(theme)
         .id(id)
-        .relative()
         .flex()
         .flex_col()
-        .font_family(FONT_FAMILY)
-        .text_size(px(font_size))
+        .font_family(design::UI_FONT)
         .text_color(theme.text)
-        .bg(theme.overlay)
-        .border_1()
-        .border_color(theme.popup_border.opacity(0.55))
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-}
-
-pub fn indicator(theme: Theme, icon: &'static str) -> Div {
-    let (color, glyph) = match icon {
-        "⚡" => (theme.warning, "⚡\u{fe0e}"),
-        "!" => (theme.error, icon),
-        _ => (theme.matched, icon),
-    };
-
-    div()
-        .absolute()
-        .left(px(5.))
-        .top(px(-7.))
-        .h(px(14.))
-        .line_height(px(14.))
-        .text_size(px(12.))
-        .text_color(color)
-        .child(glyph)
 }
 
 pub fn documentation(text: String, theme: Theme) -> StyledText {

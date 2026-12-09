@@ -1047,11 +1047,12 @@ fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppCon
     assert!(parent.is_dir());
     select(cx, "source");
     command(cx, "NewFile fixture.lua");
+    // Creating the file plans and commits separately. It can exist on disk
+    // before the commit result is published and the editor can accept Open.
     workspace_finish(&view, cx);
-    if !file.exists() {
-        workspace_finish(&view, cx);
-    }
+    workspace_finish(&view, cx);
     assert!(file.is_file());
+    view.read_with(cx, |v, _| assert!(!v.services.workspace_active()));
 
     view.update(cx, |v, cx| {
         v.explorer.focused = false;
@@ -1064,6 +1065,9 @@ fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppCon
         );
     });
     cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.find(&file), Some(v.model.id()));
+    });
     cx.simulate_keystrokes("i");
     cx.simulate_input("return 42");
     cx.simulate_keystrokes("escape");
@@ -1077,11 +1081,19 @@ fn gpui_explorer_renames_and_deletes_a_dirty_document_safely(cx: &mut TestAppCon
     cx.simulate_keystrokes("escape");
     command(cx, "RenameEntry renamed");
     workspace_finish(&view, cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.confirmation.is_some(), "{}", v.model.editor.message);
+    });
     cx.simulate_keystrokes("left enter");
     workspace_finish(&view, cx);
     let renamed_file = renamed.join("fixture.lua");
     view.read_with(cx, |v, _| {
-        assert_eq!(v.model.find(&renamed_file), Some(v.model.id()));
+        assert_eq!(
+            v.model.find(&renamed_file),
+            Some(v.model.id()),
+            "{}",
+            v.model.editor.message
+        );
         assert!(v.model.editor.buffer.dirty());
         assert_eq!(
             v.model.panes.documents().collect::<Vec<_>>(),
@@ -1163,13 +1175,23 @@ fn gpui_workspace_approve_rename_blocks_input_and_save_until_reconciled(cx: &mut
         serde_json::json!({"documentChanges":[{"kind":"rename","oldUri":crate::lsp::uri(&path).unwrap(),"newUri":crate::lsp::uri(&renamed).unwrap()}]}),
     );
     // Reject is the default choice; approval must be explicit.
-    cx.simulate_keystrokes("left enter");
-    view.read_with(cx, |v, _| assert!(v.services.workspace_executing()));
-    cx.simulate_input("unwanted");
-    view.update(cx, |v, cx| {
-        let request = v.model.editor.save(None, false).unwrap();
-        v.request(request, cx);
-        assert!(!v.files.has_pending_job());
+    // Keep the executor parked until the input and save checks have run. The
+    // commit can finish on its worker as soon as Enter submits it.
+    cx.update(|window, app| {
+        for key in ["left", "enter"] {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), app);
+        }
+        view.update(app, |v, cx| {
+            assert!(
+                v.services.workspace_executing(),
+                "{}",
+                v.model.editor.message
+            );
+            v.replace_text_in_range(None, "unwanted", window, cx);
+            let request = v.model.editor.save(None, false).unwrap();
+            v.request(request, cx);
+            assert!(!v.files.has_pending_job());
+        });
     });
     workspace_finish(&view, cx);
     view.read_with(cx, |v, _| {

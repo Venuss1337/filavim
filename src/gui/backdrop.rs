@@ -196,9 +196,11 @@ mod tests {
             true,
         ));
         let bytes = light.as_bytes(0).unwrap();
-        let minimum = bytes
-            .chunks_exact(4)
-            .map(|pixel| pixel[0].min(pixel[1]).min(pixel[2]))
+        let (pixels, remainder) = bytes.as_chunks::<4>();
+        assert!(remainder.is_empty());
+        let minimum = pixels
+            .iter()
+            .map(|[blue, green, red, _]| (*blue).min(*green).min(*red))
             .min()
             .unwrap();
         assert!(minimum > 0x90, "darkest channel {minimum:#x}");

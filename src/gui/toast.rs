@@ -23,15 +23,6 @@ impl Category {
             Self::Error => 7,
         })
     }
-
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::Information => "i",
-            Self::Success => "✓",
-            Self::Warning => "!",
-            Self::Error => "×",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

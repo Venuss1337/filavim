@@ -49,6 +49,7 @@ struct CommandLine {
     line: ShapedLine,
     font_size: f32,
     color: Hsla,
+    prompt: Hsla,
     pub(super) origin: Point<Pixels>,
     bounds: Bounds<Pixels>,
 }
@@ -187,21 +188,30 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let editor = &self.model.editor;
-        let color = if editor.error {
-            self.theme.error
+        let (prompt, color) = if editor.error {
+            (self.theme.error, self.theme.error)
         } else {
-            self.theme.secondary
+            (self.theme.accent, self.theme.text)
         };
 
         if self.viewport.command_line.as_ref().is_none_or(|c| {
             c.line.text.as_ref() != text.as_str()
                 || c.font_size != editor.config.font_size
                 || c.color != color
+                || c.prompt != prompt
         }) {
+            // The leading `:` or `/` takes the prompt tint; the typed text stays plain.
+            let prompt_len = text.chars().next().map_or(0, char::len_utf8);
             self.viewport.command_line = Some(CommandLine {
-                line: shape(window, &text, editor.config.font_size, color),
+                line: shape_runs(
+                    window,
+                    &text,
+                    editor.config.font_size,
+                    &[(prompt_len, prompt), (text.len() - prompt_len, color)],
+                ),
                 font_size: editor.config.font_size,
                 color,
+                prompt,
                 origin: bounds.origin,
                 bounds,
             });
@@ -469,7 +479,7 @@ impl TextViewport {
                             size((right - left).max(px(1.)), px(pane.line_height)),
                         ),
                         if active_match_byte == Some(range.start) {
-                            pane.theme.selection
+                            pane.theme.search_active
                         } else {
                             pane.theme.search
                         },
@@ -544,13 +554,21 @@ impl TextViewport {
                     });
 
                 if let Some(diagnostic) = diagnostic {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(bounds.left() + px(4.), row.origin.y + px(6.)),
-                            size(px(4.), px(10.)),
-                        ),
-                        pane.theme.diagnostic(diagnostic.severity),
-                    ));
+                    // A rounded tick at the gutter's outer edge, centered on the row.
+                    let height = (pane.line_height * 0.55).round();
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(
+                                    bounds.left() + px(5.),
+                                    row.origin.y + px((pane.line_height - height) / 2.),
+                                ),
+                                size(px(3.), px(height)),
+                            ),
+                            pane.theme.diagnostic(diagnostic.severity),
+                        )
+                        .corner_radii(px(1.5)),
+                    );
                 }
 
                 let active = cursor_row == Some(row.source.row);
@@ -665,19 +683,34 @@ fn syntax_runs(
 }
 
 fn shape(window: &Window, text: &str, font_size: f32, color: Hsla) -> ShapedLine {
-    window.text_system().shape_line(
-        text.to_owned().into(),
-        px(font_size),
-        &[TextRun {
-            len: text.len(),
-            font: font(FONT_FAMILY),
-            color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }],
-        None,
-    )
+    shape_runs(window, text, font_size, &[(text.len(), color)])
+}
+
+/// Shapes `text` in the code font with consecutive `(byte length, color)` runs.
+fn shape_runs(window: &Window, text: &str, font_size: f32, runs: &[(usize, Hsla)]) -> ShapedLine {
+    let run = |len, color| TextRun {
+        len,
+        font: font(FONT_FAMILY),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut text_runs: Vec<_> = runs
+        .iter()
+        .filter(|(len, _)| *len > 0)
+        .map(|&(len, color)| run(len, color))
+        .collect();
+    // Empty text still carries one run, as it always has.
+    if text_runs.is_empty()
+        && let Some(&(_, color)) = runs.first()
+    {
+        text_runs.push(run(0, color));
+    }
+
+    window
+        .text_system()
+        .shape_line(text.to_owned().into(), px(font_size), &text_runs, None)
 }
 
 struct ViewportSource<'a> {

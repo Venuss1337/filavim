@@ -1,6 +1,7 @@
 //! Window overlay with one owned frame timer; notification frames never notify EditorView.
 use super::{
-    FONT_FAMILY,
+    design::{self, GAP, Metrics, space},
+    icons,
     theme::Theme,
     toast::{Category, Manager, Notification},
 };
@@ -8,10 +9,13 @@ use crate::config::Config;
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Widest a notification card grows.
+const CARD_WIDTH: f32 = 360.;
+
 pub struct ToastView {
     pub(super) manager: Manager,
     theme: Theme,
-    font_size: f32,
+    metrics: Metrics,
     clock: Instant,
     frame: Option<Task<()>>,
 }
@@ -21,7 +25,7 @@ impl ToastView {
         Self {
             manager: Manager::new(config.cursor.reduced_motion),
             theme: Theme::new(config),
-            font_size: config.font_size.clamp(12., 16.),
+            metrics: Metrics::new(config.font_size),
             clock: Instant::now(),
             frame: None,
         }
@@ -29,7 +33,7 @@ impl ToastView {
 
     pub fn configure(&mut self, config: &Config, cx: &mut Context<Self>) {
         self.theme = Theme::new(config);
-        self.font_size = config.font_size.clamp(12., 16.);
+        self.metrics = Metrics::new(config.font_size);
         self.manager.reduced_motion = config.cursor.reduced_motion;
         cx.notify();
     }
@@ -84,84 +88,92 @@ impl Render for ToastView {
         let now = self.clock.elapsed();
         self.manager.tick(now);
         self.schedule(cx);
-        let width = (f32::from(window.viewport_size().width) - 24.).clamp(0., 350.);
-        let height = (f32::from(window.viewport_size().height) - 44.).max(0.);
+        let theme = self.theme;
+        let metrics = self.metrics;
+        let viewport = window.viewport_size();
+        // Cards sit just below the title row, at the editor island's right edge.
+        let top = metrics.title_bar + GAP;
+        let width = (f32::from(viewport.width) - 4. * GAP).clamp(0., CARD_WIDTH);
+        let height = (f32::from(viewport.height) - top - GAP).max(0.);
         let mut stack = div()
             .absolute()
-            .top(px(32.))
-            .right(px(12.))
+            .top(px(top))
+            .right(px(2. * GAP))
             .w(px(width))
             .max_h(px(height))
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .font_family(FONT_FAMILY)
-            .text_size(px(self.font_size));
+            .gap(px(space::MD))
+            .font_family(design::UI_FONT)
+            .text_size(px(metrics.ui));
 
         for toast in &self.manager.entries {
             let id = toast.id;
             let visual = toast.frame(now, self.manager.reduced_motion);
-            let color = match toast.notification.category {
-                Category::Information => self.theme.info,
-                Category::Success => self.theme.success,
-                Category::Warning => self.theme.warning,
-                Category::Error => self.theme.error,
+            let (glyph, color) = match toast.notification.category {
+                Category::Information => (icons::INFO, theme.info),
+                Category::Success => (icons::PASS, theme.success),
+                Category::Warning => (icons::WARNING, theme.warning),
+                Category::Error => (icons::ERROR, theme.error),
             };
+
             let header = div()
                 .flex()
                 .items_center()
-                .gap(px(7.))
-                .h(px(21.))
-                .child(
-                    div()
-                        .text_color(color)
-                        .child(toast.notification.category.icon()),
-                )
+                .gap(px(space::SM))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_color(color)
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(SharedString::new(toast.notification.title.clone())),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(self.theme.secondary)
+                        .flex_shrink_0()
+                        .text_size(px(metrics.small - 1.))
+                        .text_color(theme.muted)
                         .child(SharedString::new(toast.timestamp.clone())),
                 )
                 .child(
-                    div()
-                        .id(("toast-dismiss", id))
-                        .cursor_pointer()
-                        .px(px(3.))
-                        .text_color(self.theme.secondary)
-                        .child("×")
+                    design::icon_button(&theme, ("toast-dismiss", id), icons::CLOSE, metrics)
                         .on_click(cx.listener(move |v, _, _, cx| {
                             cx.stop_propagation();
                             v.dismiss(id, cx);
                         })),
                 );
 
-            stack = stack.child(
+            // Time left before the card leaves; persistent cards have no deadline.
+            let deadline = toast.notification.duration.is_some().then(|| {
                 div()
+                    .mt(px(space::SM))
+                    .h(px(2.))
+                    .rounded_full()
+                    .bg(color.opacity(0.16))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(visual.progress))
+                            .rounded_full()
+                            .bg(color.opacity(0.75)),
+                    )
+            });
+
+            stack = stack.child(
+                design::floating(&theme)
                     .id(("toast", id))
-                    .relative()
                     .left(px(visual.offset))
                     .w_full()
                     .flex_shrink_0()
                     .opacity(visual.opacity)
-                    .rounded(px(2.))
-                    .bg(self.theme.base.opacity(0.28))
-                    .border_1()
-                    .border_color(self.theme.popup_border.opacity(0.65))
-                    .text_color(self.theme.text)
-                    .px(px(10.))
-                    .py(px(7.))
+                    .flex()
+                    .gap(px(space::LG))
+                    .pl(px(space::LG))
+                    .pr(px(space::SM))
+                    .py(px(space::MD + 2.))
+                    .text_color(theme.text)
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -170,19 +182,27 @@ impl Render for ToastView {
                         v.schedule(cx);
                         cx.notify();
                     }))
-                    .child(header)
                     .child(
                         div()
-                            .h(px(1.))
-                            .my(px(5.))
-                            .w(relative(visual.progress))
-                            .bg(color.opacity(0.65)),
+                            .pt(px(2.))
+                            .child(design::tile(glyph, color, metrics.icon + 12.)),
                     )
                     .child(
                         div()
-                            .max_h(px(self.font_size * 5.))
-                            .overflow_hidden()
-                            .child(SharedString::new(toast.notification.message.clone())),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::XXS))
+                            .child(header)
+                            .child(
+                                div()
+                                    .pr(px(space::SM))
+                                    .text_color(theme.secondary)
+                                    .line_clamp(4)
+                                    .child(SharedString::new(toast.notification.message.clone())),
+                            )
+                            .children(deadline),
                     ),
             );
         }

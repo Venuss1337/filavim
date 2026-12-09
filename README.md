@@ -38,9 +38,12 @@ to resize it. `Space s x` closes the active pane. `:OnlyPane` returns to one pan
 
 The viewport uses embedded **Agave Nerd Font Mono**, native text shaping,
 line numbers, mouse positioning/Visual selection, two-axis scrolling and a
-native block/bar cursor with optional Neovide-inspired animated cursor smear. The default theme is Cyberdream Dark; Muted, Light and Rosé Pine Moon remain selectable.
+native block/bar cursor with optional Neovide-inspired animated cursor smear.
+Fathom is the default theme, with a procedural aurora behind the editor chrome.
+Fathom and Cyberdream offer Dark, Muted and Light variants. Rosé Pine Moon remains selectable.
 
-Open `:Commands` to discover project actions. `:Files query`, `:Grep regex`,
+Open `:Commands` or press `Space p` in Normal mode to discover project actions.
+`:Files query`, `:Grep regex`,
 and `:Buffers query` open searchable pickers. Use Ctrl-Enter to open a location
 in another pane, and `:JumpBack` and `:JumpForward` to retrace navigation.
 Right-click the explorer for file operations.
@@ -88,6 +91,6 @@ See [COMPLETION_AND_PAIRS.md](COMPLETION_AND_PAIRS.md) for settings, measurement
 validation, limitations, and manual checks.
 
 
-See [CYBERDREAM.md](CYBERDREAM.md) for official palettes, live theme settings, native cached wallpapers, validation and manual checks.
+See the [appearance guide](CYBERDREAM.md) for theme settings, wallpaper controls and palette credits.
 
 See [docs/TESTING.md](docs/TESTING.md) for contributor commands (Fast, Full, LSP, Performance), safe fixtures, deterministic asynchronous tests and headless GPUI coverage.

@@ -155,6 +155,25 @@ pub struct Diagnostic {
     pub(super) protocol: Option<Box<Value>>,
 }
 
+impl Diagnostic {
+    /// Panel label `"[Severity] message\nserver · line:column"`. Popups split it into
+    /// a severity icon, the message and a quieter source line.
+    fn label(&self, server: &str) -> String {
+        let severity = match self.severity {
+            1 => "Error",
+            2 => "Warning",
+            3 => "Information",
+            _ => "Hint",
+        };
+        format!(
+            "[{severity}] {}\n{server} · {}:{}",
+            self.message,
+            self.range.start.line + 1,
+            self.range.start.character + 1
+        )
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct DiagnosticSource {
     server: String,
@@ -306,27 +325,14 @@ impl Services {
         let mut rows = Vec::new();
 
         for report in self.current_diagnostics(docs.id(), docs.editor.buffer.revision) {
-            let server = report.server;
             for d in report
                 .items
                 .iter()
                 .filter(|d| d.range.start.line <= row && d.range.end.line >= row)
                 .take(100)
             {
-                let severity = match d.severity {
-                    1 => "Error",
-                    2 => "Warning",
-                    3 => "Information",
-                    _ => "Hint",
-                };
                 rows.push(Row {
-                    label: format!(
-                        "[{severity}] {}\n{} · {}:{}",
-                        d.message,
-                        server,
-                        d.range.start.line + 1,
-                        d.range.start.character + 1
-                    ),
+                    label: d.label(report.server),
                     detail: String::new(),
                     choice: Choice::Text,
                 });
@@ -352,13 +358,7 @@ impl Services {
             .current_diagnostics(docs.id(), docs.editor.buffer.revision)
             .flat_map(|report| {
                 report.items.iter().take(2000).map(move |d| Row {
-                    label: format!(
-                        "{}:{} [{}] {}",
-                        d.range.start.line + 1,
-                        d.range.start.character + 1,
-                        report.server,
-                        d.message
-                    ),
+                    label: d.label(report.server),
                     detail: String::new(),
                     choice: docs
                         .editor

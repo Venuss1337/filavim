@@ -402,33 +402,8 @@ fn post_smoke_pointer(window: &Window, targets: [Point<Pixels>; 3]) -> anyhow::R
 }
 
 /// Start the platform move loop only after a real drag, not a title-bar click.
+/// Windows moves the window itself through the title row's caption hit area.
+#[cfg(not(windows))]
 pub(super) fn drag_window(window: &Window) {
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows_sys::Win32::UI::{
-            Input::KeyboardAndMouse::ReleaseCapture,
-            WindowsAndMessaging::{HTCAPTION, PostMessageW, SC_MOVE, WM_SYSCOMMAND},
-        };
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return;
-        };
-
-        // Post rather than Send: do not reenter GPUI while its input state is borrowed.
-        unsafe {
-            ReleaseCapture();
-            PostMessageW(
-                handle.hwnd.get() as _,
-                WM_SYSCOMMAND,
-                (SC_MOVE | HTCAPTION) as usize,
-                0,
-            );
-        }
-    }
-    #[cfg(not(windows))]
     window.start_window_move();
 }

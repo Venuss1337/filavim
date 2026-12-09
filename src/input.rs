@@ -643,6 +643,16 @@ impl Keymap {
         &self.pending
     }
 
+    /// The shortest key sequence bound to `action` in `mode`, including user overrides.
+    /// Ties prefer the alphabetically first sequence so presentation is stable.
+    pub fn sequence(&self, mode: Mode, action: Action) -> Option<&str> {
+        self.bindings
+            .iter()
+            .filter(|((binding_mode, _), bound)| *binding_mode == mode && **bound == action)
+            .map(|((_, sequence), _)| sequence.as_str())
+            .min_by_key(|sequence| (sequence.split(' ').count(), *sequence))
+    }
+
     pub fn resolve(&mut self, mode: Mode, key: KeyEvent) -> Option<Action> {
         if key.code == KeyCode::Esc {
             self.pending.clear();
@@ -781,6 +791,30 @@ mod availability_tests {
                 .unwrap()
                 .to_string()
                 .contains("Unsupported")
+        );
+    }
+
+    #[test]
+    fn shortcut_lookup_prefers_short_sequences_and_follows_user_overrides() {
+        let keymap = Keymap::new(&Config::default()).unwrap();
+        assert_eq!(
+            keymap.sequence(Mode::Normal, Action::Palette),
+            Some("space p")
+        );
+        // Save is bound to both "ctrl-s" and "space w"; the single chord is shorter.
+        assert_eq!(keymap.sequence(Mode::Normal, Action::Save), Some("ctrl-s"));
+        assert_eq!(keymap.sequence(Mode::Insert, Action::Palette), None);
+
+        let mut config = Config::default();
+        config
+            .keybindings
+            .entry("normal".into())
+            .or_default()
+            .insert("ctrl-p".into(), "palette".into());
+        let keymap = Keymap::new(&config).unwrap();
+        assert_eq!(
+            keymap.sequence(Mode::Normal, Action::Palette),
+            Some("ctrl-p")
         );
     }
 

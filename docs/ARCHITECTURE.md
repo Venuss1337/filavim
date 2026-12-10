@@ -1,4 +1,4 @@
-# Filavim native architecture
+# FilaVim architecture
 
 This map describes the native editor. Start at the
 subsystem responsible for a change, inspect its types and callers, then follow
@@ -8,12 +8,13 @@ only the relevant flow. [AGENTS.md](../AGENTS.md) defines engineering convention
 ## Active application boundary
 
 [Cargo.toml](../Cargo.toml) is a single package, not a multi-crate workspace.
-Cargo lists its supported tests explicitly. The default `native` feature enables GPUI **0.2.2** and image decoding. The
+Cargo lists its supported tests explicitly. The default `native` feature enables
+GPUI **0.2.2** and image decoding. The
 `filavim` binary requires `native`; `gpui-tests`, `test-tools`, `perf` and `diagnostics` are opt-in.
 [src/lib.rs](../src/lib.rs) and [gui/mod.rs](../src/gui/mod.rs) define the active
 module graph. Several `gui` adapters compile without GPUI for headless testing.
 
-The [pre-cleanup archive](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup) preserves the removed terminal sources, tests and guides. The terminal baseline is commit dbcfd3a. Native development starts in this tree.
+The [pre-native cleanup snapshot](https://github.com/Venuss1337/filavim/tree/bf8bceea3cafead8dab0a94f04172ab3cd9c4c59) preserves the retired terminal sources, tests and guides. It is also available as the `archive/pre-native-cleanup` tag.
 
 ```mermaid
 flowchart TD
@@ -39,7 +40,7 @@ flowchart TD
 | Editing authority | [buffer.rs](../src/buffer.rs) owns Rope, cursor, journal and undo snapshots. [editor.rs](../src/editor.rs) owns modal state, selection, commands and pairing. |
 | Input | [gui/input.rs](../src/gui/input.rs) translates GPUI keys; [input.rs](../src/input.rs) resolves semantic `Action`s. [gui/model.rs](../src/gui/model.rs) handles committed text and IME ranges around one real Editor. |
 | Multiple documents | [gui/documents.rs](../src/gui/documents.rs) owns the active Model and inactive Models. Switching moves them; text/history is not rebuilt. Document IDs, paths and tab order are distinct identities. |
-| UI coordination | [gui/view.rs](../src/gui/view.rs), `EditorView`: routes focus/keys/commands, dispatches effects, owns service/explorer adapters and visible-row cache. The tool-manager overlay lives in `manager_view.rs`. [view/smoke.rs](../src/gui/view/smoke.rs) exercises the real handlers in explicit native smoke mode. |
+| UI coordination | [gui/view.rs](../src/gui/view.rs), `EditorView`: routes focus/keys/commands, dispatches effects, owns service/explorer adapters and visible-row cache. The tool-manager overlay lives in [manager_view.rs](../src/gui/manager_view.rs). [view/smoke.rs](../src/gui/view/smoke.rs) exercises the real handlers in explicit native smoke mode. |
 | Viewport/shaping | [gui/viewport.rs](../src/gui/viewport.rs), `VisibleLine`: clipped display strings and scalar/byte mapping. `EditorView::prepare` shapes visible rows and reuses compatible cached rows; `paint` draws geometry/decorations. |
 | Cursor | [gui/cursor.rs](../src/gui/cursor.rs) is time-based four-corner simulation; [cursor_view.rs](../src/gui/cursor_view.rs) owns GPUI scheduling/clipping. The root caches editor content separately from cursor frames. No particles. |
 | Language services | [gui/services.rs](../src/gui/services.rs) coordinates document updates, worker wakes and publication on the editor thread. The language-service module map below identifies the owners of each step. |
@@ -337,11 +338,10 @@ Keep contracts beside code with `///`, module boundaries with `//!`, and only
 non-obvious reasons in `//`. Update this map for ownership/interface/data-flow
 changes, not every implementation adjustment. Remove stale comments when touching
 the relevant code. Update AGENTS for workflow/layout changes; link focused guides
-instead of duplicating them: [completion/pairs](../COMPLETION_AND_PAIRS.md),
-[LSP manager](../LSP_MANAGER.md), [theme/wallpaper](../CYBERDREAM.md),
-[cursor/checkpoints](../GPUI_CHECKPOINTS_3_4.md).
+instead of duplicating them. See [Language intelligence](LANGUAGE_INTELLIGENCE.md),
+[Editing and file safety](EDITING_AND_SAFETY.md), and [Appearance](APPEARANCE.md).
 
-## Everyday editing additions
+## Editing features
 
 [EDITING_AND_SAFETY.md](EDITING_AND_SAFETY.md) documents native commands and limits.
 `search.rs` evaluates literal/regex/capture replacement snapshots on the existing
@@ -350,11 +350,9 @@ The view consumes scalar match ranges and clips them to visible rows; edits hide
 stale ranges. `editing.rs` supplies line comment/indent transactions and conservative
 indent detection, evaluated on the background open job. `Action` centrally and
 exhaustively classifies unavailable native features for default binding filtering,
-user-config validation and explicit-command feedback. Regex is now a direct
-`regex` dependency (already transitively present) because captures and replacement
-expansion are not exposed by the existing grep matcher interface.
+user-config validation and explicit-command feedback. Document replacement uses the `regex` crate for captures and replacement expansion.
 
-## Stabilization boundaries
+## Search refresh and file safety
 
 `gui/search_refresh.rs` is a child of EditorView, scheduling the existing search
 jobs independently of the file busy flag. Automatic scans debounce 150ms; one

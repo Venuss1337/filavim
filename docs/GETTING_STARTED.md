@@ -1,0 +1,34 @@
+# Getting started
+
+FilaVim is currently installed by building from source. Windows x64 is the qualified desktop platform. See [platform qualification](TESTING.md#platform-qualification) for Linux and macOS test coverage.
+
+## Build on Windows x64
+
+1. Install Git, PowerShell 7.2 or newer (`pwsh`), and the current stable Rust toolchain. The project uses Rust edition 2024 and a checked-in dependency lockfile. CI follows stable and the project has no declared minimum supported Rust version.
+2. Install Visual Studio Build Tools with **Desktop development with C++** and a Windows 10 or 11 SDK that includes [FXC](https://learn.microsoft.com/en-us/windows/win32/direct3dtools/fxc). Use the Rust `stable-x86_64-pc-windows-msvc` toolchain with these build tools. Use an x64 Developer PowerShell if the native C compiler or linker is missing from your environment.
+3. Build and launch from the repository root.
+
+```powershell
+git clone https://github.com/Venuss1337/filavim.git
+cd filavim
+rustup toolchain install stable-x86_64-pc-windows-msvc
+rustup override set stable-x86_64-pc-windows-msvc
+pwsh -File scripts/windows-build.ps1 -Release
+.\target\release\filavim.exe .
+```
+
+The [build script](../scripts/windows-build.ps1) looks for an x64 `fxc.exe` under the installed Windows SDK. If the SDK is installed elsewhere, set `GPUI_FXC_PATH` to the full executable path before building. Use `target/release/filavim.exe` for everyday editing.
+
+## Open files and projects
+
+The executable takes one file or directory path. Launching with no path can restore the previous project and panes. Inside the editor, **Ctrl+O** opens a file, **Ctrl+Shift+O** opens a folder, and **Ctrl+E** opens or focuses the explorer. **Ctrl+Tab** switches tabs.
+
+The default Normal-mode movement keys are **W/A/S/D**. Press **I** to insert, **Esc** to return to Normal, **V** to select, **U** to undo and **Ctrl+R** to redo. Use **Ctrl+S** or `:w` to save. **Space p** opens the command palette. See [Editing and file safety](EDITING_AND_SAFETY.md) for search, splits, Git, snippets and recovery.
+
+## Enable language tools
+
+Open the project folder, then run `:LspManager` from Normal mode. Select a language server and follow the installation prompt, or select an existing executable. Choose **Trust project for LSP** for a folder whose code and settings you trust. Language servers run with your permissions and can execute project code. Opening a file does not install a server.
+
+Open a supported file in that project and press **Ctrl+Space** in Insert mode to request completion. See [Language intelligence](LANGUAGE_INTELLIGENCE.md) for tool-specific prerequisites, trust, and troubleshooting.
+
+FilaVim runs with defaults on first launch. To customize them, see the [configuration paths and example](CONFIGURATION.md).

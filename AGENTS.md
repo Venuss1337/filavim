@@ -1,4 +1,4 @@
-# Filavim engineering navigation
+# FilaVim engineering navigation
 
 Filavim is a native Rust + GPUI editor with a reusable Ropey/modal editing core.
 Prioritize correct editing, low input latency, low idle work and bounded retention.
@@ -10,6 +10,9 @@ Use targeted `rg -n 'symbol' path/to/module.rs` and caller searches, not repeate
 repository-wide scans. Check `src/lib.rs`, `src/gui/mod.rs` and Cargo target/feature
 declarations to determine whether a source file is active in this frontend.
 
+For user setup and build prerequisites, see [Getting started](docs/GETTING_STARTED.md).
+[Contributing](CONTRIBUTING.md) covers pull requests and issue reports.
+
 ## Repository map
 
 - `src/main.rs` -> `gui::run`: native entry, configuration, font/window bootstrap.
@@ -17,7 +20,7 @@ declarations to determine whether a source file is active in this frontend.
   modal actions, keymaps and user-typing pairing; do not duplicate these in GPUI.
 - `src/gui/model.rs`, `documents.rs`: per-document input/IME state and tab ownership.
 - `src/gui/view.rs` coordinates native editor updates. Under `src/gui/view/`,
-  `interaction.rs` routes keys, pointer and IME events, `commands.rs` dispatches
+  `interaction.rs` routes keys and text/IME events, `commands.rs` dispatches
   commands, and `files.rs` owns file and shutdown lifecycles. `rendering.rs` owns
   shaping, `overlays.rs` routes popup input, and `layout.rs` composes the window.
   Region-specific views render the title, sidebar, status, popups and dialogs

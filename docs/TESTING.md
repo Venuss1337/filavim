@@ -3,7 +3,7 @@
 For symptom-specific tests, diagnostic builds and bug reports, see [Debugging FilaVim](DEBUGGING.md).
 
 Language installer/protocol details and limitations are documented in
-[LANGUAGE_INTELLIGENCE.md](LANGUAGE_INTELLIGENCE.md). The required-server acceptance
+[LANGUAGE_INTELLIGENCE.md](LANGUAGE_INTELLIGENCE.md). The primary-server acceptance
 test is opt-in, downloads official executable tools, and uses temporary storage:
 
 ```powershell
@@ -41,15 +41,14 @@ the curated HTTPS origins. The Cargo acceptance fixtures run without a desktop.
 
 Use standard Cargo tests and the existing GPUI TestPlatform. No custom test
 framework, external language server, paid service, or desktop session is needed.
-Run commands from the `filavim-gpui` checkout, not the terminal edition.
+Run commands from the repository root.
 
 ## Tools and commands
 
-Install the Rust stable toolchain (currently validated with 1.93.1), rustfmt,
-Clippy, and PowerShell **7.2+** (`pwsh`, including on Windows). Cargo dependencies
-must be available before offline testing; tests themselves do not need a network.
-GPUI is pinned to 0.2.2. Windows native compilation needs the SDK tools configured
-by the existing `.cargo`/Windows build setup.
+Install current stable Rust, rustfmt, Clippy and PowerShell **7.2+** (`pwsh`).
+Cargo dependencies must be available before offline testing. The default tests
+use local fixtures. See [Getting started](GETTING_STARTED.md#build-on-windows-x64)
+for Windows native build prerequisites.
 
 ```powershell
 pwsh -File scripts/test.ps1 -Mode Fast
@@ -80,11 +79,10 @@ cargo test --locked --no-default-features --test file_safety -- --test-threads=2
 cargo test --locked --no-default-features --lib recovery::tests -- --test-threads=2
 ```
 
-The legacy GUI/desktop smoke scripts remain available for separately authorized
-manual acceptance work. They are **not** part of this headless architecture and
-were not executed during stabilization. Appearance, OS input/IME, DPI, native
-rendering, accessibility and desktop interaction are **Not Verified** by these tests.
-Do not substitute coordinate automation or screenshot comparisons for those limits.
+Use `pwsh -File scripts/test.ps1 -Mode GUI -Interactive` for the Windows desktop
+smoke on an interactive machine. The runner records unavailable GUI execution as
+`not_executed`. Headless checks and handler-driven smoke do not establish OS
+keyboard/IME behavior, accessibility or coverage across DPI and GPU configurations.
 
 ## Where tests belong
 
@@ -99,8 +97,7 @@ Nested support files are not standalone Cargo targets.
 | `tests/editor.rs` | Buffer/modal editing and keymap public behavior |
 | `tests/file_safety.rs` | Real temporary files, save jobs and editing/save/conflict combinations |
 | `tests/checkpoint2.rs`, `lsp_manager.rs` | Documents, mock protocol, services, workspace edits and ownership |
-| `src/gui/integration_tests.rs` | Pane sharing and undo, dirty explorer operations, session restore, verified replacement previews, real temporary Git repository, snippet picker |
-| `src/gui/integration_tests.rs` | Actual EditorView handlers on GPUI TestWindow; no desktop window |
+| `src/gui/integration_tests.rs` | EditorView handlers on GPUI TestWindow, including pane sharing and undo, dirty explorer operations, session restore, replacement previews, temporary Git repositories and snippets |
 | `tests/properties.rs` | Independent String/grapheme oracles and generated valid edits/replacements |
 | `tests/performance.rs` | Ignored operation timings, resource observations, synthetic workloads |
 | `tests/support/filesystem.rs` | Small owned temporary-workspace helper |
@@ -202,17 +199,31 @@ near-clock-resolution undo/switch timings must not be interpreted as UI latency.
 Use the same host/profile/settings and compare distributions for an optimization.
 Warm filesystem caches, security scanning, allocator retention and first-use costs
 can dominate individual samples. Do not infer input-to-display latency, GPU costs
-or long-session leak freedom. See STABILIZATION.md for the recorded run.
+or long-session leak freedom from those measurements.
 
-The existing CI already runs core suites on Linux/macOS and headless Full on
-Windows, followed by normal native compilation. No workflow, paid service,
-external server, network test requirement or graphical session was added. Local
-Windows success does not prove other platforms or remote CI execution.
+## Platform qualification
 
+[GitHub Actions](https://github.com/Venuss1337/filavim/actions/workflows/ci.yml)
+runs the core suite on Linux and macOS and Full plus a native release compile on
+Windows. The [accepted baseline CI run](https://github.com/Venuss1337/filavim/actions/runs/48610844416)
+passed on all three runners. Linux and macOS desktop behavior and real-server
+qualification remain open.
 
-The Windows GUI smoke posts pointer messages to the real editor window to drag
-a divider and click a pane. It exercises nested splits, keyboard focus, edits
-and undo through the window's handlers. The headless GPUI tests additionally
-assert explorer rename/delete, session replacement, stale search rejection,
-Git index contents and snippet fields. The opt-in real language-server runs
-remain separate from both suites.
+Windows x64 evidence includes:
+
+- Native window smoke covering startup, editing, geometry, picker and dialog
+  rendering, project open and save, and native split dragging and focus.
+  [Desktop smoke record](https://github.com/Venuss1337/filavim/pull/7)
+- Native release recordings covering cursor motion in typing, mode changes,
+  scrolling and split focus. [Cursor verification record](https://github.com/Venuss1337/filavim/pull/8)
+- Managed install and editor-service acceptance for rust-analyzer, clangd,
+  TypeScript Language Server, Pyright and JSON Language Server. Supported
+  capabilities were exercised per server, including selected code actions and
+  authorized resource edits. Additional real-tool fixtures covered HTML/CSS
+  dialects, Tailwind v3 and v4, ESLint with TSX, YAML, TOML, Lua and Go.
+  [Versioned acceptance results](https://github.com/Venuss1337/filavim/blob/2ee8d5ac8732380d077f7aa9bc2843a0da5d3b61/docs/LANGUAGE_INTELLIGENCE.md#milestone-42-acceptance-checklist)
+
+The real-tool checks are opt-in. CI exercises local mock servers and process
+fixtures. Desktop smoke uses application handlers and pointer messages sent to
+the window, so physical input, accessibility and system-specific presentation
+need their own checks.

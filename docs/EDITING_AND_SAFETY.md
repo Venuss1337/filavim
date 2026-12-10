@@ -1,6 +1,19 @@
-# Native editing and file safety
+# Editing and file safety
 
-The GPUI application preserves the modal editor. This guide describes its native commands.
+See [Getting started](GETTING_STARTED.md) for mode changes, movement, and opening
+and saving files. Use the command bar from Normal mode.
+
+## Tabs and splits
+
+Ctrl-Tab switches tabs and Ctrl-W closes the active tab. Use `:Split` for stacked
+panes (`Space s h`) or `:VSplit` for side-by-side panes (`Space s v`). Click a
+pane or use `Space s n` and `Space s p` to move focus. Drag a divider or use
+`Space s +` and `Space s -` to resize it. `Space s x` closes a pane. Use
+`:OnlyPane` to collapse the layout to the focused pane.
+
+When two panes show the same tab, edits, undo and saving affect the shared
+document. Each pane keeps its own cursor and scroll position. Closing a pane
+changes the layout. Closing a dirty tab or quitting prompts for a save decision.
 
 ## Project file operations
 
@@ -192,11 +205,26 @@ Enter preserves leading indentation and adds one level after common open block
 delimiters, Python and YAML colons, or basic Lua block openers. Existing owned-pair newline behavior is preserved.
 This is conservative indentation, not a language formatter.
 
-## Availability
+## Auto-pairs
 
-`Action::unavailable_reason` exhaustively classifies the native action enum.
-Unsupported defaults are not bound. User assignments to unsupported actions fail
-configuration validation. Explicit named commands explain unsupported features.
-Splits, terminals, recent-file history, snippet browsing and tab-page operations
-remain unavailable; document buffer navigation remains supported. No advanced Vim
-operators, counts, macros, text objects or repeat machinery were added.
+Typing an opening delimiter can insert its matching closer. Typing an owned
+closer skips over it. Backspace between untouched empty delimiters removes both,
+and Enter between paired block delimiters can indent an interior line. Type an
+opening delimiter in a characterwise Visual selection to surround it in one
+undo step.
+
+Pairing applies to deliberate typing. Paste, IME input, snippets and workspace
+edits use their normal edit paths. Comment and string detection falls back to
+a bounded local scan while syntax results are pending. Plain text and untitled
+buffers have no default pairing. Rust apostrophe pairing is conservative because
+apostrophes also introduce lifetimes and labels.
+
+Set `pairs.enabled=false` to turn pairing off or tune the individual behaviors
+in `[pairs]`. `[pairs.languages]` maps extensions to lists of two-character pairs.
+An empty list disables pairing for that extension. See the [example](../config.example.toml).
+
+## Modal command coverage
+
+FilaVim has its own modal bindings and command set. Advanced Vim operators,
+counts, macros, text objects, repeat commands and a built-in terminal are outside
+the current command set. Use `:Commands` to discover actions in the native editor.

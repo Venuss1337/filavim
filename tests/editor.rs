@@ -8,6 +8,11 @@ use filavim::{
 };
 use ropey::Rope;
 
+#[test]
+fn shipped_config_example_loads() {
+    Config::parse(include_str!("../config.example.toml")).expect("valid example configuration");
+}
+
 fn buffer(text: &str) -> Buffer {
     Buffer::new(Rope::from_str(text), None)
 }

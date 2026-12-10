@@ -8,6 +8,24 @@ Updates use the same pipeline. Failed updates retain the active receipt.
 Uninstall requires confirmation and only removes marked FilaVim-owned generations.
 Close other FilaVim instances before uninstalling tools they may still be using.
 
+## Manager controls
+
+| Action | Shortcut |
+| --- | --- |
+| Filter All, Installed, Available or Updates | F1 through F4 |
+| Refresh local state or check remote versions | F5 or F6 |
+| Install or update, or uninstall | Ctrl+I or Ctrl+U |
+| Enable or disable, or choose as primary | Ctrl+E or Ctrl+P |
+| Start, restart or stop | Ctrl+G, Ctrl+R or Ctrl+X |
+| Toggle LSP for the scope or choose an executable | Ctrl+D or F7 |
+| Switch global/workspace scope or roll back | Ctrl+S or Ctrl+B |
+
+The details pane shows executable origin, arguments, project root, initialization
+status and recent stderr. Updates are checked explicitly. On Windows choose an
+executable rather than a `.cmd` or `.bat` launcher. The manager selects the nearest
+matching root for each server. Separate package or crate roots may start separate
+instances.
+
 ## Workspace trust
 
 A new project opens with language servers disabled. Open `:LspManager`, choose
@@ -27,7 +45,7 @@ resolution. A trusted server runs with the user's permissions and may load proje
 plugins, configuration or build scripts. Workspace trust is an execution
 permission and provides no process sandbox.
 
-## Required catalog
+## Primary server catalog
 
 | ID | Languages | Stable version source | Artifact verification |
 |---|---|---|---|
@@ -37,9 +55,9 @@ permission and provides no process sandbox.
 | pyright | Python | Approved npm package/latest | Locked npm SHA-512 integrity |
 | json-language-server | JSON, JSONC | vscode-json-languageserver/latest | Locked npm SHA-512 integrity |
 
-Existing vtsls, TypeScript native, Basedpyright and Ruff entries remain available.
+The manager also supports vtsls, TypeScript native, Basedpyright and Ruff.
 Explicit primary and custom executable preferences are preserved. An explicitly
-configured custom primary takes precedence over the new defaults. Ruff remains
+configured custom primary takes precedence over the default primary. Ruff remains
 complementary; two primary servers are not deliberately activated together.
 
 ## Additional integrations
@@ -95,7 +113,8 @@ Offline catalog display and installed tools work; installation requires connecti
 ## Storage and runtimes
 
 Windows storage is `%LOCALAPPDATA%/filavim/lsp`; `FILAVIM_LSP_HOME` overrides it.
-Other platforms use the existing platform data-directory selection.
+macOS uses `~/Library/Application Support/filavim/lsp`. Linux uses
+`$XDG_DATA_HOME/filavim/lsp` or `~/.local/share/filavim/lsp`.
 `state.json` holds installation receipts and global/workspace preferences.
 `packages/<id>/generation-*` isolates versions; `runtimes/node` holds shared Node
 generations. The selected fallback and per-package runtime associations are
@@ -171,14 +190,34 @@ Older editor versions predate this lease protocol. npm uses temporary download c
 ## Features and current limits
 
 Native syntax parsing runs independently of language servers. HTML, CSS, SCSS,
-Less, YAML, TOML, Lua and Go join the existing Rust, Python, JS/JSX, TS/TSX, C/C++
-and JSON/JSONC grammars. SCSS and Less use dedicated grammars. The HTML parser
+Less, YAML, TOML, Lua, Go, Rust, Python, JS/JSX, TS/TSX, C/C++ and JSON/JSONC have grammars. SCSS and Less use dedicated grammars. The HTML parser
 highlights ordinary inline JavaScript and CSS bodies on the background worker,
 up to 32 bodies and 256 KiB combined per document, with a 128 KiB per-body
 limit. Linked code, typed script variants, template languages and style
 attributes stay outside embedded parsing. The outer HTML tree remains incremental.
 
-Completion retains revision-aware popup sessions.
+Tombi’s dynamic workspace file watcher registration is outside current client
+support. Reopen or restart the server after changing external Tombi settings.
+
+Press Ctrl+Space in Insert mode or type a prefix to open completion. Use the
+arrow keys or Ctrl+N/P to choose an item, Enter or Tab to accept, and Esc to dismiss.
+Press F1 for item documentation in a narrow window. `:Hover`, `:Diagnostics`
+and `:DiagnosticsAll` show hover information, current-line diagnostics and the
+diagnostic picker, respectively.
+
+Completion keeps one session while you edit a compatible prefix. Available items
+filter immediately and server results arrive asynchronously. A small local
+TypeScript/TSX type-keyword provider works even without a server in recognized
+type contexts. Project symbols and members require a server. A commit character
+types normally if the selected item still needs resolution.
+
+In `[completion]`, use `minimum_prefix` and `matching` to configure suggestions.
+Set `enabled` or `auto_trigger` to false for manual completion only. Set
+`accept_enter` or `accept_tab` to false to free that key for normal editing.
+In `[lsp]`, use `enabled` to disable servers or `auto_start` to require manual
+startup. Advanced `[[lsp.servers]]` entries replace the default configured server
+list. Each entry supplies a unique `name`, executable `command`, `languages` list and
+optional `args`, `initialization_options` and `settings`.
 Snippets support numbered/default/nested fields, mirrors, forward/reverse Tab and
 final stop. Variables, choices and transformations are explicitly unsupported;
 IME composition and conflicting edits cancel sessions safely.
@@ -207,111 +246,13 @@ execution. Approved resource changes can reach disk during execution. Text edits
 remain unsaved and undoable in the affected buffers. If execution fails or is
 cancelled mid-plan, completed operations can remain on disk. The client reconciles
 the applied prefix and reports failures and any retained backup paths. The mock
-and filesystem suites exercise these paths. The Windows x64 acceptance below
-also exercises actual server actions through this path.
+and filesystem suites exercise these paths. The [Windows x64 qualification](TESTING.md#platform-qualification) includes actual
+server actions through this path.
 
 Dynamic registration is limited to completion. A failed server gets at most two
 automatic retries, after 250 ms and one second. A server running for at least
 60 seconds earns a fresh retry budget. A third consecutive failure leaves the
 server failed until an explicit Start or Restart.
-The Milestone 4 and 4.1 reports record earlier capability and validation states.
-
-## Maintenance, tests and licensing
-
-Add recipes to the typed catalog and shared installer, never rendering code.
-Review project ownership, registry identity, supported release assets, integrity,
-runtime requirements and licenses before adding a trusted source. Test unsupported
-hosts/platforms and malicious archives, then run an opt-in actual-server acceptance
-fixture. Default suites use isolated directories, mock LSP processes and local HTTP
-fixtures; they never install servers from the internet. See [TESTING.md](TESTING.md).
-
-New Rust dependencies are tar (MIT/Apache-2.0) and maintained tree-sitter TypeScript,
-C and C++ grammars (MIT). Downloaded tools retain their upstream licenses and
-notices: rust-analyzer MIT/Apache-2.0, LLVM/clangd Apache-2.0 with LLVM exceptions,
-TypeScript Language Server MIT, Pyright/TypeScript MIT, Node MIT plus bundled
-third-party notices. Inspect each resolved package/archive's LICENSE/NOTICE files.
-On-demand download does not remove attribution or redistribution obligations;
-bundling these artifacts in a future release requires a separate license review.
-
-## Milestone 4.2 acceptance checklist
-
-- **Windows x64 managed tools.** All five official managed installs passed the
-  editor-service acceptance below in an isolated temporary installation home.
-  That run used managed Node 24.23.0.
-- **Real code actions.** rust-analyzer created a module through an ordered
-  resource edit. clangd corrected a misspelled identifier. TypeScript resolved
-  a command-backed Fix All action, applied the combined text edit, then
-  received a successful reply to the advertised command. The source files
-  stayed unchanged on disk. clangd and TypeScript text edits were undoable.
-  The TypeScript fixture also rejected a stale selection. Pyright offered
-  Create Type Stub, but its command was absent from `executeCommandProvider`
-  and FilaVim refused execution. JSON did not advertise code actions.
-  Destructive-operation approval is covered by mock and filesystem tests.
-- **Installation and runtime.** The real run cancelled a JSON server update
-  after staging, verified that its receipt stayed byte-for-byte unchanged,
-  and reinstalled successfully to exercise previous-generation retention.
-  It cancelled a Node repair partway through validation, then repaired the
-  three npm installations and the JSON rollback generation. The old runtime
-  survived cleanup with a live lease and was removed after lease release.
-  Local fault fixtures cover malformed archives, checksum mismatch, interrupted
-  HTTP transfers, output limits, failed probes, receipt write denial on Windows,
-  and concurrent mutation rejection. They do not model every network or OS
-  failure.
-- **Rollback and trust.** Local tests cover rollback to a healthy generation,
-  preservation when rollback fails, lease-aware cleanup, project replacement,
-  outside-workspace documents, revocation and delayed launch authorization.
-- **Process ownership.** Local Windows fixtures observe descendant connections
-  close after graceful shutdown, failed initialization, initialization timeout,
-  unexpected leader exit, Stop, Restart, trust revocation and project switching.
-  Installer fixtures cover success, cancellation, timeout and excessive output.
-  The configured Linux and macOS jobs run the same headless process fixtures.
-  Native desktop qualification is separate from those jobs.
-
-### Windows x64 real-server results
-
-All five verified managed installation, editor activation, rebased completion
-insertion, revision-current diagnostics, hover, document symbols, explicit Stop
-and restart, and editor-service shutdown. Every managed install probe also
-verified LSP shutdown acknowledgment and clean leader exit. Unsupported means
-the tested server version did not advertise the capability.
-
-| Server | Version | Definition | Signature | References | Workspace symbols | Formatting | Rename and text edits | Code action |
-|---|---|---|---|---|---|---|---|---|
-| rust-analyzer | 2026-11-30 | Pass | Pass | Pass | Pass | Pass | Pass | Create module |
-| clangd | 23.1.0 | Pass | Pass | Pass | Pass | Pass | Pass | Typo quick fix |
-| TypeScript Language Server | 6.1.0 | Pass | Pass | Pass | Pass | Pass | Pass | Resolve, combined edit, command |
-| Pyright | 1.1.414 | Pass | Pass | Pass | Pass | Unsupported | Pass | Retrieved. Stub command unadvertised |
-| JSON Language Server | 1.3.4 | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported | Unsupported |
-
-The opt-in test command and test boundaries are in [TESTING.md](TESTING.md).
-
-## Milestone 4.3 real-server acceptance
-
-The Windows x64 acceptance used managed Node 24.23.0, Go 1.27.4, and the normal
-manager, document buffers, completion picker, code action and edit application
-paths. The fixture installed project dependencies explicitly in isolated projects.
-A Windows GPUI window also installed the shared package, rendered the HTML
-completion picker, and accepted the button through its Enter handler.
-The routine CI matrix uses local fixtures on Ubuntu, macOS and Windows. It does
-not download or exercise these upstream packages.
-
-| Ecosystem and tested version | Observed result |
-|---|---|
-| HTML, extracted package 4.10.0 | Inserted a `button` tag completion. |
-| CSS, SCSS and Less, extracted package 4.10.0 | Inserted `display:` in each dialect. SCSS used a `$tone` variable and Less an `@tone` variable. The fixture checked the three language IDs. |
-| Tailwind 0.16.0 with project Tailwind 3.4.19 | Inserted `flex-col` from class completion. The same project retained HTML completion. The companion stayed idle after switching to an unrelated trusted project. |
-| ESLint, extracted package 4.10.0 with project ESLint 9.39.1 and TypeScript Language Server 6.1.0 | Observed both findings in one TypeScript buffer. Applied and undid the semicolon fix. Verified that clearing, restarting, and stopping ESLint preserved the TypeScript finding, and TypeScript completion worked after Stop. The manager reported the missing project dependency before activation. |
-| YAML Language Server 2.0.0 | A local JSON Schema rejected a boolean where a string was required. |
-| Tombi 1.11.4 | Formatted `answer=  42` to `answer = 42` and checked the full buffer. |
-| LuaLS 3.19.2 | Resolved the definition of `answer` in a separate Lua module. |
-| gopls 0.24.0 | Resolved the definition of `answer` in a separate Go file. A separate run without Go exercised the manager prerequisite. |
-
-HTML and CSS did not advertise formatting in the tested configuration. Tombi's
-workspace file watcher registration is outside the current client's dynamic
-registration support; reopen or restart after changing external Tombi config.
-Tailwind v4 and ESLint JSX/TSX parser setups were outside the Milestone 4.3 real-package run.
-See [TESTING.md](TESTING.md) for reproduction commands.
-
 
 ## Language services in splits
 
@@ -320,22 +261,14 @@ synchronization. Completion, signature help and other document-scoped popups
 follow the focused pane. Switching focus cancels the previous pane's pending
 popup work. Restoring a workspace session does not grant project trust.
 
-## Milestone 4.3.1 acceptance
+## Troubleshooting and maintenance
 
-On Windows x64, Tailwind Language Server 0.16.0 with project Tailwind 4.3.5
-discovered an `@import "tailwindcss"` CSS entrypoint without a legacy config.
-The editor inserted a utility generated from the entrypoint's custom theme,
-showed its hover and published conflicting-utility diagnostics. HTML
-completion remained available alongside Tailwind. The fixture exercised
-individual Stop and Restart, trust revocation and an unrelated trusted project.
-Run the opt-in fixture in [TESTING.md](TESTING.md) to reproduce it.
+If completion is empty, check trust, the selected server, its startup state and
+the project’s toolchain in Language Tools. See [Debugging](DEBUGGING.md) for
+diagnostic builds and server failure investigation.
 
-The Windows x64 ecosystem rerun also verified Tailwind 3.4.19 configuration
-discovery and completion. ESLint 9.39.1 with the TypeScript ESLint parser 8.48.1
-parsed a real TSX fixture with type annotations and JSX. The editor applied and
-undid an ESLint fix while a separate TypeScript diagnostic remained available.
-
-The grammar fixtures exercise the native editor's background syntax worker
-without starting language servers. They check exact token categories and
-UTF-8 spans and compare incremental results after multiline Unicode edits
-against a fresh parse.
+New server recipes belong in the typed catalog and shared installer. Check
+upstream identity, artifact integrity, platform support, runtime prerequisites
+and licenses. The routine tests use isolated local fixtures. Actual downloads
+and real-server acceptance are opt-in. Downloaded tools retain upstream licenses
+and notices. See [Testing](TESTING.md) and [Third-party notices](../THIRD_PARTY_NOTICES.md).

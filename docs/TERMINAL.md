@@ -54,4 +54,6 @@ scrollback = 1000
 With no shell configured, Windows tries PowerShell, Windows PowerShell, then
 Command Prompt. POSIX uses `$SHELL` or `/bin/sh`. Scrollback defaults to 1,000
 lines and accepts 0–5,000. Shell changes apply to newly opened sessions.
+On Windows, Command Prompt requires a drive-letter directory. Use PowerShell
+for a UNC project or open it through a mapped drive.
 The editor never starts a terminal just because a project is opened or restored.

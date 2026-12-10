@@ -1532,7 +1532,7 @@ impl EditorView {
             })
             .unwrap_or(recommended);
         let status = manager.snapshot.statuses.get(entry.id);
-        let installing = matches!(
+        let install_operation = matches!(
             &manager.operation,
             Some(Operation::Install(id)) if lsp_catalog::entry(id)
                 .is_some_and(|install| install.package_owner() == entry.package_owner())
@@ -1545,8 +1545,10 @@ impl EditorView {
 
         let state = if !enabled {
             SetupState::Disabled
-        } else if installing {
+        } else if install_operation && manager.busy {
             SetupState::Installing
+        } else if install_operation && manager.error.is_some() {
+            SetupState::Failed
         } else if let Some(runtime) = runtime {
             match runtime {
                 RuntimePhase::Running => SetupState::Ready,

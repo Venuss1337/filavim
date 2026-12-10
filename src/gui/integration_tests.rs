@@ -674,6 +674,15 @@ fn gpui_language_tool_setup_is_contextual_and_requires_install_confirmation(
         assert_eq!(state, SetupState::Missing);
         assert!(v.services.manager.operation.is_none());
 
+        // A failed operation retains its identity for the manager's details.
+        // The status bar must stop presenting it as active progress.
+        let manager = &mut v.services.manager;
+        manager.operation = Some(lsp_manager::Operation::Install(entry.id.into()));
+        manager.error = Some("fixture prerequisite missing".into());
+        assert_eq!(v.document_tool().unwrap().1, SetupState::Failed);
+        v.services.manager.operation = None;
+        v.services.manager.error = None;
+
         // A managed launch changes the next step from installation to trust.
         v.services
             .manager

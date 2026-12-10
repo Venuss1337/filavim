@@ -60,10 +60,15 @@ fn terminal_grid_handles_alternate_screen_styles_and_bounded_scrollback() {
 #[test]
 fn real_shell_accepts_input_resizes_and_releases_the_pty() {
     let work = tempfile::tempdir().unwrap();
+    let directory = work.path().join("Café working directory");
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("relative.txt"), "FILAVIM_CWD_OK\n").unwrap();
+    // Windows canonicalization deliberately supplies a verbatim drive path.
+    let directory = std::fs::canonicalize(directory).unwrap();
     let size = Size::new(100, 24, 9, 20);
     let request = ShellRequest {
         choice: if cfg!(windows) { "cmd" } else { "configured" }.into(),
-        directory: work.path().to_owned(),
+        directory,
         config: if cfg!(windows) {
             Default::default()
         } else {
@@ -77,9 +82,9 @@ fn real_shell_accepts_input_resizes_and_releases_the_pty() {
     let (session, wake) = Session::open(request, size).unwrap();
     // An echo of the literal keystrokes does not contain the expanded marker.
     let command = if cfg!(windows) {
-        b"set LAVIM=PTY_OK\recho FILA%LAVIM%\r".to_vec()
+        b"set LAVIM=PTY_OK\recho FILA%LAVIM%\rtype relative.txt\r".to_vec()
     } else {
-        b"printf 'FILA%s\\n' 'PTY_OK'\r".to_vec()
+        b"printf 'FILA%s\\n' 'PTY_OK'\rcat relative.txt\r".to_vec()
     };
 
     session.write(command).unwrap();
@@ -89,12 +94,8 @@ fn real_shell_accepts_input_resizes_and_releases_the_pty() {
             panic!("real shell failed: {error}");
         }
         session.frame().is_some_and(|frame| {
-            frame
-                .cells
-                .iter()
-                .map(|cell| cell.symbol)
-                .collect::<String>()
-                .contains("FILAPTY_OK")
+            let text: String = frame.cells.iter().map(|cell| cell.symbol).collect();
+            text.contains("FILAPTY_OK") && text.contains("FILAVIM_CWD_OK")
         })
     });
 

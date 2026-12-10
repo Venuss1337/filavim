@@ -856,16 +856,18 @@ impl Services {
         if manager_was_busy && !self.manager.busy {
             self.manager_notified = false;
 
-            if matches!(
-                &operation,
-                Some(
-                    crate::lsp_manager::Operation::Install(_)
-                        | crate::lsp_manager::Operation::Remove(_)
-                        | crate::lsp_manager::Operation::Rollback(_)
-                        | crate::lsp_manager::Operation::RepairRuntime
-                        | crate::lsp_manager::Operation::Cleanup
+            if self.manager.loaded
+                && matches!(
+                    &operation,
+                    Some(
+                        crate::lsp_manager::Operation::Install(_)
+                            | crate::lsp_manager::Operation::Remove(_)
+                            | crate::lsp_manager::Operation::Rollback(_)
+                            | crate::lsp_manager::Operation::RepairRuntime
+                            | crate::lsp_manager::Operation::Cleanup
+                    )
                 )
-            ) {
+            {
                 if let Some(error) = self.manager.error.clone() {
                     self.notification(toast::Category::Error, "Language tools", &error);
                 } else if let Some(notice) = self.manager.snapshot.operation_notice.take() {
@@ -894,7 +896,11 @@ impl Services {
             }
         }
 
-        if manager_was_busy && !self.manager.busy && self.manager.error.is_none() {
+        if manager_was_busy
+            && !self.manager.busy
+            && self.manager.loaded
+            && self.manager.error.is_none()
+        {
             use crate::lsp_manager::{Change, Operation};
 
             match self.manager.operation.take() {

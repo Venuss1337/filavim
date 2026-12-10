@@ -500,7 +500,6 @@ impl TerminalView {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let modifiers = key.modifiers;
-        cx.stop_propagation();
 
         if modifiers.control && modifiers.shift && key.key == "e" {
             self.marked = None;
@@ -542,10 +541,12 @@ impl TerminalView {
             if let Some(bytes) = screen::encode_key(key, mode) {
                 self.write(bytes, cx);
             } else {
-                // Printable input and AltGr go through the platform text handler.
+                // Leave printable input to GPUI's text handler. On Windows,
+                // stopping propagation would also suppress TranslateMessage.
                 return;
             }
         }
+        cx.stop_propagation();
         window.prevent_default();
     }
 

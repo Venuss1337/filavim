@@ -1,14 +1,15 @@
 //! Windows owns one pseudoconsole and one kill-on-close Job Object per session.
 
 use std::{
-    ffi::{OsStr, c_void},
+    ffi::{OsStr, OsString, c_void},
     fs::File,
     io,
     mem::{size_of, zeroed},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
+    path::{Component, Prefix},
     ptr::{null, null_mut},
 };
 
@@ -122,6 +123,7 @@ impl Control {
 }
 
 pub(super) fn spawn(shell: &Shell, size: Size) -> Result<Pty> {
+    let directory = working_directory(shell)?;
     let (incoming, writer) = pipe()?;
     let (reader, outgoing) = pipe()?;
     let mut handle = 0;
@@ -137,7 +139,7 @@ pub(super) fn spawn(shell: &Shell, size: Size) -> Result<Pty> {
     let console = Console(handle);
 
     let job = job()?;
-    let process = spawn_shell(shell, &console, &job)?;
+    let process = spawn_shell(shell, &directory, &console, &job)?;
     drop(incoming);
     drop(outgoing);
 
@@ -185,7 +187,12 @@ fn job() -> Result<OwnedHandle> {
     Ok(job)
 }
 
-fn spawn_shell(shell: &Shell, console: &Console, job: &OwnedHandle) -> Result<OwnedHandle> {
+fn spawn_shell(
+    shell: &Shell,
+    directory: &[u16],
+    console: &Console,
+    job: &OwnedHandle,
+) -> Result<OwnedHandle> {
     let attributes = ProcessAttributes::new(console)?;
     // SAFETY: zero is the Win32 default for all other STARTUPINFOEXW and process-info fields.
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
@@ -199,7 +206,6 @@ fn spawn_shell(shell: &Shell, console: &Console, job: &OwnedHandle) -> Result<Ow
     startup.lpAttributeList = attributes.ptr;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     let executable = wide(shell.executable.as_os_str());
-    let directory = wide(shell.directory.as_os_str());
     let mut command_line = command_line(shell);
 
     // Explicit executable and cwd fields prevent command-line or search-path ambiguity.
@@ -279,6 +285,44 @@ fn quote(line: &mut Vec<u16>, value: &OsStr) {
     }
     line.extend(std::iter::repeat_n(SLASH, slashes * 2));
     line.push(QUOTE);
+}
+
+fn working_directory(shell: &Shell) -> Result<Vec<u16>> {
+    let directory = &shell.directory;
+    let path = wide(directory.as_os_str());
+    let prefix = directory.components().next().and_then(|component| {
+        if let Component::Prefix(prefix) = component {
+            Some(prefix.kind())
+        } else {
+            None
+        }
+    });
+    let cmd = shell
+        .executable
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"));
+
+    if cmd && matches!(prefix, Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..))) {
+        bail!(
+            "Command Prompt requires a drive-letter working directory. Choose PowerShell or a mapped drive."
+        );
+    }
+
+    if matches!(prefix, Some(Prefix::VerbatimDisk(_))) {
+        // CMD treats the canonical verbatim spelling as a network path. Remove
+        // its four prefix units without re-encoding the native filename, but
+        // verify Win32 normalization still identifies the requested directory.
+        let compatible = &path[4..];
+        let ordinary = OsString::from_wide(&compatible[..compatible.len() - 1]);
+        if std::fs::canonicalize(&ordinary).is_ok_and(|ordinary| ordinary == *directory) {
+            return Ok(compatible.to_vec());
+        }
+        if cmd {
+            bail!("Command Prompt cannot use this directory path. Choose PowerShell.");
+        }
+    }
+
+    Ok(path)
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {

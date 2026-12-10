@@ -91,9 +91,9 @@ impl Default for CursorConfig {
             smooth: true,
             smear: true,
             reduced_motion: false,
-            duration_ms: 120,
+            duration_ms: 150,
             short_duration_ms: 40,
-            trail_size: 0.85,
+            trail_size: 1.0,
             animate_in_insert_mode: true,
             fps: 120,
         }

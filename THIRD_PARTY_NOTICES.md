@@ -68,7 +68,7 @@ and SHA-256 are retained in `assets/fonts/`. This font is embedded only for
 application text rendering, with no system installation. Its font license
 remains distinct from the application's GPL-3.0-only license.
 
-Historical smear and Neovide notices above apply to the [archived terminal sources](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup). The native cursor is implemented separately in `src/gui/cursor.rs`.
+Historical smear and Pixiedust notices above apply to the [archived terminal sources](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup).
 
 The native Cyberdream palettes and blend logic derive from Cyberdream.nvim by
 Scott McKendry under the MIT license. See [palette provenance](CYBERDREAM.md) and
@@ -79,6 +79,16 @@ Binary packages must include applicable dependency notices and source offers,
 including the MPL-2.0 source for `nucleo` and `nucleo-matcher`. The repository
 contains no bundled SDK, language-server binary, or proprietary font file.
 
+## Native Neovide cursor animation
+
+`src/gui/cursor.rs` adapts the independent corner timing, normalized directional
+alignment and short-movement classification from
+[Neovide's cursor renderer](https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/cursor_renderer/mod.rs)
+and the analytical critically damped spring from
+[Neovide's animation utilities](https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/animation_utils.rs).
+Both references are pinned to revision `71bac1169d5ab7402681d06e9400ad67da69b320`.
+Copyright (c) 2023 Neovide Contributors, MIT licensed. The complete upstream
+notice is retained in [LICENSES/neovide-MIT.txt](LICENSES/neovide-MIT.txt).
 
 ## Language-editing grammars
 

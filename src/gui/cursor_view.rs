@@ -1,5 +1,8 @@
 //! Native-only cursor scene. Animation invalidates this child entity, not editor layouts.
-use super::cursor::{Cursor, Geometry};
+use super::{
+    cursor::{Cursor, Geometry, Point as CursorPoint},
+    panes::PaneId,
+};
 use crate::{config::CursorConfig, editor::Mode};
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
@@ -7,6 +10,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, PartialEq)]
 pub struct Scene {
     pub document: u64,
+    pub pane: PaneId,
     pub top: usize,
     pub left: usize,
     pub bounds: Bounds<Pixels>,
@@ -19,6 +23,7 @@ pub struct Scene {
 impl Scene {
     fn can_animate_from(&self, previous: &Self) -> bool {
         self.document == previous.document
+            && self.pane == previous.pane
             && self.bounds == previous.bounds
             && self.scale == previous.scale
             && self.font_size == previous.font_size
@@ -34,11 +39,11 @@ pub struct CursorView {
     color: Hsla,
     clip: Bounds<Pixels>,
     bridge_clip: Option<Bounds<Pixels>>,
-    surface_transition: bool,
     focus: FocusHandle,
     last: Option<Instant>,
     snap: bool,
-    frame: Option<Task<()>>,
+    next_frame_at: Option<Instant>,
+    frame_pending: bool,
     activation: Option<Subscription>,
     slow_frames: u8,
     suspended_until: Option<Instant>,
@@ -55,11 +60,11 @@ impl CursorView {
             color: Hsla::default(),
             clip: Bounds::default(),
             bridge_clip: None,
-            surface_transition: false,
             focus,
             last: None,
             snap: true,
-            frame: None,
+            next_frame_at: None,
+            frame_pending: false,
             activation: None,
             slow_frames: 0,
             suspended_until: None,
@@ -89,22 +94,32 @@ impl CursorView {
             .scene
             .as_ref()
             .is_some_and(|previous| scene.can_animate_from(previous));
-        let crossing_command_bar = compatible
-            && self.scene.as_ref().is_some_and(|previous| {
-                (previous.mode == Mode::Command) != (scene.mode == Mode::Command)
-            });
-        if crossing_command_bar && self.target.is_some() && target.is_some() {
-            self.bridge_clip = Some(self.clip.union(&clip));
-            self.surface_transition = true;
-        }
 
         self.snap |= !compatible || self.config != *c;
-        if self.snap {
-            self.frame = None;
+        if let Some(previous) = self.scene.as_ref().filter(|_| !self.snap) {
+            let was_in_command = previous.mode == Mode::Command;
+            let in_command = scene.mode == Mode::Command;
+
+            if was_in_command != in_command && self.target.is_some() && target.is_some() {
+                self.bridge_clip = Some(self.clip.union(&clip));
+            } else if !in_command
+                && !was_in_command
+                && let Some(target) = target
+            {
+                let dy = (previous.top as f64 - scene.top as f64) as f32 * target.height;
+                // A vertical viewport step shifts the old trajectory along with its rows.
+                // Horizontal fragments can be reshaped, so those origin changes snap.
+                if previous.left != scene.left || dy.abs() >= f32::from(clip.size.height) {
+                    self.snap = true;
+                } else if dy != 0.0 {
+                    self.simulation.translate(CursorPoint { x: 0.0, y: dy });
+                }
+            }
         }
-        // Elapsed idle time is not an animation stall. Start a new movement at t=0.
-        if self.target != target && !self.simulation.active() {
-            self.last = Some(Instant::now());
+
+        if self.snap {
+            self.pause();
+            self.bridge_clip = None;
         }
         self.target = target;
         self.scene = Some(scene);
@@ -118,7 +133,7 @@ impl CursorView {
     }
 
     fn pause(&mut self) {
-        self.frame = None;
+        self.next_frame_at = None;
         self.last = None;
     }
 
@@ -126,12 +141,11 @@ impl CursorView {
         self.pause();
         self.simulation.clear();
         self.bridge_clip = None;
-        self.surface_transition = false;
         self.snap = true;
     }
 
     pub fn active(&self) -> bool {
-        self.target.is_some() && (self.simulation.active() || self.frame.is_some())
+        self.target.is_some() && (self.simulation.active() || self.next_frame_at.is_some())
     }
 
     fn paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -147,10 +161,14 @@ impl CursorView {
             return;
         };
 
+        let interval = Duration::from_secs_f64(1.0 / f64::from(self.config.fps));
+        // Like Neovide, sample one presentation interval ahead of the first paint.
+        // GPUI does not expose a display period, so use the cursor's intended cadence.
+        // Subsequent samples stay on that time line and use elapsed wall time.
         let dt = self
             .last
-            .replace(started)
-            .map_or(0., |last| started.duration_since(last).as_secs_f32());
+            .map_or(interval, |last| started - last)
+            .as_secs_f32();
         let suspended = self.suspended_until.is_some_and(|until| started < until);
         let mut config = self.config.clone();
         let inserting = self
@@ -161,43 +179,28 @@ impl CursorView {
             config.enabled = false;
         }
         let cell_width = self.scene.as_ref().map_or(target.width, |s| s.cell_width);
-        let tracks_typing = self
-            .scene
-            .as_ref()
-            .is_some_and(|s| matches!(s.mode, Mode::Insert | Mode::Command));
-
-        if tracks_typing && !self.surface_transition {
-            self.simulation.track(target, dt, self.snap, &config);
-        } else {
-            self.simulation
-                .step(target, dt, self.snap, &config, cell_width);
-        }
+        self.simulation
+            .step(target, dt, self.snap, &config, cell_width);
 
         self.snap = false;
+        let mut color = self.color;
+        match self.scene.as_ref().map(|scene| scene.mode) {
+            Some(Mode::Normal) => color.a = 0.60,
+            Some(Mode::Visual) => color.a = 0.42,
+            _ => {}
+        }
         window.with_content_mask(
             Some(ContentMask {
                 bounds: self.bridge_clip.unwrap_or(self.clip),
             }),
             |window| {
-                let corners = self.simulation.corners;
-                let mut color = self.color;
-
-                if self
-                    .scene
-                    .as_ref()
-                    .is_some_and(|s| !matches!(s.mode, Mode::Insert | Mode::Command))
-                {
-                    color.a = if self.scene.as_ref().is_some_and(|s| s.mode == Mode::Normal) {
-                        0.60
-                    } else {
-                        0.42
-                    };
-                }
-
+                let corners = self.simulation.corners();
                 if corners[0].y == corners[1].y
                     && corners[1].x == corners[2].x
                     && corners[2].y == corners[3].y
                     && corners[3].x == corners[0].x
+                    && corners[0].x < corners[1].x
+                    && corners[0].y < corners[3].y
                 {
                     // Static and axis-aligned movement use the allocation-free quad path.
                     window.paint_quad(fill(
@@ -211,7 +214,7 @@ impl CursorView {
                         color,
                     ));
                 } else {
-                    // GPUI's public convex path is two triangles, with no general tessellator.
+                    let corners = path_order(corners);
                     let mut path = Path::new(point(px(corners[0].x), px(corners[0].y)));
                     for p in &corners[1..] {
                         path.line_to(point(px(p.x), px(p.y)));
@@ -222,7 +225,6 @@ impl CursorView {
         );
         if !self.simulation.active() {
             self.bridge_clip = None;
-            self.surface_transition = false;
         }
 
         // Guard CPU submission cost, not GPU time. A long stall also snaps in step().
@@ -241,18 +243,57 @@ impl CursorView {
             self.slow_frames = 0;
         }
 
-        if (suspend_animation || self.simulation.active()) && self.frame.is_none() {
-            let executor = cx.background_executor().clone();
-            let delay = Duration::from_secs_f64(1. / f64::from(self.config.fps));
-            self.frame = Some(cx.spawn(async move |view, cx| {
-                executor.timer(delay).await;
-                let _ = view.update(cx, |v, cx| {
-                    v.frame = None;
-                    cx.notify();
-                });
-            }));
+        if suspend_animation || self.simulation.active() {
+            self.last = Some(started);
+            self.next_frame_at = Some(match self.next_frame_at {
+                Some(deadline) if deadline <= started => (deadline + interval).max(started),
+                Some(deadline) => deadline,
+                None => started + interval,
+            });
+            self.request_frame(window, cx);
+        } else {
+            self.pause();
         }
     }
+
+    fn request_frame(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.frame_pending {
+            return;
+        }
+
+        self.frame_pending = true;
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                view.frame_pending = false;
+                if let Some(deadline) = view.next_frame_at {
+                    if Instant::now() >= deadline {
+                        cx.notify();
+                    } else {
+                        view.request_frame(window, cx);
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn path_order(corners: [CursorPoint; 4]) -> [CursorPoint; 4] {
+    let turn = |a: CursorPoint, b: CursorPoint, c: CursorPoint| {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    };
+
+    // GPUI fills a triangle fan. Choose the interior diagonal for a concave
+    // outline. If the corners cross during a reversal, uncross just the fill;
+    // preserving the actual spring state keeps the next retarget continuous.
+    for order in [[0, 1, 2, 3], [1, 2, 3, 0], [0, 1, 3, 2], [0, 2, 1, 3]] {
+        let [a, b, c, d] = order.map(|index| corners[index]);
+        if turn(a, b, c) * turn(a, c, d) >= 0.0 {
+            return [a, b, c, d];
+        }
+    }
+
+    corners
 }
 
 impl Render for CursorView {
@@ -277,7 +318,7 @@ impl Render for CursorView {
 
 #[cfg(test)]
 mod tests {
-    use super::Scene;
+    use super::{CursorPoint, Scene, path_order};
     use crate::editor::Mode;
     use gpui::{Bounds, point, px, size};
 
@@ -285,6 +326,7 @@ mod tests {
     fn commands_and_navigation_keep_animation_but_document_and_layout_changes_snap() {
         let original = Scene {
             document: 1,
+            pane: 1,
             top: 0,
             left: 0,
             bounds: Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.))),
@@ -303,7 +345,19 @@ mod tests {
         next.document = 2;
         assert!(!next.can_animate_from(&original));
         next.document = 1;
+        next.pane = 2;
+        assert!(!next.can_animate_from(&original));
+        next.pane = 1;
         next.bounds.size.width = px(700.);
         assert!(!next.can_animate_from(&original));
+    }
+
+    #[test]
+    fn crossed_corners_paint_as_one_connected_polygon() {
+        let [a, b, c, d] =
+            [(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (0.0, 8.0)].map(|(x, y)| CursorPoint { x, y });
+        assert_eq!(path_order([a, b, c, d]), [a, b, c, d]);
+        assert_eq!(path_order([a, b, d, c]), [a, b, c, d]);
+        assert_eq!(path_order([a, c, b, d]), [a, b, c, d]);
     }
 }

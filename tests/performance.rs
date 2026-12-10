@@ -109,7 +109,7 @@ fn internal_workload_baseline() {
     let mut cursor = Cursor::default();
     let c = CursorConfig::default();
     let animation = measure("cursor_simulation_frame", 256, |i| {
-        cursor.track(
+        cursor.step(
             Geometry {
                 x: (i % 20) as f32 * 10.,
                 y: (i % 8) as f32 * 24.,
@@ -119,6 +119,7 @@ fn internal_workload_baseline() {
             1. / 60.,
             false,
             &c,
+            10.0,
         );
         black_box(cursor.active());
     });

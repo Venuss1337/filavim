@@ -703,12 +703,12 @@ impl EditorView {
                 if self.model.editor.buffer.path.is_none() || self.files.has_pending_job() {
                     return Ok(0);
                 }
+                let original = self.model.editor.buffer.text.clone();
+                self.press_smoke_key("i", window, cx)?;
                 anyhow::ensure!(
                     self.input_enabled(),
                     "HTML document is not editable during setup"
                 );
-                let original = self.model.editor.buffer.text.clone();
-                self.press_smoke_key("i", window, cx)?;
                 self.replace_text_in_range(None, " ", window, cx);
                 anyhow::ensure!(
                     self.model.editor.buffer.text != original,

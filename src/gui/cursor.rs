@@ -1,10 +1,12 @@
-//! Four-corner cursor presentation; logical editing state remains in the editor.
-//! Independently implemented from Neovide's leading/trailing-corner timing idea.
+//! Four independent springs for the visual caret. The editor owns the logical cursor.
 //!
-//! Fixed-size geometry and delta-time simulation have no GPUI/protocol dependency.
-//! The native `cursor_view` supplies target geometry, clipping and frame scheduling;
-//! this state must never be used to decide where text edits occur.
+//! The spring and directional timing adapt Neovide's MIT-licensed cursor renderer.
+//! See THIRD_PARTY_NOTICES.md for the pinned revision and retained license.
+
 use crate::config::CursorConfig;
+
+const SETTLED_DISTANCE_PX: f32 = 0.01;
+const MAX_FRAME_GAP_SECONDS: f32 = 0.18;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
@@ -13,15 +15,23 @@ pub struct Point {
 }
 
 impl Point {
-    fn mix(self, other: Self, t: f32) -> Self {
+    fn difference(self, origin: Self) -> Self {
         Self {
-            x: self.x + (other.x - self.x) * t,
-            y: self.y + (other.y - self.y) * t,
+            x: self.x - origin.x,
+            y: self.y - origin.y,
         }
     }
 
-    fn distance(self, other: Self) -> f32 {
-        (self.x - other.x).hypot(self.y - other.y)
+    fn normalized(self) -> Self {
+        let length = self.x.hypot(self.y);
+        if length > 0.0 && length.is_finite() {
+            Self {
+                x: self.x / length,
+                y: self.y / length,
+            }
+        } else {
+            Self::default()
+        }
     }
 }
 
@@ -35,144 +45,150 @@ pub struct Geometry {
 
 impl Geometry {
     pub fn corners(self) -> [Point; 4] {
+        let right = self.x + self.width;
+        let bottom = self.y + self.height;
+
         [
             Point {
                 x: self.x,
                 y: self.y,
             },
             Point {
-                x: self.x + self.width,
+                x: right,
                 y: self.y,
             },
             Point {
-                x: self.x + self.width,
-                y: self.y + self.height,
+                x: right,
+                y: bottom,
             },
             Point {
                 x: self.x,
-                y: self.y + self.height,
+                y: bottom,
             },
         ]
     }
 
-    fn center(self) -> Point {
-        Point {
-            x: self.x + self.width * 0.5,
-            y: self.y + self.height * 0.5,
+    fn valid(self) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && self
+                .corners()
+                .iter()
+                .all(|p| p.x.is_finite() && p.y.is_finite())
+    }
+}
+
+#[derive(Default)]
+struct Spring {
+    // Signed distance from the current position to the destination.
+    displacement: f32,
+    velocity: f32,
+}
+
+impl Spring {
+    fn advance(&mut self, dt: f32, omega: f32, decay: f32) -> bool {
+        if self.displacement == 0.0 {
+            *self = Self::default();
+            return false;
+        }
+
+        // The critically damped solution is (a + b*t) * exp(-omega*t).
+        // These initial conditions preserve both displacement and its derivative.
+        let a = self.displacement;
+        let b = a * omega + self.velocity;
+
+        self.displacement = (a + b * dt) * decay;
+        self.velocity = (b - omega * (a + b * dt)) * decay;
+
+        if !self.displacement.is_finite() || self.displacement.abs() < SETTLED_DISTANCE_PX {
+            *self = Self::default();
+            false
+        } else {
+            true
         }
     }
 }
 
-fn center(corners: [Point; 4]) -> Point {
-    Point {
-        x: corners.iter().map(|p| p.x).sum::<f32>() * 0.25,
-        y: corners.iter().map(|p| p.y).sum::<f32>() * 0.25,
+#[derive(Default)]
+struct Corner {
+    destination: Point,
+    x: Spring,
+    y: Spring,
+    animation_length: f32,
+}
+
+impl Corner {
+    fn position(&self) -> Point {
+        Point {
+            x: self.destination.x - self.x.displacement,
+            y: self.destination.y - self.y.displacement,
+        }
+    }
+
+    fn retarget(&mut self, destination: Point, animation_length: f32) {
+        if destination != self.destination {
+            let displacement = destination.difference(self.position());
+            self.destination = destination;
+            self.x.displacement = displacement.x;
+            self.y.displacement = displacement.y;
+        }
+        self.animation_length = animation_length;
+    }
+
+    fn advance(&mut self, dt: f32) -> bool {
+        if self.animation_length <= dt {
+            self.x = Spring::default();
+            self.y = Spring::default();
+            return false;
+        }
+
+        // Neovide's duration gives the exponential envelope four time constants.
+        // Settlement still depends on the remaining pixel distance.
+        let omega = 4.0 / self.animation_length;
+        let decay = (-omega * dt).exp();
+        self.x.advance(dt, omega, decay) | self.y.advance(dt, omega, decay)
     }
 }
 
-// Clockwise screen-space corners must turn in the same direction at every edge.
-fn convex(corners: [Point; 4]) -> bool {
-    (0..4).all(|i| {
-        let a = corners[i];
-        let b = corners[(i + 1) % 4];
-        let c = corners[(i + 2) % 4];
-        (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) > 0.001
-    })
-}
-
-fn ease_out_cubic(t: f32) -> f32 {
-    1. - (1. - t.clamp(0., 1.)).powi(3)
-}
-
-const MAX_FRAME_GAP_SECONDS: f32 = 0.18;
-
 #[derive(Default)]
 pub struct Cursor {
-    pub corners: [Point; 4],
+    corners: [Corner; 4],
     target: Option<Geometry>,
-    start: [Point; 4],
-    direction: Point,
-    travel: f32,
-    elapsed: f32,
-    duration: f32,
     animating: bool,
-    tracking: bool,
-    velocity: [Point; 4],
 }
 
 impl Cursor {
     pub fn clear(&mut self) {
-        self.target = None;
-        self.animating = false;
-        self.tracking = false;
-        self.velocity = [Point::default(); 4];
+        *self = Self::default();
     }
 
     pub fn active(&self) -> bool {
         self.animating
     }
 
-    fn snap(&mut self, target: Geometry) {
-        self.corners = target.corners();
-        self.start = self.corners;
-        self.target = Some(target);
-        self.animating = false;
-        self.tracking = false;
-        self.velocity = [Point::default(); 4];
+    pub fn corners(&self) -> [Point; 4] {
+        std::array::from_fn(|index| self.corners[index].position())
     }
 
-    /// Continuous critically damped tracking; retargets retain velocity, not an animation queue.
-    pub fn track(&mut self, target: Geometry, dt: f32, snap: bool, config: &CursorConfig) {
-        if !config.active()
-            || snap
-            || !dt.is_finite()
-            || dt > MAX_FRAME_GAP_SECONDS
-            || self.target.is_none()
-        {
-            self.snap(target);
-            return;
+    /// Move the entire trajectory with a scrolling viewport without changing spring energy.
+    pub fn translate(&mut self, offset: Point) {
+        if let Some(target) = &mut self.target {
+            target.x += offset.x;
+            target.y += offset.y;
+            for corner in &mut self.corners {
+                corner.destination.x += offset.x;
+                corner.destination.y += offset.y;
+            }
         }
+    }
 
-        if !self.tracking {
-            self.velocity = [Point::default(); 4];
-            self.tracking = true;
-        }
-
+    fn snap(&mut self, target: Geometry) {
+        self.corners = target.corners().map(|destination| Corner {
+            destination,
+            ..Corner::default()
+        });
         self.target = Some(target);
-        let omega = 5.0 / (config.short_duration_ms as f32 / 1000.0);
-        let dt = dt.max(0.0);
-        let decay = (-omega * dt).exp();
-        let spring = |position: f32, destination: f32, velocity: &mut f32| {
-            let offset = position - destination;
-            // Reversing typing/backspace must not carry momentum away from the new caret.
-            if *velocity * offset > 0.0 {
-                *velocity = 0.0;
-            }
-            let impulse = *velocity + omega * offset;
-            let next = destination + (offset + impulse * dt) * decay;
-            *velocity = (*velocity - omega * impulse * dt) * decay;
-
-            if (next - destination) * offset < 0.0 {
-                *velocity = 0.0;
-                destination
-            } else {
-                next
-            }
-        };
-
-        let mut settled = true;
-
-        for (i, destination) in target.corners().iter().enumerate() {
-            self.corners[i].x = spring(self.corners[i].x, destination.x, &mut self.velocity[i].x);
-            self.corners[i].y = spring(self.corners[i].y, destination.y, &mut self.velocity[i].y);
-            settled &= self.corners[i].distance(*destination) < 0.02
-                && self.velocity[i].x.hypot(self.velocity[i].y) < 2.0;
-        }
-
-        self.animating = !settled;
-        if settled || !convex(self.corners) {
-            self.snap(target);
-        }
+        self.animating = false;
     }
 
     pub fn step(
@@ -183,90 +199,97 @@ impl Cursor {
         config: &CursorConfig,
         cell_width: f32,
     ) {
-        if !config.active()
-            || snap
-            || !dt.is_finite()
-            || dt > MAX_FRAME_GAP_SECONDS
-            || self.target.is_none()
-        {
+        if !target.valid() {
+            self.clear();
+            return;
+        }
+
+        if !config.active() || snap || !(0.0..=MAX_FRAME_GAP_SECONDS).contains(&dt) {
             self.snap(target);
             return;
         }
 
-        self.tracking = false;
-
-        if self.target != Some(target) {
-            let previous = self.target.unwrap_or(target);
-            let origin = center(self.corners);
-            let destination = target.center();
-            self.travel = origin.distance(destination);
-            self.direction = if self.travel > 0.001 {
-                Point {
-                    x: (destination.x - origin.x) / self.travel,
-                    y: (destination.y - origin.y) / self.travel,
-                }
-            } else {
-                Point::default()
-            };
-            self.start = self.corners;
-            self.target = Some(target);
-            self.elapsed = 0.;
-            self.animating = true;
-            let short = (target.y - previous.y).abs() < 0.01
-                && (target.x - previous.x).abs() <= cell_width.max(1.) * 2.01;
-            let strength = if config.smear { config.trail_size } else { 0.0 };
-
-            let short_ms = config.duration_ms.min(config.short_duration_ms) as f32;
-            self.duration = if short {
-                short_ms + (config.duration_ms as f32 - short_ms) * 0.35 * strength
-            } else {
-                config.duration_ms as f32
-            } / 1000.0;
-        }
-
-        if !self.animating {
-            return;
-        }
-
-        self.elapsed += dt.max(0.);
-        if self.elapsed >= self.duration {
+        let Some(previous) = self.target else {
             self.snap(target);
             return;
+        };
+        if previous != target {
+            let moved = (target.x - previous.x).abs() > SETTLED_DISTANCE_PX
+                || (target.y - previous.y).abs() > SETTLED_DISTANCE_PX;
+            if !moved && target.width != previous.width {
+                // In-place shape changes put the new modal caret at the edit position.
+                self.snap(target);
+                return;
+            }
+
+            self.retarget(target, cell_width, config);
         }
 
-        let strength = if config.smear { config.trail_size } else { 0. };
+        if self.animating {
+            self.animating = false;
+            for corner in &mut self.corners {
+                self.animating |= corner.advance(dt);
+            }
+        }
+    }
 
-        let rear = ease_out_cubic(self.elapsed / self.duration);
-        let front = ease_out_cubic(self.elapsed / (self.duration * (1. - 0.9 * strength)));
-        let progress = (front + rear) * 0.5;
-        let stretch = (self.travel * (front - rear) * 0.5).min(target.height * 2.0);
-        let destination = target.corners();
-        let middle = target.center();
-        let support =
-            (self.direction.x.abs() * target.width + self.direction.y.abs() * target.height) * 0.5;
+    fn retarget(&mut self, target: Geometry, cell_width: f32, config: &CursorConfig) {
+        let destinations = target.corners();
+        // Neovide measures a bar relative to its full cell, whose center can be
+        // outside the actual caret. A wide block can occupy more than one cell.
+        let cell_width = if cell_width.is_finite() {
+            cell_width.max(target.width)
+        } else {
+            target.width
+        };
+        let right = target.width / cell_width - 0.5;
+        let relative = [
+            Point { x: -0.5, y: -0.5 },
+            Point { x: right, y: -0.5 },
+            Point { x: right, y: 0.5 },
+            Point { x: -0.5, y: 0.5 },
+        ];
+        let movement: [Point; 4] = std::array::from_fn(|index| {
+            destinations[index].difference(self.corners[index].destination)
+        });
+        let alignments: [f32; 4] = std::array::from_fn(|index| {
+            let direction = movement[index].normalized();
+            let corner = relative[index].normalized();
+            direction.x * corner.x + direction.y * corner.y
+        });
+        let slowest = alignments.into_iter().fold(f32::INFINITY, f32::min);
+        let fastest = alignments.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let range = fastest - slowest;
 
-        // A shared directional stretch keeps the four edges connected. At the front
-        // and rear, travel follows the fast and slow timing respectively; intermediate
-        // corners blend by projection. Previous deformation decays on retargeting.
-        for (i, to) in destination.iter().enumerate() {
-            let base = self.start[i].mix(*to, progress);
-            let alignment = if support > 0.001 {
-                ((to.x - middle.x) * self.direction.x + (to.y - middle.y) * self.direction.y)
-                    / support
+        let standard = config.duration_ms as f32 / 1000.0;
+        let short = config.short_duration_ms.min(config.duration_ms) as f32 / 1000.0;
+        let trail = if config.smear && config.trail_size.is_finite() {
+            config.trail_size.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let leading = standard * (1.0 - trail);
+
+        for (index, corner) in self.corners.iter_mut().enumerate() {
+            let jump = movement[index];
+            let duration = if (jump.x / cell_width).abs() <= 2.001
+                && (jump.y / target.height).abs() <= 0.001
+            {
+                short
             } else {
-                0.
+                let alignment = if range > 0.0 {
+                    ((alignments[index] - slowest) / range).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                standard + (leading - standard) * alignment
             };
 
-            self.corners[i] = Point {
-                x: base.x + self.direction.x * stretch * alignment,
-                y: base.y + self.direction.y * stretch * alignment,
-            };
+            corner.retarget(destinations[index], duration);
         }
 
-        // Reversals and extreme glyph aspect changes must never create a folded path.
-        if !convex(self.corners) {
-            self.snap(target);
-        }
+        self.target = Some(target);
+        self.animating = true;
     }
 }
 
@@ -278,125 +301,223 @@ mod tests {
         Geometry {
             x,
             y,
-            width: 10.,
-            height: 26.,
+            width: 10.0,
+            height: 26.0,
+        }
+    }
+
+    fn equal_px(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn first_frame_matches_pinned_neovide_reference() {
+        let config = CursorConfig::default();
+        let frame = 1.0 / 120.0;
+        let mut cursor = Cursor::default();
+        cursor.step(at(0.0, 0.0), 0.0, false, &config, 10.0);
+        cursor.step(at(60.0, 52.0), frame, false, &config, 10.0);
+
+        // Upstream Corner::jump/update at 71bac116: diagonal movement gives
+        // 150, 69.64, 0 and 80.36 ms to these four corners respectively.
+        for (corner, (x, y)) in cursor.corners().into_iter().zip([
+            (1.27926, 1.10869),
+            (15.02768, 4.35732),
+            (70.0, 78.0),
+            (3.93407, 29.40952),
+        ]) {
+            equal_px(corner.x, x);
+            equal_px(corner.y, y);
+        }
+
+        for width in [2.0, 10.0] {
+            let initial = Geometry {
+                width,
+                ..at(0.0, 0.0)
+            };
+            let target = Geometry { x: 10.0, ..initial };
+            cursor.step(initial, 0.0, true, &config, 10.0);
+            cursor.step(target, frame, false, &config, 10.0);
+            for (corner, start) in cursor.corners().into_iter().zip(initial.corners()) {
+                equal_px(corner.x - start.x, 2.03237);
+                equal_px(corner.y, start.y);
+            }
         }
     }
 
     #[test]
-    fn leading_edges_advance_first_and_all_directions_settle_exactly() {
-        for (x, y) in [
-            (10., 0.),
-            (-10., 0.),
-            (0., 26.),
-            (0., -26.),
-            (30., 52.),
-            (-30., 52.),
-        ] {
-            let c = CursorConfig::default();
+    fn retarget_keeps_momentum_and_reversals_settle_at_each_refresh_rate() {
+        let config = CursorConfig::default();
+        for hz in [60.0, 120.0, 165.0] {
+            let frame = 1.0 / hz;
             let mut cursor = Cursor::default();
-            cursor.step(at(0., 0.), 0., false, &c, 10.);
-            cursor.step(at(x, y), 0.016, false, &c, 10.);
+            cursor.step(at(0.0, 0.0), frame, false, &config, 10.0);
+            cursor.step(at(10.0, 0.0), frame, false, &config, 10.0);
+            let before = cursor.corners[0].x.velocity;
+            let position = cursor.corners()[0];
+
+            cursor.step(at(0.0, 0.0), 0.0, false, &config, 10.0);
+            equal_px(cursor.corners[0].x.velocity, before);
+            equal_px(cursor.corners()[0].x, position.x);
+
+            for (x, y) in [(0.0, 26.0), (-70.0, 26.0), (40.0, -26.0), (20.0, 52.0)] {
+                cursor.step(at(x, y), frame, false, &config, 10.0);
+                assert!(
+                    cursor
+                        .corners()
+                        .iter()
+                        .all(|p| p.x.is_finite() && p.y.is_finite())
+                );
+            }
+
+            let target = at(20.0, 52.0);
             assert!(cursor.active());
-            assert!(convex(cursor.corners));
-            if x == 10. {
-                assert!(cursor.corners[1].x - 10. > cursor.corners[0].x);
+            for _ in 0..165 {
+                cursor.step(target, frame, false, &config, 10.0);
             }
-            if y == 26. {
-                assert!(cursor.corners[2].y - 26. > cursor.corners[1].y);
-            }
-            cursor.step(at(x, y), 0.15, false, &c, 10.);
-            assert_eq!(cursor.corners, at(x, y).corners());
+            assert_eq!(cursor.corners(), target.corners());
             assert!(!cursor.active());
         }
     }
 
     #[test]
-    fn retargets_are_continuous_convex_and_time_based() {
-        let c = CursorConfig::default();
-        let mut a = Cursor::default();
-        a.step(at(0., 0.), 0., false, &c, 10.);
-
-        for (x, y, width) in [
-            (40., 26., 10.),
-            (-20., 52., 2.),
-            (30., -26., 20.),
-            (0., 0., 10.),
+    fn exact_leading_edge_and_rigid_motion_are_independent_of_refresh_rate() {
+        for (target, leaders) in [
+            (at(40.0, 0.0), [1, 2]),
+            (at(-40.0, 0.0), [0, 3]),
+            (at(0.0, 26.0), [2, 3]),
+            (at(0.0, -26.0), [0, 1]),
         ] {
-            let target = Geometry { width, ..at(x, y) };
-            let before = a.corners;
-            a.step(target, 0., false, &c, 10.);
-            assert_eq!(a.corners, before);
-            a.step(target, 0.016, false, &c, 10.);
-            assert!(convex(a.corners));
-        }
+            let initial = at(0.0, 0.0);
+            let config = CursorConfig::default();
+            let mut cursor = Cursor::default();
+            cursor.step(initial, 0.0, false, &config, 10.0);
+            cursor.step(target, 0.0, false, &config, 10.0);
 
-        let mut b = Cursor::default();
-        let mut d = Cursor::default();
-        for v in [&mut b, &mut d] {
-            v.step(at(0., 0.), 0., false, &c, 10.);
-            v.step(at(40., 26.), 0., false, &c, 10.);
-        }
+            for (index, corner) in cursor.corners().into_iter().enumerate() {
+                let expected = if leaders.contains(&index) {
+                    target
+                } else {
+                    initial
+                };
+                assert_eq!(corner, expected.corners()[index]);
+            }
 
-        b.step(at(40., 26.), 0.032, false, &c, 10.);
-        d.step(at(40., 26.), 0.016, false, &c, 10.);
-        d.step(at(40., 26.), 0.016, false, &c, 10.);
-        assert_eq!(b.corners, d.corners);
-        let c = CursorConfig { smear: false, ..c };
-        let mut rigid = Cursor::default();
-        rigid.step(at(0., 0.), 0., false, &c, 10.);
-        rigid.step(at(30., 0.), 0.016, false, &c, 10.);
-        assert!((rigid.corners[1].x - rigid.corners[0].x - 10.).abs() < 0.001);
+            let rigid = CursorConfig {
+                smear: false,
+                ..config
+            };
+            cursor.step(initial, 0.0, true, &rigid, 10.0);
+            cursor.step(target, 1.0 / 165.0, false, &rigid, 10.0);
+
+            let corners = cursor.corners();
+            equal_px(corners[1].x - corners[0].x, initial.width);
+            equal_px(corners[3].y - corners[0].y, initial.height);
+            assert_ne!(corners, target.corners());
+        }
     }
 
     #[test]
-    fn short_bar_motion_jumps_disabled_and_suspended_motion() {
-        let mut c = CursorConfig::default();
-        let mut cursor = Cursor::default();
-        let bar = Geometry {
-            width: 2.,
-            ..at(0., 0.)
+    fn short_moves_use_the_cell_width_and_cap_the_duration() {
+        let config = CursorConfig {
+            duration_ms: 30,
+            ..CursorConfig::default()
         };
-        let next = Geometry { x: 10., ..bar };
-        cursor.step(bar, 0., false, &c, 10.);
-        cursor.track(next, 0.04, false, &c);
-        cursor.track(next, 0.08, false, &c);
-        assert_eq!(cursor.corners, next.corners());
-        assert!(!cursor.active());
+        let initial = Geometry {
+            width: 2.0,
+            ..at(0.0, 0.0)
+        };
+        let mut cursor = Cursor::default();
 
-        for (target, dt, snap) in [
-            (at(1000., 1000.), 0.016, true),
-            (at(1010., 1000.), 0.2, false),
-            (at(1000., 1000.), 0.016, true),
-        ] {
-            cursor.step(target, dt, snap, &c, 10.);
-            assert_eq!(cursor.corners, target.corners());
-            assert!(!cursor.active());
+        for x in [-20.0, 20.0] {
+            let target = Geometry { x, ..initial };
+            cursor.step(initial, 0.0, true, &config, 10.0);
+            cursor.step(target, 0.0, false, &config, 10.0);
+            assert_eq!(cursor.corners(), initial.corners());
+            assert!(cursor.corners.iter().all(|c| c.animation_length == 0.030));
         }
 
-        c.reduced_motion = true;
-        cursor.step(at(0., 0.), 0.016, false, &c, 10.);
-        assert!(!cursor.active());
-        c.reduced_motion = false;
-        c.enabled = false;
-        cursor.step(at(10., 0.), 0.016, false, &c, 10.);
-        assert!(!cursor.active());
+        let target = Geometry { x: 21.0, ..initial };
+        cursor.step(initial, 0.0, true, &config, 10.0);
+        cursor.step(target, 0.0, false, &config, 10.0);
+        assert_eq!(cursor.corners()[1], target.corners()[1]);
+        assert_ne!(cursor.corners()[0], target.corners()[0]);
     }
 
     #[test]
-    fn line_commands_and_long_navigation_animate_to_exact_destination() {
-        let c = CursorConfig::default();
+    fn fixed_target_uses_elapsed_time_and_moves_with_viewport() {
+        let config = CursorConfig::default();
+        let initial = at(0.0, 26.0);
+        let target = at(80.0, 26.0);
         let mut cursor = Cursor::default();
-        cursor.step(at(0., 0.), 0., false, &c, 10.);
+        let mut fast = Cursor::default();
+        cursor.step(initial, 0.0, false, &config, 10.0);
+        fast.step(initial, 0.0, false, &config, 10.0);
+        cursor.step(target, 1.0 / 60.0, false, &config, 10.0);
 
-        for target in [at(0., 7. * 26.), at(0., 15. * 26.), at(0., 1000.)] {
-            cursor.step(target, 0.016, false, &c, 10.);
-            assert!(cursor.active());
-            assert_ne!(cursor.corners, target.corners());
-            cursor.step(target, 0.15, false, &c, 10.);
-            assert_eq!(cursor.corners, target.corners());
+        for _ in 0..2 {
+            fast.step(target, 1.0 / 120.0, false, &config, 10.0);
+        }
+        fast.translate(Point { x: 0.0, y: -26.0 });
+        fast.step(at(80.0, 0.0), 0.0, false, &config, 10.0);
+        assert!(fast.active());
+
+        for (normal, scrolled) in cursor.corners().into_iter().zip(fast.corners()) {
+            equal_px(normal.x, scrolled.x);
+            equal_px(normal.y - 26.0, scrolled.y);
+        }
+    }
+
+    #[test]
+    fn invalid_timing_disabled_and_shape_only_changes_snap_cleanly() {
+        let mut cursor = Cursor::default();
+        let config = CursorConfig::default();
+        let target = at(80.0, 26.0);
+
+        for dt in [0.2, f32::NAN, f32::INFINITY, -0.01] {
+            cursor.step(at(0.0, 0.0), 0.0, false, &config, 10.0);
+            cursor.step(target, dt, false, &config, 10.0);
+            assert_eq!(cursor.corners(), target.corners());
             assert!(!cursor.active());
         }
+
+        for config in [
+            CursorConfig {
+                enabled: false,
+                ..config.clone()
+            },
+            CursorConfig {
+                reduced_motion: true,
+                ..config.clone()
+            },
+            CursorConfig {
+                duration_ms: 0,
+                ..config.clone()
+            },
+        ] {
+            cursor.step(at(100.0, 0.0), 0.0, true, &config, 10.0);
+            cursor.step(target, 0.0, false, &config, 10.0);
+            assert_eq!(cursor.corners(), target.corners());
+            assert!(!cursor.active());
+        }
+
+        let bar = Geometry {
+            width: 2.0,
+            ..target
+        };
+        cursor.step(bar, 0.0, false, &config, 10.0);
+        assert_eq!(cursor.corners(), bar.corners());
+        cursor.step(bar, 0.0, false, &config, 10.0);
+        assert!(!cursor.active());
+
+        cursor.step(Geometry { x: f32::NAN, ..bar }, 0.0, false, &config, 10.0);
+        assert!(!cursor.active());
+        assert!(
+            cursor
+                .corners()
+                .iter()
+                .all(|p| p.x.is_finite() && p.y.is_finite())
+        );
     }
 
     #[test]

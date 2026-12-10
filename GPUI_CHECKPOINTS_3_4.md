@@ -1,6 +1,7 @@
 # Filavim — GPUI Checkpoints 3 and 4
 
 Historical report. The checkout details, capabilities, and validation below describe that checkpoint.
+See the [current cursor settings](README.md#cursor-animation) in the README.
 
 ## Scope and repository state
 

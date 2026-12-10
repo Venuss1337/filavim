@@ -38,7 +38,7 @@ to resize it. `Space s x` closes the active pane. `:OnlyPane` returns to one pan
 
 The viewport uses embedded **Agave Nerd Font Mono**, native text shaping,
 line numbers, mouse positioning/Visual selection, two-axis scrolling and a
-native block/bar cursor with optional Neovide-inspired animated cursor smear.
+native block/bar cursor with configurable Neovide-style motion.
 Fathom is the default theme, with a procedural aurora behind the editor chrome.
 Fathom and Cyberdream offer Dark, Muted and Light variants. Rosé Pine Moon remains selectable.
 
@@ -70,13 +70,30 @@ Configure `[completion]` with `auto_trigger`, `accept_enter`, and `accept_tab`.
 Real rust-analyzer completion/hover/diagnostics are protocol- and native-prepaint-tested;
 manual interaction and appearance checks remain necessary. See the checkpoint report.
 
+### Cursor animation
 
-The cursor defaults to smooth movement with a single elastic smear shape.
-There are no particle effects. Use `:set cursor.smear=false` for rigid smooth movement.
-Use `:set cursor.enabled=false` for an immediate static cursor, or configure
-`[cursor]` in `%APPDATA%/filavim-gpui/config.toml`. See
-[GPUI_CHECKPOINTS_3_4.md](GPUI_CHECKPOINTS_3_4.md) for all settings, measurements,
-implementation limits and the numbered manual walkthrough.
+The cursor uses Neovide's four-corner spring motion. Horizontal moves of up to
+two cells use the short spring, so ordinary typing and Backspace move as one
+shape from rest. Longer movements use directional timing. With the default
+trail strength, the leading geometry reaches the destination on the first frame.
+
+Use `:set key=value` or the `[cursor]` table in
+`%APPDATA%/filavim-gpui/config.toml` to configure the cursor.
+
+| Setting | Default | Effect |
+|---|---:|---|
+| `cursor.enabled` | `true` | Enables cursor animation |
+| `cursor.smooth` | `true` | Existing switch for cursor animation |
+| `cursor.duration_ms` | `150` | Sets the standard spring duration in milliseconds |
+| `cursor.short_duration_ms` | `40` | Sets the short spring duration, capped by the standard duration |
+| `cursor.trail_size` | `1.0` | Controls the difference between leading and trailing durations, from 0 to 1 |
+| `cursor.smear` | `true` | Enables directional deformation. `false` gives rigid spring movement |
+| `cursor.animate_in_insert_mode` | `true` | Enables animation in Insert mode |
+| `cursor.reduced_motion` | `false` | Makes the caret static when enabled |
+| `cursor.fps` | `120` | Caps caret animation redraws requested by the cursor |
+
+Saved settings keep their values. Duration values now tune spring response
+instead of specifying an interpolation deadline.
 
 
 ### Native language tools

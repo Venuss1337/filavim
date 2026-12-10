@@ -153,6 +153,7 @@ impl EditorView {
 
         let scene = crate::gui::cursor_view::Scene {
             document: editor.document_id,
+            pane: self.model.panes.active(),
             top: editor.top,
             left: editor.left,
             bounds,
@@ -241,6 +242,7 @@ impl EditorView {
 
         let scene = crate::gui::cursor_view::Scene {
             document: editor.document_id,
+            pane: self.model.panes.active(),
             top: editor.top,
             left: editor.left,
             bounds: editor_bounds,

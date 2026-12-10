@@ -84,6 +84,11 @@ recovery, deferred navigation, service updates and completion after editor chang
 | Scrolling, cursor placement or IME geometry looks wrong | [rendering.rs](../src/gui/view/rendering.rs) owns shaped rows and the content compatibility check. Prepaint positions reused rows before deriving the cursor target. Platform ranges and pointer hit tests use those same shaped lines. |
 | Change window chrome or layout | [layout.rs](../src/gui/view/layout.rs) composes the backdrop and docked surfaces. [title_view.rs](../src/gui/view/title_view.rs) owns tabs and window controls, [sidebar_view.rs](../src/gui/view/sidebar_view.rs) presents the explorer, and [status_view.rs](../src/gui/view/status_view.rs) presents the status and command capsule. The cursor entity remains a sibling of the cached editor content. |
 
+The [built-in reference](../src/gui/view/reference.rs) is an offline editor
+surface with its own search, scroll and focus state. Its shortcuts come from
+the active keymap and command palette metadata. It never creates a document
+or participates in save, recovery, project history or language activation.
+
 ## Input, coordinates and rendering
 
 Key events enter `EditorView::key`, pass popup/focus routing, then the active
@@ -122,6 +127,27 @@ with the rows, while a compatible command-line transition can span both clips.
 Editing, hit testing, completion placement and IME use the logical coordinates.
 
 ## Asynchronous lifecycles
+
+### Startup and service activation
+
+An explicit path starts a tracked open before the project history read completes.
+File jobs retain the normal disk identity and save baseline. While the open is
+pending the initial canvas does not accept editing. An explicit file becomes
+editable as soon as its tracked result is published. Project metadata and syntax
+work finish asynchronously.
+
+The project-history owner merges visits made during startup into the loaded
+history before writing. Without a path, restoration remains the default.
+Disabling `restore_session` lets the untitled editor become usable independently
+of history. Recovery remains a separate decision and keeps its existing durable
+snapshot rules.
+
+Standalone text documents use their containing folder without project-wide
+indexing or language-tool discovery. Supported source files can resolve project
+markers in the background. Automatic manager discovery considers the recognized
+languages in open documents and their selected tools. Opening Language Tools
+explicitly uses the full catalog. Both paths use the same trust checks and
+process lifecycle.
 
 ### Project workflows
 
@@ -268,6 +294,24 @@ while new parses run. Highlights use bytes; do not transform them as scalar rang
 | What makes an approved operation eligible to run? | [execution.rs](../src/lsp_workspace/execution.rs) rechecks every original observation before starting. For each step it checks immediate parent identities, acquires commit guards and verifies targets against simulated state and any baselines produced by earlier steps. [filesystem.rs](../src/lsp_workspace/filesystem.rs) implements component checks, identity comparisons, Windows sharing guards and platform-specific no-replace moves. |
 | What survives a failure or cancellation? | `Execution::retain_original` records a displaced original before rescanning its backup. `Execution::apply_step` records any irreversible part of a failed step alongside the completed prefix. A failed operation can therefore leave both a backup and an open buffer to recover. |
 | How does the editor use the result? | [lsp_workspace.rs](../src/lsp_workspace.rs) defines the ordered outcome and derives file notifications. [services/workspace.rs](../src/gui/services/workspace.rs) owns approval and replays displacements, renames and text edits into open documents before replying to the server. Text edits stay unsaved with one undo group per affected document. |
+
+### Terminal sessions
+
+The [terminal dock](../src/gui/view/terminal_view.rs) owns focus and the session
+list. It creates its GPUI entity only on explicit request. Each
+[session](../src/terminal.rs) has its own Alacritty grid, PTY, child process,
+input queue and teardown acknowledgement. On Windows the system ConPTY hosts
+the shell, which is assigned to a private kill-on-close job before resuming.
+On POSIX, the PTY establishes a controlling terminal and shell session through
+`portable-pty`. Closing terminal I/O hangs up foreground terminal jobs and the
+owner reaps the shell.
+
+The reader parses streaming output off the UI thread, bounded by grid dimensions,
+scrollback and parser limits. Only terminal state is published to the native
+surface, with coalesced wakes and bounded input. Hidden sessions retain grid and
+process state. Editor input, file saves and recovery never depend on terminal
+output. Application quit waits for PTY teardown. See the [terminal guide](TERMINAL.md)
+for controls and platform limits.
 
 ### Scheduling and shutdown
 

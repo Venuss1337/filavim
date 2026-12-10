@@ -1,9 +1,17 @@
 # Language intelligence and managed servers
 
-Open `:LspManager` (also in Commands), type to filter, and select Install.
-Install resolves the stable version, reports it before downloading, prepares an
-isolated generation, verifies it, and performs an actual LSP initialize/shutdown
-probe before activation. Installation does not change the editor selection.
+A supported document shows its selected language tool’s status in the bottom
+bar. The status reports discovery, installation, trust, prerequisites, startup,
+readiness and failures. Click it or open `:LspManager` to see the relevant catalog
+entry. Use `:LspManager server-id` to open a specific tool or search the full
+catalog. **Hide recommendation in this project** suppresses the missing-tool
+suggestion. Disabled tools remain available through the manager.
+
+Choose **Install** and confirm the download. The manager resolves and reports the
+stable version, prepares and verifies an isolated installation, and runs an LSP
+initialize/shutdown probe before activation. Setup progress remains visible in
+Language Tools, where you can cancel. After installation, **Review trust** opens a
+separate confirmation for running project tools.
 Updates use the same pipeline. Failed updates retain the active receipt.
 Uninstall requires confirmation and only removes marked FilaVim-owned generations.
 Close other FilaVim instances before uninstalling tools they may still be using.
@@ -28,7 +36,7 @@ instances.
 
 ## Workspace trust
 
-A new project opens with language servers disabled. Open `:LspManager`, choose
+A new project needs authorization before language servers may run. Open `:LspManager`, choose
 **Trust project for LSP** (Ctrl-T), and confirm the displayed folder. Approval is
 stored with the canonical folder path and its filesystem identity. A replacement
 directory at the same path requires a new approval. Trust includes contained

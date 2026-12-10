@@ -1,7 +1,8 @@
 # FilaVim starts with defaults. Every setting below is optional.
 # See docs/CONFIGURATION.md for file locations and customization.
 
-# Editing
+# Editing and startup
+restore_session = true
 line_numbers = true
 syntax = true
 syntax_max_bytes = 2097152
@@ -82,3 +83,9 @@ max_results = 300
 
 [git]
 enabled = true # Requires Git on PATH.
+
+# The terminal starts only when opened.
+[terminal]
+# shell = "pwsh.exe"
+# args = ["-NoLogo"] # requires a configured shell
+scrollback = 1000

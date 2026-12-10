@@ -46,6 +46,23 @@ When a server returns a command, compare its ID with `executeCommandProvider`
 from the same server instance. A command in an action can be absent from that
 list, as with Pyright's stub-generation action.
 
+## Startup and terminal
+
+For an explicit path, trace the verified open in `EditorView::open_initial`
+and the independent history reconciliation in `finish_project_history`.
+Check the document identity and save baseline before diagnosing language-tool
+startup. The optional `perf` build records internal startup stages in
+`:CompletionPerf`. [Measurement boundaries](TESTING.md#measurements-and-ci).
+
+For a terminal failure, read its dock message first and verify the configured
+shell executable and working directory. Reproduce in a scratch directory with
+an explicit shell. Trace startup, output and close acknowledgement through
+`Session` and the platform adapter. On Windows check the pseudoconsole and
+private job creation separately. On POSIX inspect controlling-terminal and
+direct child lifetime. Run the focused shell fixture with
+`cargo test --locked --no-default-features --features test-tools --lib real_shell_accepts_input_resizes_and_releases_the_pty`.
+Use the [terminal guide](TERMINAL.md) for user controls.
+
 ## Files, workers and rendering
 
 | Symptom | First observation and next check |

@@ -1,106 +1,31 @@
-# Third-party notices and cursor port
+# Third-party notices
 
-The archived terminal cursor effect contains a native Rust adaptation of
-[smear-cursor.nvim](https://github.com/sphamba/smear-cursor.nvim), by
-**Son Pham-Ba (sphamba) and contributors**, licensed under the GNU General Public
-License, version 3. The upstream license is reproduced without modification in
-[LICENSES/smear-cursor.nvim-GPL-3.0.txt](LICENSES/smear-cursor.nvim-GPL-3.0.txt).
-Filavim is distributed under GPL-3.0-only; see [LICENSE](LICENSE).
+FilaVim is licensed under GPL-3.0-only. Third-party components retain their own licenses. [FilaVim license](LICENSE).
 
-Source inspected and adapted: commit
-`f6cb57c342268177f719acc3968b9d8de3ecc969` (2026-10-22 checkout).
+## Native editor
 
-In the terminal edition, derivative code lives in `src/smear.rs`: the four-corner spring integrator,
-distance-dependent stiffness, anticipation, damping correction, maximum length,
-perpendicular volume reduction, head/tail gradient, edge classification,
-fractional-block and quadrant coverage, legacy diagonal symbol tables, and
-16-level gamma-adjusted color interpolation are adapted from upstream
-`lua/smear_cursor/{animation,draw,color,config}.lua`. Default constants in
-`src/config.rs` also derive from upstream. Rust adaptation and integration were
-made for Filavim on 2026-10-22. No Lua code executes at runtime.
+| Component | Provenance and license |
+| --- | --- |
+| Neovide cursor motion | The native [cursor implementation](src/gui/cursor.rs) adapts independent corner timing, normalized directional alignment, short-movement classification and an analytical critically damped spring. Copyright (c) 2023 Neovide Contributors, MIT. [Cursor renderer](https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/cursor_renderer/mod.rs), [animation utilities](https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/animation_utils.rs), [MIT notice](LICENSES/neovide-MIT.txt). |
+| Cyberdream | The palette, highlight roles and blend logic derive from Scott McKendry’s Cyberdream.nvim, including `lua/cyberdream/colors.lua`, `util.lua` and the base, Tree-sitter and completion/picker extensions. [Upstream](https://github.com/scottmckendry/cyberdream.nvim), [MIT notice](assets/licenses/cyberdream-MIT.txt). |
+| Rosé Pine Moon | The Moon theme uses the official 15-role palette by mvllow. [Palette](https://rosepinetheme.com/palette/), [MIT notice](assets/licenses/rose-pine-palette-MIT.txt). |
+| GPUI | Zed Industries’ `gpui` 0.2.2 crate is licensed under Apache-2.0. [Upstream](https://github.com/zed-industries/zed), [license](LICENSES/GPUI-Apache-2.0.txt). |
+| Agave Nerd Font Mono | The unmodified Regular face is embedded under SIL OFL 1.1. The source revision and checksum are recorded with the font. [Provenance](assets/fonts/README.md), [OFL](assets/fonts/OFL.txt), [Nerd Fonts notices](assets/fonts/NERD-FONTS-LICENSE). |
+| Tree-sitter and grammars | Tree-sitter and the locked Rust, Python, JavaScript, TypeScript, JSON, C, C++, HTML, CSS, SCSS, Less, YAML, TOML, Lua and Go grammar packages are MIT-licensed. Cargo builds their parsers and any scanners into the application. Versions are in [Cargo.lock](Cargo.lock) and each package carries its upstream terms. SCSS is pinned to the [upstream MSVC fix](https://github.com/tree-sitter-grammars/tree-sitter-scss/commit/9ab738d22bb248771d42e8678d1a307d14990df1). |
 
-Adaptations: Normal-only navigation; immediate cancellation on mode/focus changes;
-Ratatui cell overlays instead of Neovim floating windows/highlight groups;
-clipping to the active text viewport; buffer-space scroll adjustment; Rosé Pine
-Moon Iris as default ink; configurable gradient length/intensity; fixed reference
-timestep with fractional display sampling; terminal color/glyph fallbacks. The reference's
-particle effects, bar-cursor modes, Neovim event workarounds, and cross-buffer
-smearing are deliberately excluded. Default rendering uses standard fractional
-blocks and quadrants, as upstream does without legacy-symbol support; legacy
-diagonal symbols are opt-in.
+Fathom is FilaVim’s own palette. The default aurora is generated in the application.
 
-## Distribution implications
+## Retired terminal edition
 
-Personal use does not require publishing source. Distributing Filavim binaries
-with this derivative implementation requires complying with GPLv3 for the
-combined application, including providing Corresponding Source, the license,
-and retained attribution/notices. A future commercial release may use GPLv3,
-but cannot treat this port as permissively licensed or closed-source code.
-Changing that requires an independently implemented replacement or separate
-permission from the relevant upstream copyright holders. Review distribution
-and dependency obligations before packaging releases.
+These notices apply to the [archived terminal sources](https://github.com/Venuss1337/filavim/tree/bf8bceea3cafead8dab0a94f04172ab3cd9c4c59), also preserved at the `archive/pre-native-cleanup` tag.
 
-Other Cargo dependencies retain their respective licenses; this notice does
-not replace their license texts or attribution requirements.
+- `src/smear.rs` and related defaults in `src/config.rs` adapted the spring, gradient and terminal glyph coverage of **smear-cursor.nvim** by Son Pham-Ba (sphamba) and contributors. [Upstream revision](https://github.com/sphamba/smear-cursor.nvim/tree/f6cb57c342268177f719acc3968b9d8de3ecc969), [GPLv3 license](LICENSES/smear-cursor.nvim-GPL-3.0.txt).
+- `src/pixiedust.rs` adapted Neovide’s Pixiedust particle trail. Copyright (c) 2023 Neovide Contributors, MIT. [Upstream revision](https://github.com/neovide/neovide/blob/4caa65a968ce03624978a45c3605424a56f26d90/src/renderer/cursor_renderer/cursor_vfx.rs), [MIT notice](LICENSES/neovide-MIT.txt).
 
-## Neovide Pixiedust
+## Before distributing binaries
 
-The particle trajectory emission, downward-biased randomized velocity, curl,
-distance-based density, lifetime variation, and linear fading in
-`src/pixiedust.rs` adapt Neovide's `ParticleTrail` / `TrailMode::PixieDust` in
-`src/renderer/cursor_renderer/cursor_vfx.rs` at commit
-`4caa65a968ce03624978a45c3605424a56f26d90`, inspected on 2026-10-24.
-Copyright (c) 2023 Neovide Contributors, MIT licensed. The complete upstream
-license is retained in [LICENSES/neovide-MIT.txt](LICENSES/neovide-MIT.txt).
-Filavim adds bounded emission/storage, stratified interpolation, exact curl
-integration, jump/stall cancellation, sprite-atlas rendering and terminal
-capability validation. No Skia/GUI dependency is used.
+- Provide the GPLv3 license, preserve notices, and deliver or offer the exact Corresponding Source using an applicable GPLv3 section 6 method. Include the sources and scripts needed to generate, install and run the distributed work as the license requires. Evaluate whether Installation Information is required for the chosen distribution. [GPLv3](LICENSE).
+- Audit the locked dependency graph for each shipped target and feature set. Include applicable license texts, copyright and attribution notices, and satisfy dependency-specific source requirements, including the MPL-2.0 covered source for `nucleo` and `nucleo-matcher`. Include the font’s OFL and Nerd Fonts notices with the embedded font.
+- Review language servers, Node and any other runtime separately if bundled. FilaVim’s normal manager installs tools on demand under their respective upstream terms. Check each resulting package or archive for its license and notice files. Review any SDK redistribution separately if packaging SDK files.
 
-## Native checkpoint assets and framework
-
-The GPUI frontend uses the official `gpui` 0.2.2 crate under Apache-2.0;
-its license is retained in `LICENSES/GPUI-Apache-2.0.txt`. Cargo dependencies
-retain their respective copyright/license terms.
-
-The bundled, unmodified Agave Nerd Font Mono regular face is redistributable
-under SIL OFL 1.1. Font copyright, license, Nerd Fonts notices, source revision
-and SHA-256 are retained in `assets/fonts/`. This font is embedded only for
-application text rendering, with no system installation. Its font license
-remains distinct from the application's GPL-3.0-only license.
-
-Historical smear and Pixiedust notices above apply to the [archived terminal sources](https://github.com/Venuss1337/filavim/tree/archive/pre-native-cleanup).
-
-The native Cyberdream palettes and blend logic derive from Cyberdream.nvim by
-Scott McKendry under the MIT license. See [palette provenance](CYBERDREAM.md) and
-the [retained MIT notice](assets/licenses/cyberdream-MIT.txt).
-
-The source repository references Cargo dependencies by version and lockfile.
-Binary packages must include applicable dependency notices and source offers,
-including the MPL-2.0 source for `nucleo` and `nucleo-matcher`. The repository
-contains no bundled SDK, language-server binary, or proprietary font file.
-
-## Native Neovide cursor animation
-
-`src/gui/cursor.rs` adapts the independent corner timing, normalized directional
-alignment and short-movement classification from
-[Neovide's cursor renderer](https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/cursor_renderer/mod.rs)
-and the analytical critically damped spring from
-[Neovide's animation utilities](https://github.com/neovide/neovide/blob/71bac1169d5ab7402681d06e9400ad67da69b320/src/renderer/animation_utils.rs).
-Both references are pinned to revision `71bac1169d5ab7402681d06e9400ad67da69b320`.
-Copyright (c) 2023 Neovide Contributors, MIT licensed. The complete upstream
-notice is retained in [LICENSES/neovide-MIT.txt](LICENSES/neovide-MIT.txt).
-
-## Language-editing grammars
-
-The bundled Tree-sitter grammars for
-[HTML](https://github.com/tree-sitter/tree-sitter-html),
-[CSS](https://github.com/tree-sitter/tree-sitter-css),
-[SCSS](https://github.com/tree-sitter-grammars/tree-sitter-scss),
-[Less](https://github.com/jimliang/tree-sitter-less),
-[YAML](https://github.com/tree-sitter-grammars/tree-sitter-yaml),
-[TOML](https://github.com/tree-sitter-grammars/tree-sitter-toml),
-[Lua](https://github.com/tree-sitter-grammars/tree-sitter-lua) and
-[Go](https://github.com/tree-sitter/tree-sitter-go) are MIT-licensed. Cargo
-compiles their C parsers and any scanners on the build host. The SCSS grammar
-is pinned to the [upstream MSVC build fix](https://github.com/tree-sitter-grammars/tree-sitter-scss/commit/9ab738d22bb248771d42e8678d1a307d14990df1),
-which keeps the 1.0.0 parser and scanner. The locked grammars use ABI 14 or 15.
+A binary distribution audit remains open.

@@ -18,6 +18,28 @@ use std::{
     time::Duration,
 };
 
+/// Runtime state without cloning details or retrieving the process stderr.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimePhase {
+    Starting,
+    Running,
+    RetryScheduled,
+    Stopped,
+    Failed,
+}
+
+impl RuntimePhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Running => "Running",
+            Self::RetryScheduled => "Retry scheduled",
+            Self::Stopped => "Stopped",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeInfo {
     pub root: PathBuf,
@@ -175,6 +197,20 @@ impl Server {
             self.mark_diagnostics_dirty();
         }
         true
+    }
+
+    fn phase(&self) -> RuntimePhase {
+        if self.retry_at.is_some() {
+            RuntimePhase::RetryScheduled
+        } else if self.failure.is_some() {
+            RuntimePhase::Failed
+        } else if self.stopped || self.client.stopped.load(Ordering::Acquire) {
+            RuntimePhase::Stopped
+        } else if self.ready {
+            RuntimePhase::Running
+        } else {
+            RuntimePhase::Starting
+        }
     }
 
     pub(super) fn tracks_document(&self, document: u64) -> bool {
@@ -460,30 +496,32 @@ impl Services {
             }
         }
 
-        if !docs.editor.config.lsp.enabled {
+        let config = &docs.editor.config.lsp;
+        let paths = if config.enabled && !self.defer_language_discovery {
+            docs.order
+                .iter()
+                .filter_map(|id| docs.get(*id)?.buffer.path.as_ref())
+                .filter(|path| lsp::language(path).is_some())
+                .cloned()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
+        // Observe all eligible documents, including parked tabs. Opening a text
+        // file beside a source document must not stop that document's server.
+        self.manager.set_workspace(&self.root);
+        self.manager.observe(paths);
+        if !config.enabled {
             if !self.runtimes.active.is_empty() {
                 self.restart();
             }
             return;
         }
-
-        if !docs.editor.config.lsp.auto_start && !self.runtimes.manual_start {
+        if self.defer_language_discovery || !config.auto_start && !self.runtimes.manual_start {
             return;
         }
 
-        let paths: BTreeSet<PathBuf> = docs
-            .order
-            .iter()
-            .filter_map(|id| docs.get(*id).and_then(|e| e.buffer.path.clone()))
-            .collect();
-        // An empty initial editor does no tool discovery until the manager is opened.
-        if paths.is_empty() && !self.manager.loaded {
-            return;
-        }
-
-        // Resolution and root-marker scans happen on the manager worker, never here.
-        self.manager.set_workspace(&self.root);
-        self.manager.observe(paths);
         self.runtimes
             .retiring
             .retain(|_, stopped| !stopped.load(Ordering::Acquire));
@@ -568,6 +606,8 @@ impl Services {
                     let authorization = authorization.clone();
                     let root = resolved.root.clone();
                     let document = path.clone();
+                    #[cfg(feature = "perf")]
+                    crate::perf::startup_stage("startup.lsp_activation_scheduled");
                     Server::start(
                         resolved.id,
                         resolved.root,
@@ -723,6 +763,8 @@ impl Services {
                 } => {
                     let server = self.runtimes.active.get_mut(&key).unwrap();
                     server.initialized(encoding, capabilities);
+                    #[cfg(feature = "perf")]
+                    crate::perf::startup_stage("startup.lsp_ready");
                     server.request_diagnostics(&mut self.serial);
                     self.automatic_completion(docs);
                     self.notification(
@@ -1030,23 +1072,21 @@ impl Services {
                 root: s.root.clone(),
                 command: s.config.command.clone(),
                 args: s.config.args.clone(),
-                state: if s.retry_at.is_some() {
-                    "Retry scheduled"
-                } else if s.failure.is_some() {
-                    "Failed"
-                } else if s.stopped || s.client.stopped.load(Ordering::Acquire) {
-                    "Stopped"
-                } else if s.ready {
-                    "Running"
-                } else {
-                    "Starting"
-                },
+                state: s.phase().label(),
                 startup: s.startup,
                 failure: s.failure.clone(),
                 capabilities: s.capabilities.clone(),
                 stderr: s.client.stderr(),
             })
             .collect()
+    }
+
+    pub fn document_runtime_phase(&self, document: u64, id: &str) -> Option<RuntimePhase> {
+        self.runtimes
+            .active
+            .values()
+            .find(|server| server.id == id && server.tracks_document(document))
+            .map(Server::phase)
     }
 
     pub fn paused(&self, id: &str) -> bool {

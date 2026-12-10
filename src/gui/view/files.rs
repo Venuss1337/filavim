@@ -1,5 +1,11 @@
 //! File jobs, conflict decisions, recovery and shutdown. Executor results return to their owning document.
 use super::*;
+use anyhow::Context as _;
+
+enum InitialTarget {
+    Project(PathBuf),
+    File(io::Done),
+}
 
 impl EditorView {
     pub(super) fn workspace_file_busy(&self) -> bool {
@@ -13,27 +19,101 @@ impl EditorView {
     }
 
     pub fn open_initial(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // Until the tracked open completes, the startup canvas does not own edits.
+        self.prompt = true;
+        let origin = self.completion_position();
         let task = cx.background_executor().spawn(async move {
-            let path = std::fs::canonicalize(&path).unwrap_or(path);
-            (path.is_dir(), crate::paths::project_root(&path), path)
+            let path = crate::files::resolve_path(&path)
+                .with_context(|| format!("Cannot open {}", path.display()))?;
+            if path.is_dir() {
+                return Ok(InitialTarget::Project(path));
+            }
+
+            io::Job::Open {
+                path,
+                revision: origin.revision,
+                document: origin.document_id,
+            }
+            .run()
+            .map(InitialTarget::File)
         });
         cx.spawn(async move |view, cx| {
-            let (directory, root, path) = task.await;
+            let result = task.await;
             let _ = view.update(cx, |v, cx| {
-                if directory {
-                    v.open_project(path, cx);
-                } else {
-                    v.services.root = root.clone();
-                    v.explorer.root = root.clone();
-                    v.record_recent(crate::gui::project_state::RecentKind::Project, root, cx);
-                    v.request(
-                        Request::Open {
-                            path,
-                            revision: v.model.editor.buffer.revision,
-                        },
-                        cx,
-                    );
+                v.prompt = false;
+                if v.files.quitting {
+                    return;
                 }
+                if v.completion_position() != origin || v.workspace_file_busy() {
+                    v.reconcile_editor_state(cx);
+                    return;
+                }
+
+                match result {
+                    Ok(InitialTarget::Project(path)) => v.open_project(path, cx),
+                    Ok(InitialTarget::File(done)) => {
+                        let io::Done::Open { path, .. } = &done else {
+                            unreachable!("initial file job must return a tracked open result");
+                        };
+                        v.use_initial_file_root(path, cx);
+                        #[cfg(feature = "perf")]
+                        let requested = path.clone();
+                        v.finish_file_job(Ok(done), cx);
+                        #[cfg(feature = "perf")]
+                        if v.model.editor.buffer.path.as_ref() == Some(&requested) {
+                            crate::perf::startup_stage("startup.document_loaded");
+                            v.files.startup_paint = Some(StartupPaint {
+                                document: v.model.id(),
+                                painted: false,
+                            });
+                        }
+                    }
+                    Err(error) => v.finish_file_job(Err(error), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn use_initial_file_root(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let directory = path.parent().unwrap_or(path).to_owned();
+        self.services.root = directory.clone();
+        self.explorer.root = directory.clone();
+
+        if crate::lsp::language(path).is_none() {
+            return;
+        }
+
+        // Publish the verified document and schedule syntax now. Find its working
+        // project before automatic LSP discovery so it sees the right trust scope.
+        self.services.defer_language_discovery = true;
+        let path = path.to_owned();
+        let located = path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::paths::find_project_root(&located) });
+        cx.spawn(async move |view, cx| {
+            let root = task.await;
+            let _ = view.update(cx, |v, cx| {
+                if !v.services.defer_language_discovery || v.files.quitting {
+                    return;
+                }
+                v.services.defer_language_discovery = false;
+
+                if v.services.root == directory
+                    && v.model.find(&path) == Some(v.model.id())
+                    && let Some(root) = root
+                {
+                    v.services.root = root.clone();
+                    if v.explorer.visible && v.explorer.root != root {
+                        v.explorer
+                            .open(root.clone(), v.model.editor.config.navigation.clone());
+                    } else {
+                        v.explorer.root = root.clone();
+                    }
+                    v.record_recent(crate::gui::project_state::RecentKind::Project, root, cx);
+                }
+                v.reconcile_editor_state(cx);
             });
         })
         .detach();
@@ -381,6 +461,23 @@ impl EditorView {
             return;
         }
 
+        if self.terminal_live_count(cx) > 0 {
+            if self.confirmation.is_none() {
+                self.confirmation = Some(Confirmation {
+                    decision: Decision::TerminalQuit,
+                    document: self.model.id(),
+                    revision: self.model.editor.buffer.revision,
+                    selected: 1,
+                });
+                cx.notify();
+            }
+            return;
+        }
+        self.finish_confirmed_quit(cx);
+    }
+
+    fn finish_confirmed_quit(&mut self, cx: &mut Context<Self>) {
+        let terminals_closed = self.terminal_shutdown(cx);
         self.files.quitting = true;
         self.prepare_session_on_close();
         let state_written = self.persist_project_state();
@@ -403,6 +500,9 @@ impl EditorView {
                 }
             }
 
+            for closed in terminals_closed {
+                let _ = closed.recv().await;
+            }
             recovery_task.await;
             if let Some(written) = state_written {
                 match written.recv().await {
@@ -437,6 +537,7 @@ impl EditorView {
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.manager_ui.open = false;
+        window.focus(&self.focus);
         if !self.files.quit_when_clean {
             self.capture_session_on_close();
         }
@@ -537,6 +638,17 @@ impl EditorView {
         let Some(confirm) = self.confirmation.take() else {
             return;
         };
+
+        if matches!(confirm.decision, Decision::TerminalQuit) {
+            if answer == 0 {
+                self.finish_confirmed_quit(cx);
+            } else {
+                self.files.quit_when_clean = false;
+                self.files.quit_window = None;
+                cx.notify();
+            }
+            return;
+        }
 
         if let Decision::Workspace { token, .. } = confirm.decision {
             self.services.file_busy = self.workspace_file_busy();
@@ -720,8 +832,16 @@ impl EditorView {
     }
 }
 
+#[cfg(feature = "perf")]
+pub(super) struct StartupPaint {
+    pub(super) document: u64,
+    pub(super) painted: bool,
+}
+
 #[derive(Default)]
 pub(super) struct FileLifecycle {
+    #[cfg(feature = "perf")]
+    pub(super) startup_paint: Option<StartupPaint>,
     pub(super) job_document: Option<u64>,
     closing: Option<u64>,
     pub(super) quit_when_clean: bool,

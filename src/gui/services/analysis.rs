@@ -49,7 +49,14 @@ impl DocumentSyntax {
         let id = editor.document_id;
         let buffer = &editor.buffer;
 
-        if !editor.config.syntax || buffer.text.len_bytes() > editor.config.syntax_max_bytes {
+        if !editor.config.syntax
+            || buffer.text.len_bytes() > editor.config.syntax_max_bytes
+            || buffer
+                .path
+                .as_deref()
+                .and_then(crate::language::language_id)
+                .is_none()
+        {
             self.snapshots.remove(&id);
             self.requests.remove(&id);
             return;

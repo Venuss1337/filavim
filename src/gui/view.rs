@@ -22,12 +22,14 @@ mod overlays;
 mod pane_view;
 mod popup_view;
 mod project_state_view;
+mod reference;
 mod rendering;
 mod replacement_view;
 mod sidebar_view;
 mod smoke;
 mod snippet_view;
 mod status_view;
+mod terminal_view;
 mod title_view;
 mod welcome_view;
 
@@ -77,6 +79,7 @@ enum Decision {
     },
     Recovery(Vec<crate::recovery::Entry>),
     Close,
+    TerminalQuit,
     Conflict {
         path: PathBuf,
         actual: crate::files::DiskState,
@@ -96,6 +99,8 @@ struct Confirmation {
 pub struct EditorView {
     pub model: super::documents::Documents,
     manager_ui: ManagerUi,
+    terminal: terminal_view::TerminalDock,
+    reference: Option<reference::ReferenceView>,
     pub(super) cursor: Entity<super::cursor_view::CursorView>,
     pub(super) toasts: Entity<super::toast_view::ToastView>,
     focus: FocusHandle,
@@ -180,6 +185,8 @@ impl EditorView {
             popup: PopupPresentation::new(),
             popup_frames: 0,
             manager_ui: ManagerUi::default(),
+            terminal: Default::default(),
+            reference: None,
             toasts,
             cursor,
             services: super::services::Services::new(root.clone()),

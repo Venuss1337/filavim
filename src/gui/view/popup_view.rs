@@ -170,6 +170,11 @@ impl EditorView {
             return vec![(dialog, point(px(0.), px(0.)))];
         }
 
+        if self.reference.is_some() {
+            self.popup.unmount();
+            return Vec::new();
+        }
+
         let popup_timer = crate::perf::Timer::start();
         let Some(panel) = &self.services.panel else {
             self.popup.unmount();

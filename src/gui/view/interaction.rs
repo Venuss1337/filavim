@@ -8,6 +8,10 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.terminal_focused(window, cx) {
+            return;
+        }
+
         self.services.file_busy = self.workspace_file_busy();
 
         if self.services.workspace_executing()
@@ -37,9 +41,16 @@ impl EditorView {
         if self.prompt {
             return;
         }
-        if self.route_confirmation_key(k, window, cx) {
+        if self.route_confirmation_key(k, window, cx) || self.route_reference_key(k, window, cx) {
             return;
         }
+        if self.model.editor.help && k.key == "enter" && k.modifiers == Modifiers::none() {
+            self.open_reference(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
         if k.modifiers.control && self.model.marked.is_none() && matches!(k.key.as_str(), "f" | "h")
         {
             self.dismiss_popup();
@@ -342,6 +353,7 @@ impl EditorView {
                 Action::PreviousBuffer => self.model.cycle(true),
                 Action::CloseBuffer => self.close_document(self.model.id(), window, cx),
                 Action::Explorer => self.command("Explorer".into(), window, cx),
+                Action::Terminal => self.command("Terminal".into(), window, cx),
                 Action::Hover => self.services.request(&self.model, Kind::Hover, None),
                 Action::Definition => self.services.request(&self.model, Kind::Definition, None),
                 Action::References => self.services.request(&self.model, Kind::References, None),
@@ -444,6 +456,7 @@ impl EditorView {
     pub(super) fn input_enabled(&self) -> bool {
         !self.services.workspace_executing()
             && !self.explorer.focused
+            && self.reference.is_none()
             && !self.manager_ui.open
             && !self.prompt
             && !self.files.quitting

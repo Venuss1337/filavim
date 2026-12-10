@@ -6,6 +6,14 @@ impl EditorView {
         cx.notify();
         let (name, arg) = crate::editor::command_parts(command.trim());
 
+        if matches!(name, "Reference" | "reference") {
+            self.open_reference(window, cx);
+            return;
+        }
+        if self.reference.is_some() {
+            self.close_reference(window, cx);
+        }
+
         if self.files.has_pending_job() && matches!(name, "q!" | "bd!") {
             self.model.editor.notify(
                 "Wait for the pending file operation before discarding this document",
@@ -27,6 +35,10 @@ impl EditorView {
             && let Some(reason) = action.unavailable_reason()
         {
             self.model.editor.notify(reason, true);
+            return;
+        }
+
+        if self.terminal_command(name, arg, window, cx) {
             return;
         }
 
@@ -117,7 +129,15 @@ impl EditorView {
                 });
             }
             "LspManager" | "LspInstall" => {
-                self.open_manager(cx);
+                if arg.is_empty() {
+                    self.open_manager(cx);
+                } else if let Some(entry) = crate::lsp_catalog::entry(arg) {
+                    self.open_manager_at(Some(entry.id), cx);
+                } else {
+                    self.model
+                        .editor
+                        .notify("Unknown language tool identifier", true);
+                }
                 return;
             }
             "LspSettings" => {
@@ -331,8 +351,10 @@ impl EditorView {
         self.tool_busy = true;
         let appearance =
             key.starts_with("theme.") || key == "theme_name" || key.starts_with("background.");
-        let keeps_language_services =
-            appearance || key.starts_with("cursor.") || key.starts_with("completion.");
+        let keeps_language_services = appearance
+            || key.starts_with("cursor.")
+            || key.starts_with("completion.")
+            || key.starts_with("terminal.");
         let task = cx.background_executor().spawn(async move {
             crate::setup::save_setting(&crate::config::Config::path(), &key, &value)
         });
@@ -347,6 +369,7 @@ impl EditorView {
                 }) {
                     Ok(config) => {
                         v.theme = Theme::new(&config);
+                        v.configure_terminal(cx);
                         v.toasts
                             .update(cx, |toasts, cx| toasts.configure(&config, cx));
 

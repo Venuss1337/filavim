@@ -79,6 +79,31 @@ impl ProjectState {
         Ok(())
     }
 
+    /// Fold activity that occurred while reading history into the loaded state.
+    /// Iterate oldest first so recording retains the new visit order and per-list bounds.
+    pub fn reconcile_startup(&mut self, pending: Self, clear_recents: bool) -> bool {
+        let changed = clear_recents
+            || !pending.files.is_empty()
+            || !pending.projects.is_empty()
+            || pending.session.is_some();
+        if clear_recents {
+            self.clear();
+        }
+
+        for path in pending.files.into_iter().rev() {
+            self.record(RecentKind::File, path);
+        }
+        for path in pending.projects.into_iter().rev() {
+            self.record(RecentKind::Project, path);
+        }
+
+        if pending.session.is_some() {
+            self.session = pending.session;
+        }
+
+        changed
+    }
+
     pub fn recent(&self, kind: RecentKind) -> &[PathBuf] {
         match kind {
             RecentKind::File => &self.files,

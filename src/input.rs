@@ -408,7 +408,6 @@ impl Action {
         use Action::*;
 
         match self {
-            Terminal => Some("The native terminal is planned for a later milestone"),
             NewTab | NextTab | PreviousTab => {
                 Some("Tab-page actions are not available; use document buffer actions")
             }
@@ -421,7 +420,7 @@ impl Action {
             | Cut | Paste | Save | Quit | New | Help | Submit | SearchNext | Noop | FindFiles
             | LiveGrep | Buffers | Palette | Projects | Explorer | CloseBuffer | NextBuffer
             | PreviousBuffer | SplitVertical | SplitHorizontal | FocusNext | FocusPrevious
-            | GrowSplit | ShrinkSplit | CloseView | RecentFiles | Snippets | Refresh
+            | GrowSplit | ShrinkSplit | CloseView | RecentFiles | Snippets | Refresh | Terminal
             | CreateFile | CreateDirectory | RenameFile | DeleteFile | ParentDirectory => None,
         }
     }
@@ -780,11 +779,18 @@ mod availability_tests {
     #[test]
     fn unsupported_defaults_are_unbound_and_user_assignments_are_rejected() {
         let mut config = Config::default();
+        let defaults = Keymap::new(&config).unwrap();
+        assert_eq!(defaults.sequence(Mode::Normal, Action::NewTab), None);
+        assert_eq!(
+            defaults.sequence(Mode::Normal, Action::Terminal),
+            Some("space t")
+        );
+
         config
             .keybindings
             .entry("normal".into())
             .or_default()
-            .insert("ctrl-t".into(), "terminal".into());
+            .insert("ctrl-t".into(), "new_tab".into());
         assert!(
             Keymap::new(&config)
                 .err()
@@ -822,7 +828,7 @@ mod availability_tests {
     fn explicit_unavailable_actions_explain_the_missing_feature() {
         let mut editor = crate::editor::Editor::new(Config::default());
 
-        for action in [Action::Terminal, Action::NewTab] {
+        for action in [Action::NewTab, Action::NextTab] {
             assert!(action.unavailable_reason().is_some());
             editor.act(action);
             assert!(editor.error);

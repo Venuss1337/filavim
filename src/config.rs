@@ -106,6 +106,25 @@ impl CursorConfig {
     }
 }
 
+/// User-level shell and scrollback options. Project state cannot start terminals.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalConfig {
+    pub shell: Option<PathBuf>,
+    pub args: Vec<String>,
+    pub scrollback: usize,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            shell: None,
+            args: Vec::new(),
+            scrollback: 1000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -115,6 +134,8 @@ pub struct Config {
     pub cursor: CursorConfig,
     pub git: crate::git::Config,
     pub navigation: NavigationConfig,
+    pub terminal: TerminalConfig,
+    pub restore_session: bool,
     pub syntax: bool,
     pub syntax_max_bytes: usize,
     pub tab_width: usize,
@@ -141,6 +162,8 @@ impl Default for Config {
             cursor: CursorConfig::default(),
             git: crate::git::Config::default(),
             navigation: NavigationConfig::default(),
+            terminal: TerminalConfig::default(),
+            restore_session: true,
             syntax: true,
             syntax_max_bytes: 2 * 1024 * 1024,
             tab_width: 4,
@@ -240,6 +263,25 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.terminal.scrollback > 5000
+            || self.terminal.args.len() > 64
+            || self
+                .terminal
+                .args
+                .iter()
+                .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+            || self.terminal.shell.as_ref().is_some_and(|path| {
+                path.as_os_str().is_empty()
+                    || path.to_string_lossy().contains('\0')
+                    || !path.is_absolute() && path.components().count() != 1
+            })
+            || self.terminal.shell.is_none() && !self.terminal.args.is_empty()
+        {
+            bail!(
+                "Terminal requires a shell name or absolute executable path for args, and scrollback must be 0..5000"
+            );
+        }
+
         if self.completion.minimum_prefix > 256
             || !matches!(
                 self.completion.matching.as_str(),

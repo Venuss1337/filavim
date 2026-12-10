@@ -32,3 +32,5 @@ pub mod search;
 pub mod setup;
 pub mod snippet;
 pub mod syntax;
+#[cfg(any(feature = "native", feature = "test-tools"))]
+pub mod terminal;

@@ -109,11 +109,16 @@ Coordinate units must remain explicit:
   converts scalar indices to protocol positions for the edit journal and outgoing
   requests. Incoming edits use `lsp::offset` to validate unit boundaries.
 
-Cursor targets derive from shaped logical positions in window coordinates. The
-cursor entity animates presentation only, including command-line transitions;
-document/layout incompatibility can snap it. Frame scheduling ends after settling
-and is suppressed appropriately when inactive. Never feed interpolated positions
-back into editing or reshape the document just because a corner moved.
+Cursor targets derive from shaped logical positions in window coordinates.
+`Cursor` retargets four critically damped springs using per-corner movement
+durations. `CursorView` samples the first pose one cursor frame interval ahead,
+then advances by elapsed time. Only the cursor entity requests subsequent GPUI
+frames, through a single callback while movement is active.
+
+The scene identity includes the document, pane and geometry. Changes of coordinate
+space snap to the new target. Vertical scrolling translates the current trajectory
+with the rows, while a compatible command-line transition can span both clips.
+Editing, hit testing, completion placement and IME use the logical coordinates.
 
 ## Asynchronous lifecycles
 

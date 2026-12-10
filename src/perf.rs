@@ -26,6 +26,23 @@ fn recorder() -> &'static Mutex<Recorder> {
     RECORDER.get_or_init(Default::default)
 }
 
+#[cfg(feature = "perf")]
+static APPLICATION_ENTRY: OnceLock<Instant> = OnceLock::new();
+
+#[cfg(feature = "perf")]
+pub fn application_entry() {
+    APPLICATION_ENTRY.get_or_init(Instant::now);
+}
+
+/// Time from Rust main entry to an internal stage. This excludes OS process
+/// loading and does not measure when a paint becomes externally visible.
+#[cfg(feature = "perf")]
+pub fn startup_stage(stage: &'static str) {
+    if let Some(entry) = APPLICATION_ENTRY.get() {
+        record(stage, entry.elapsed());
+    }
+}
+
 pub struct Timer {
     #[cfg(feature = "perf")]
     at: Instant,

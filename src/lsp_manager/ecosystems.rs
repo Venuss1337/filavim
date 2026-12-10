@@ -184,6 +184,7 @@ fn operation(data: &Path, root: &Path, operation: Operation) -> Snapshot {
         data,
         root,
         &BTreeSet::new(),
+        Discovery::Catalog,
         operation,
         &AtomicBool::new(false),
         &|message| {
@@ -217,6 +218,51 @@ fn project_dependencies(data: &Path, root: &Path, packages: &[&str]) {
         .args(packages);
     managed::isolate_npm(&mut command, cache.path()).unwrap();
     run(command, &cancel, 120).unwrap();
+}
+
+#[test]
+#[ignore = "opt-in managed HTML install, trust and real completion in isolated storage"]
+fn managed_html_first_use() {
+    const TOOL: &str = "html-language-server";
+    let temporary = tempfile::tempdir().unwrap();
+    let data = temporary.path().join("tools");
+    let root = temporary.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+
+    let mut editor = EditorFixture::new(&data, &root);
+    editor.open("index.html", "<but", 4, Mode::Insert);
+    editor.wait("document-scoped language discovery", |fixture| {
+        fixture.services.manager.has_snapshot && !fixture.services.manager.busy
+    });
+    let initial = &editor.services.manager.snapshot;
+    assert!(!initial.trusted);
+    assert!(!initial.statuses[TOOL].managed);
+    assert!(editor.services.runtime(TOOL).is_empty());
+
+    let installed = operation(&data, &root, Operation::Install(TOOL.into()));
+    assert!(installed.statuses[TOOL].managed);
+    assert!(!installed.trusted);
+    assert!(editor.services.manager.submit(Operation::Refresh));
+    editor.wait("installed tool discovery", |fixture| {
+        !fixture.services.manager.busy
+    });
+    let installed = &editor.services.manager.snapshot;
+    assert!(installed.statuses[TOOL].managed);
+    eprintln!(
+        "Managed HTML version {}",
+        installed.statuses[TOOL].version.as_deref().unwrap()
+    );
+    assert!(!installed.trusted);
+    assert!(editor.services.runtime(TOOL).is_empty());
+
+    editor.trust(true);
+    editor.ready(TOOL);
+    editor.completion("button", "<button", TOOL);
+    assert_eq!(
+        std::fs::read_to_string(root.join("index.html")).unwrap(),
+        "<but"
+    );
+    editor.shutdown();
 }
 
 #[test]

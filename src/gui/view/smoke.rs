@@ -404,6 +404,57 @@ impl EditorView {
         Ok(())
     }
 
+    pub(in crate::gui) fn smoke_reference_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<(u64, u64, usize)> {
+        let editor = &self.model.editor;
+        let document = (
+            self.model.id(),
+            editor.buffer.revision,
+            editor.buffer.cursor,
+        );
+        self.press_smoke_key("f1", window, cx)?;
+        anyhow::ensure!(self.model.editor.help, "Quick help did not open");
+
+        self.press_smoke_key("enter", window, cx)?;
+        for key in ["s", "p", "l", "i", "t"] {
+            self.press_smoke_key(key, window, cx)?;
+        }
+
+        Ok(document)
+    }
+
+    pub(in crate::gui) fn smoke_reference_ready(
+        &mut self,
+        document: (u64, u64, usize),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let reference_ready = self.reference.as_ref().is_some_and(|reference| {
+            reference.selected_title() == Some("Tabs and splits")
+                && reference.reading_is_laid_out(window)
+        });
+        self.press_smoke_key("escape", window, cx)?;
+        anyhow::ensure!(reference_ready, "Reference search or native layout failed");
+        anyhow::ensure!(
+            self.reference.is_none() && self.focus.is_focused(window),
+            "Reference did not return focus to the editor"
+        );
+        let editor = &self.model.editor;
+        anyhow::ensure!(
+            (
+                self.model.id(),
+                editor.buffer.revision,
+                editor.buffer.cursor
+            ) == document,
+            "Reference changed the editing context"
+        );
+
+        Ok(())
+    }
+
     pub(in crate::gui) fn set_lsp_smoke_storage(&mut self, data: PathBuf) {
         self.services.manager = crate::lsp_manager::Manager::at(data, self.services.root.clone());
     }
@@ -646,32 +697,98 @@ impl EditorView {
     ) -> anyhow::Result<u8> {
         use crate::{gui::services::Kind, lsp_manager::Operation};
 
+        // Use the real manager key route and the two separate confirmations.
         match stage {
             0 => {
-                let manager = &mut self.services.manager;
+                if self.model.editor.buffer.path.is_none() || self.files.has_pending_job() {
+                    return Ok(0);
+                }
+                let original = self.model.editor.buffer.text.clone();
+                self.press_smoke_key("i", window, cx)?;
                 anyhow::ensure!(
-                    manager.error.is_none(),
-                    "HTML smoke manager: {:?}",
-                    manager.error
+                    self.input_enabled(),
+                    "HTML document is not editable during setup"
                 );
-                if self.files.has_pending_job() || !manager.loaded || manager.busy {
-                    return Ok(0);
+                self.replace_text_in_range(None, " ", window, cx);
+                anyhow::ensure!(
+                    self.model.editor.buffer.text != original,
+                    "Typing was blocked during setup"
+                );
+                self.press_smoke_key("escape", window, cx)?;
+                self.press_smoke_key("u", window, cx)?;
+                anyhow::ensure!(
+                    self.model.editor.buffer.text == original,
+                    "Setup smoke undo failed"
+                );
+                self.command("LspManager html-language-server".into(), window, cx);
+                Ok(4)
+            }
+            4 => {
+                if self.services.manager.busy {
+                    return Ok(4);
                 }
-                if !manager
-                    .snapshot
-                    .statuses
-                    .get("html-language-server")
-                    .is_some_and(|status| status.managed)
-                {
-                    manager.submit(Operation::Install("html-language-server".into()));
-                    return Ok(0);
+                anyhow::ensure!(
+                    self.services.manager.error.is_none(),
+                    "HTML tool discovery: {:?}",
+                    self.services.manager.error
+                );
+                self.press_smoke_key("enter", window, cx)?;
+                anyhow::ensure!(
+                    !matches!(self.services.manager.operation, Some(Operation::Install(_))),
+                    "Install began before confirmation"
+                );
+                self.press_smoke_key("enter", window, cx)?;
+                anyhow::ensure!(
+                    matches!(&self.services.manager.operation, Some(Operation::Install(id)) if id == "html-language-server"),
+                    "Confirmed HTML installation did not start"
+                );
+                Ok(5)
+            }
+            5 => {
+                let manager = &self.services.manager;
+                if manager.busy {
+                    return Ok(5);
                 }
-                if !manager.snapshot.trusted {
-                    manager.submit(Operation::TrustWorkspace(true));
-                    return Ok(0);
+                anyhow::ensure!(manager.error.is_none(), "HTML install: {:?}", manager.error);
+                anyhow::ensure!(
+                    manager
+                        .snapshot
+                        .statuses
+                        .get("html-language-server")
+                        .is_some_and(|s| s.managed),
+                    "HTML installation has no managed receipt"
+                );
+                anyhow::ensure!(
+                    !manager.snapshot.trusted,
+                    "Installing unexpectedly trusted the project"
+                );
+                self.press_smoke_key("ctrl-t", window, cx)?;
+                self.press_smoke_key("enter", window, cx)?;
+                anyhow::ensure!(
+                    matches!(
+                        &self.services.manager.operation,
+                        Some(Operation::TrustWorkspace(true))
+                    ),
+                    "Separate project trust confirmation did not start"
+                );
+                Ok(6)
+            }
+            6 => {
+                let manager = &self.services.manager;
+                if manager.busy {
+                    return Ok(6);
                 }
+                anyhow::ensure!(manager.error.is_none(), "HTML trust: {:?}", manager.error);
+                anyhow::ensure!(
+                    manager.snapshot.trusted,
+                    "HTML smoke did not authorize its fixture"
+                );
+                self.press_smoke_key("escape", window, cx)?;
+                Ok(7)
+            }
+            7 => {
                 if !self.services.completion_ready(&self.model) {
-                    return Ok(0);
+                    return Ok(7);
                 }
                 self.command("VSplit".into(), window, cx);
                 anyhow::ensure!(
@@ -746,6 +863,121 @@ impl EditorView {
         }
     }
 
+    #[cfg(windows)]
+    pub(in crate::gui) fn smoke_terminal_step(
+        &mut self,
+        phase: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<u8> {
+        match phase {
+            0 => {
+                anyhow::ensure!(
+                    self.terminal_live_count(cx) == 0 && self.smoke_terminal_text(cx).is_none(),
+                    "A terminal exists before the user opens it"
+                );
+                self.command("TerminalNew cmd".into(), window, cx);
+                anyhow::ensure!(
+                    self.terminal_focused(window, cx),
+                    "Terminal didn't take focus"
+                );
+                // The expanded marker can only come from cmd's output.
+                self.smoke_terminal_type(
+                    "set FILAVIM_SMOKE=a\recho FILAVIM_%FILAVIM_SMOKE%_PTY\r",
+                    window,
+                    cx,
+                );
+                Ok(1)
+            }
+            1 => {
+                if !self
+                    .smoke_terminal_text(cx)
+                    .is_some_and(|text| text.contains("FILAVIM_a_PTY"))
+                {
+                    return Ok(1);
+                }
+                self.command("TerminalNew cmd".into(), window, cx);
+                self.smoke_terminal_type(
+                    "set FILAVIM_SMOKE=b\recho FILAVIM_%FILAVIM_SMOKE%_PTY\r",
+                    window,
+                    cx,
+                );
+                Ok(2)
+            }
+            2 => {
+                if !self
+                    .smoke_terminal_text(cx)
+                    .is_some_and(|text| text.contains("FILAVIM_b_PTY"))
+                {
+                    return Ok(2);
+                }
+                self.command("TerminalNext".into(), window, cx);
+                anyhow::ensure!(
+                    self.smoke_terminal_text(cx)
+                        .is_some_and(|text| text.contains("FILAVIM_a_PTY")),
+                    "Switching terminals did not restore the first session"
+                );
+                self.command("Terminal".into(), window, cx);
+                anyhow::ensure!(
+                    self.focus.is_focused(window) && self.terminal_live_count(cx) == 2,
+                    "Hiding the terminal did not preserve both sessions and restore editor focus"
+                );
+                self.command("TerminalFocus".into(), window, cx);
+                anyhow::ensure!(
+                    self.terminal_focused(window, cx),
+                    "Reopening the terminal lost focus"
+                );
+                self.command("TerminalExpand".into(), window, cx);
+                self.smoke_terminal_type("discard_this_line", window, cx);
+                Ok(3)
+            }
+            3 => {
+                self.smoke_terminal_key(
+                    &KeyDownEvent {
+                        keystroke: Keystroke::parse("ctrl-c")?,
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+                self.smoke_terminal_type(
+                    "set FILAVIM_SMOKE=cancelled\recho FILAVIM_%FILAVIM_SMOKE%_PTY\r",
+                    window,
+                    cx,
+                );
+                Ok(4)
+            }
+            4 if self
+                .smoke_terminal_text(cx)
+                .is_some_and(|text| text.contains("FILAVIM_cancelled_PTY")) =>
+            {
+                self.command("TerminalClose".into(), window, cx);
+                anyhow::ensure!(
+                    self.terminal_live_count(cx) == 2,
+                    "Terminal closed before confirmation"
+                );
+                self.smoke_terminal_key(
+                    &KeyDownEvent {
+                        keystroke: Keystroke::parse("enter")?,
+                        is_held: false,
+                    },
+                    window,
+                    cx,
+                );
+                Ok(5)
+            }
+            5 if self.terminal_live_count(cx) == 1 => {
+                self.smoke_terminal_type("exit\r", window, cx);
+                Ok(6)
+            }
+            6 if self.terminal_live_count(cx) == 0 => {
+                self.command("Terminal".into(), window, cx);
+                Ok(7)
+            }
+            _ => Ok(phase),
+        }
+    }
+
     pub(in crate::gui) fn smoke_shutdown(&mut self, cx: &mut Context<Self>) {
         self.finish_quit(cx);
     }
@@ -783,7 +1015,7 @@ impl EditorView {
     }
 
     pub(in crate::gui) fn smoke_summary(&self, cx: &App) -> String {
-        format!(
+        let summary = format!(
             "painted_frames={} document_id={} chars={} lines={} cached_rows={} busy={} error={} message={} shaped_rows={} reused_rows={} cursor_frames={} cursor_active={}\n",
             self.painted_frames,
             self.model.editor.document_id,
@@ -797,6 +1029,9 @@ impl EditorView {
             self.viewport.reused_rows,
             self.cursor.read(cx).frames,
             self.cursor.read(cx).active()
-        )
+        );
+        #[cfg(feature = "perf")]
+        let summary = summary + &crate::perf::report();
+        summary
     }
 }

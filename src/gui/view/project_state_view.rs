@@ -10,14 +10,18 @@ use crate::{
 };
 use std::path::Path;
 
+type WriteAck = async_channel::Sender<anyhow::Result<()>>;
 type WriteResult = async_channel::Receiver<anyhow::Result<()>>;
-type StateWriter = LatestWorker<(ProjectState, async_channel::Sender<anyhow::Result<()>>), ()>;
+type StateWriter = LatestWorker<(ProjectState, WriteAck), ()>;
 
 #[derive(Default)]
 pub(super) struct ProjectStateView {
     state: ProjectState,
     writer: Option<StateWriter>,
     close_session: Option<Session>,
+    loading: bool,
+    cleared_while_loading: bool,
+    deferred_close_write: Option<WriteAck>,
     history_generation: u64,
 }
 
@@ -29,51 +33,123 @@ impl EditorView {
     ) {
         let path = crate::config::Config::path().with_file_name("project-state.json");
         let storage = path.clone();
+        let restore = self.prepare_project_startup(initial, cx);
         let task = cx
             .background_executor()
             .spawn(async move { ProjectState::read(&storage) });
-        self.prompt = true;
+        self.load_project_history(path, restore, task, cx);
+    }
+
+    pub(super) fn prepare_project_startup(
+        &mut self,
+        initial: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.project_state.loading = true;
+        let restore = initial.is_none() && self.model.editor.config.restore_session;
+        if let Some(path) = initial {
+            self.open_initial(path, cx);
+        } else if restore {
+            // Reserve the initial editing context for the opted-in session restore.
+            self.prompt = true;
+        }
+        restore
+    }
+
+    pub(super) fn load_project_history(
+        &mut self,
+        path: PathBuf,
+        restore: bool,
+        task: Task<anyhow::Result<ProjectState>>,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.completion_position();
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
-                v.prompt = false;
-                match result {
-                    Ok(state) => v.project_state.state = state,
-                    Err(error) => v
-                        .model
-                        .editor
-                        .notify(format!("Cannot read project history: {error:#}"), true),
-                }
-                v.project_state.writer = Some(LatestWorker::new(
-                    move |(state, response): (
-                        ProjectState,
-                        async_channel::Sender<anyhow::Result<()>>,
-                    ),
-                          _| {
-                        let _ = response.try_send(state.write(&path));
-                    },
-                ));
-
-                if let Some(path) = initial {
-                    v.open_initial(path, cx);
-                } else if v.project_state.state.session.is_some() {
-                    v.restore_project_session(cx);
-                } else {
-                    v.reconcile_editor_state(cx);
-                }
+                v.finish_project_history(path, restore, origin, result, cx);
             });
         })
         .detach();
     }
 
-    pub(super) fn persist_project_state(&self) -> Option<WriteResult> {
-        let worker = self.project_state.writer.as_ref()?;
+    fn finish_project_history(
+        &mut self,
+        path: PathBuf,
+        restore: bool,
+        origin: CompletionPosition,
+        result: anyhow::Result<ProjectState>,
+        cx: &mut Context<Self>,
+    ) {
+        let project = &mut self.project_state;
+        project.loading = false;
+        if restore {
+            self.prompt = false;
+        }
+
+        let close_write = project.deferred_close_write.take();
+        match result {
+            Ok(mut state) => {
+                let changed = state.reconcile_startup(
+                    std::mem::take(&mut project.state),
+                    project.cleared_while_loading,
+                );
+                project.state = state;
+                let writer = project.writer.insert(LatestWorker::new(
+                    move |(state, response): (ProjectState, WriteAck), _| {
+                        let _ = response.try_send(state.write(&path));
+                    },
+                ));
+
+                if let Some(response) = close_write {
+                    writer.submit((project.state.clone(), response));
+                } else if changed {
+                    self.persist_recents(cx);
+                }
+            }
+            Err(error) => {
+                // A failed read cannot establish a history baseline. Leave the file
+                // intact and keep this instance's recent activity in memory.
+                if let Some(response) = close_write {
+                    let _ = response.try_send(Err(error));
+                } else {
+                    self.toast(
+                        crate::gui::toast::Category::Error,
+                        "Project history",
+                        &format!("Cannot read project history: {error:#}"),
+                        cx,
+                    );
+                }
+            }
+        }
+
+        if !self.files.quitting && restore && self.completion_position() == origin {
+            if self.project_state.state.session.is_some() {
+                self.restore_project_session(cx);
+            } else {
+                self.reconcile_editor_state(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn persist_project_state(&mut self) -> Option<WriteResult> {
+        let project = &mut self.project_state;
         let (sender, receiver) = async_channel::bounded(1);
-        worker.submit((self.project_state.state.clone(), sender));
+        if let Some(worker) = &project.writer {
+            worker.submit((project.state.clone(), sender));
+        } else if project.loading {
+            project.deferred_close_write = Some(sender);
+        } else {
+            return None;
+        }
         Some(receiver)
     }
 
-    fn persist_recents(&self, cx: &mut Context<Self>) {
+    fn persist_recents(&mut self, cx: &mut Context<Self>) {
+        if self.project_state.writer.is_none() {
+            return;
+        }
         let Some(written) = self.persist_project_state() else {
             return;
         };
@@ -106,6 +182,7 @@ impl EditorView {
 
     pub(super) fn clear_recents(&mut self, cx: &mut Context<Self>) {
         self.project_state.state.clear();
+        self.project_state.cleared_while_loading = self.project_state.loading;
         self.project_state.history_generation += 1;
         self.persist_recents(cx);
         self.model
@@ -118,6 +195,14 @@ impl EditorView {
     }
 
     pub(super) fn show_recents(&mut self, kind: RecentKind, query: String, cx: &mut Context<Self>) {
+        if self.project_state.loading {
+            self.model
+                .editor
+                .notify("Project history is loading", false);
+            cx.notify();
+            return;
+        }
+
         self.project_state.history_generation += 1;
         let generation = self.project_state.history_generation;
         let origin = self.completion_position();
@@ -231,6 +316,7 @@ impl EditorView {
         self.replacement.cancel();
         self.navigation.clear();
         self.services.root = root.clone();
+        self.services.defer_language_discovery = false;
         self.explorer
             .open(root.clone(), self.model.editor.config.navigation.clone());
         self.record_recent(RecentKind::Project, root, cx);
@@ -267,6 +353,12 @@ impl EditorView {
             );
             return;
         }
+        if self.project_state.loading {
+            self.model
+                .editor
+                .notify("Project history is loading", false);
+            return;
+        }
         let Some(session) = self.project_state.state.session.clone() else {
             self.model
                 .editor
@@ -275,6 +367,7 @@ impl EditorView {
         };
 
         self.prompt = true;
+        let origin = self.completion_position();
         let task = cx
             .background_executor()
             .spawn(async move { session.load() });
@@ -283,6 +376,10 @@ impl EditorView {
             let _ = view.update(cx, |v, cx| {
                 v.prompt = false;
                 if v.files.quitting {
+                    return;
+                }
+                if v.completion_position() != origin || v.workspace_file_busy() {
+                    v.reconcile_editor_state(cx);
                     return;
                 }
                 let result = result.and_then(|mut loaded| {

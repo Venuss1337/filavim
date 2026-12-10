@@ -20,7 +20,8 @@ enum Start {
 impl EditorView {
     fn blank_workspace(&self) -> bool {
         let editor = &self.model.editor;
-        self.model.order.len() == 1
+        !self.prompt
+            && self.model.order.len() == 1
             && editor.buffer.path.is_none()
             && editor.buffer.text.len_bytes() == 0
             && editor.mode == Mode::Normal

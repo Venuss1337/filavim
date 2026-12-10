@@ -13,7 +13,7 @@ mod workspace;
 
 pub use analysis::{Diagnostic, DiagnosticReport, SyntaxSnapshot};
 pub use requests::Kind;
-pub use servers::RuntimeInfo;
+pub use servers::{RuntimeInfo, RuntimePhase};
 pub use workspace::{WorkspaceApproval, apply_plan, reconcile_workspace};
 
 use super::documents::Documents;
@@ -124,6 +124,7 @@ pub struct Services {
     manager_notified: bool,
 
     pub root: PathBuf,
+    pub(crate) defer_language_discovery: bool,
     pub manager: crate::lsp_manager::Manager,
 
     syntax: DocumentSyntax,
@@ -155,6 +156,7 @@ impl Services {
             notifications: Default::default(),
             manager_notified: false,
             manager: crate::lsp_manager::Manager::new(root.clone()),
+            defer_language_discovery: false,
             root,
             syntax: Default::default(),
             runtimes: Default::default(),

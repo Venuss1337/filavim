@@ -30,6 +30,9 @@ For user setup and build prerequisites, see [Getting started](docs/GETTING_START
   overlay. Keep application notices separate from Editor's command-feedback channel.
 - `src/lsp_workspace.rs` defines ordered plans and outcomes. `src/lsp_workspace/` owns simulation, filesystem verification and resource commits on the worker.
 - `src/lsp.rs`, `lsp_catalog.rs`, `lsp_manager.rs`: transport, curated tools and installation.
+- `src/terminal.rs` and `src/terminal/pty/`: on-demand shell sessions, terminal
+  grid and platform PTY/process lifetime. Never route terminal output through
+  editor buffers or trust it as application instructions.
 - `src/gui/viewport.rs`, `cursor*.rs`, `popup.rs`, `floating.rs`: coordinate mapping,
   cursor presentation, headless popup policy and native chrome.
 - `src/gui/explorer.rs`, `navigation.rs`, `gui/io.rs`, `files.rs`: project/file work.
@@ -40,8 +43,10 @@ For user setup and build prerequisites, see [Getting started](docs/GETTING_START
 
 ## Implementation boundaries
 
-- Preserve Rust + native GPUI (pinned in Cargo), no WebView/embedded terminal or
-  backend server. Avoid new dependencies or refactors without a concrete need.
+- Preserve Rust + native GPUI (pinned in Cargo). Keep the integrated terminal
+  within its dedicated PTY and emulation subsystem. Do not introduce a WebView,
+  backend server or additional embedded frontend. Avoid new dependencies or
+  refactors without a concrete need.
 - The core owns logical cursor/text/undo. GPUI owns focus, layout and visual cursor;
   animations must not determine edit positions or invalidate text layouts per frame.
 - Buffer indices are Unicode scalars at grapheme boundaries, syntax spans are bytes,

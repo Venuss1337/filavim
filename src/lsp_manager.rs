@@ -217,8 +217,14 @@ pub enum Operation {
     Configure { workspace: bool, change: Change },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Documents,
+    Catalog,
+}
+
 enum Event {
-    Progress(String),
+    Progress(u64, String),
     Complete(u64, Box<Result<Snapshot, String>>),
 }
 
@@ -237,6 +243,8 @@ pub struct Manager {
     workspace_generation: u64,
     paths: BTreeSet<PathBuf>,
     refresh_needed: bool,
+    catalog_refresh_needed: bool,
+    discovery: Discovery,
     closed: bool,
 
     tx: mpsc::SyncSender<Event>,
@@ -289,6 +297,8 @@ impl Manager {
             operation: None,
             error: None,
             refresh_needed: false,
+            catalog_refresh_needed: false,
+            discovery: Discovery::Documents,
             closed: false,
             tx,
             rx,
@@ -298,10 +308,19 @@ impl Manager {
 
     pub fn set_workspace(&mut self, workspace: &Path) {
         if self.workspace != workspace {
+            // Refreshes are advisory and belong to the outgoing workspace.
+            // Mutations already underway keep the scope explicitly requested.
+            if self.busy && matches!(self.operation, Some(Operation::Refresh)) {
+                self.catalog_refresh_needed |= self.discovery == Discovery::Catalog;
+                self.cancel();
+            }
             self.workspace = workspace.into();
             self.workspace_generation += 1;
             self.loaded = false;
             self.has_snapshot = false;
+            self.error = None;
+            self.progress.clear();
+            self.snapshot.statuses.clear();
             self.snapshot.resolved.clear();
             self.snapshot.missing.clear();
             self.snapshot.trusted = false;
@@ -311,21 +330,34 @@ impl Manager {
         }
     }
 
-    pub fn observe(&mut self, paths: BTreeSet<PathBuf>) {
+    pub fn discover_catalog(&mut self, paths: BTreeSet<PathBuf>) {
+        self.catalog_refresh_needed = true;
+        self.observe(paths);
+    }
+
+    pub fn observe(&mut self, mut paths: BTreeSet<PathBuf>) {
         if self.closed {
             return;
         }
+
+        paths.retain(|path| crate::lsp::language(path).is_some());
         if paths != self.paths {
             self.paths = paths;
             self.refresh_needed = true;
         }
 
-        if (!self.loaded || self.refresh_needed) && !self.busy {
+        if self.catalog_refresh_needed {
             self.submit(Operation::Refresh);
+        } else if !self.paths.is_empty() && (!self.loaded || self.refresh_needed) {
+            self.submit_scoped(Operation::Refresh, Discovery::Documents);
         }
     }
 
     pub fn submit(&mut self, operation: Operation) -> bool {
+        self.submit_scoped(operation, Discovery::Catalog)
+    }
+
+    fn submit_scoped(&mut self, operation: Operation, discovery: Discovery) -> bool {
         if self.busy || self.closed {
             return false;
         }
@@ -333,6 +365,8 @@ impl Manager {
         self.busy = true;
         self.error = None;
         self.refresh_needed = false;
+        self.catalog_refresh_needed = false;
+        self.discovery = discovery;
         self.operation = Some(operation.clone());
         self.progress = match &operation {
             Operation::Install(id) => format!("Installing / updating {id}"),
@@ -355,14 +389,16 @@ impl Manager {
             let last_progress = std::cell::RefCell::new(String::new());
             let report = |s: &str| {
                 if last_progress.borrow().as_str() != s
-                    && tx.try_send(Event::Progress(s.into())).is_ok()
+                    && tx.try_send(Event::Progress(generation, s.into())).is_ok()
                 {
                     s.clone_into(&mut last_progress.borrow_mut());
                     crate::background::wake();
                 }
             };
-            let result = execute(&data, &workspace, &paths, operation, &cancel, &report)
-                .map_err(|e| format!("{e:#}"));
+            let result = execute(
+                &data, &workspace, &paths, discovery, operation, &cancel, &report,
+            )
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Event::Complete(generation, Box::new(result)));
             crate::background::wake();
         });
@@ -380,6 +416,7 @@ impl Manager {
     pub fn shutdown(&mut self) {
         self.closed = true;
         self.refresh_needed = false;
+        self.catalog_refresh_needed = false;
         self.cancel();
     }
 
@@ -390,15 +427,19 @@ impl Manager {
             changed = true;
 
             match event {
-                Event::Progress(s) => self.progress = s,
+                Event::Progress(generation, message) => {
+                    if generation == self.workspace_generation {
+                        self.progress = message;
+                    }
+                }
                 Event::Complete(generation, result) => {
                     self.busy = false;
-                    self.loaded = true;
                     self.progress.clear();
                     if generation != self.workspace_generation {
                         self.refresh_needed = true;
                         continue;
                     }
+                    self.loaded = true;
 
                     match *result {
                         Ok(s) => {
@@ -1293,6 +1334,7 @@ fn scan(
     data: &Path,
     workspace: &Path,
     paths: &BTreeSet<PathBuf>,
+    discovery: Discovery,
     store: Store,
     cancel: &AtomicBool,
 ) -> Result<Snapshot> {
@@ -1311,10 +1353,24 @@ fn scan(
         Some(authorization)
     });
     let trusted = authorization.is_some();
-    let managed_node_missing = store
-        .managed_node
-        .as_ref()
-        .is_some_and(|node| !node.is_file());
+    let languages: BTreeSet<_> = paths
+        .iter()
+        .filter_map(|path| crate::lsp::language(path))
+        .collect();
+    let relevant = lsp_catalog::CATALOG.iter().filter(|entry| {
+        discovery == Discovery::Catalog
+            || languages
+                .iter()
+                .any(|language| selected_for(entry, language, &prefs))
+    });
+    let uses_node = relevant
+        .clone()
+        .any(|entry| matches!(entry.method, Method::Npm(_)));
+    let managed_node_missing = uses_node
+        && store
+            .managed_node
+            .as_ref()
+            .is_some_and(|node| !node.is_file());
     let mut snapshot = Snapshot {
         store: store.clone(),
         trusted,
@@ -1324,56 +1380,31 @@ fn scan(
     };
 
     let mut resolved_roots = BTreeMap::new();
-    for entry in lsp_catalog::CATALOG {
+    for entry in relevant.clone() {
         check(cancel)?;
-        let mut status = if let Some(authorization) = &authorization {
-            resolve(
-                entry,
-                workspace,
-                data,
-                &store,
-                &prefs,
-                cancel,
-                authorization,
-            )
-        } else {
-            untrusted_status(entry, data, &store)
-        };
-
-        status.dependency_warning = if trusted {
-            match entry.method {
-                Method::Npm(_) => None,
-                Method::Python(_) => python()
-                    .err()
-                    .map(|e| format!("Installation dependency: {e:#}")),
-                Method::GithubClang
-                | Method::GithubLua
-                | Method::GithubTombi
-                | Method::GoModule => None,
-                Method::GithubRust => {
-                    if crate::setup::executable("curl").is_none() {
-                        Some("curl is required for official release downloads".into())
-                    } else if crate::setup::executable("cargo").is_none() {
-                        Some(
-                            "Cargo/Rust toolchain is unavailable; project analysis will be limited"
-                                .into(),
-                        )
-                    } else {
-                        None
-                    }
-                }
+        let status = match (&authorization, discovery) {
+            (Some(authorization), Discovery::Catalog) => {
+                let status = resolve(
+                    entry,
+                    workspace,
+                    data,
+                    &store,
+                    &prefs,
+                    cancel,
+                    authorization,
+                );
+                let status = catalog_status(status, entry, &store, true);
+                resolved_roots.insert(
+                    (entry.id, crate::paths::path_key(workspace)),
+                    status.clone(),
+                );
+                status
             }
-        } else {
-            None
+            (Some(_), Discovery::Documents) => continue,
+            (None, _) => {
+                catalog_status(untrusted_status(entry, data, &store), entry, &store, false)
+            }
         };
-        status.available = store
-            .latest
-            .get(entry.package_owner())
-            .map(|v| v.version.clone());
-        resolved_roots.insert(
-            (entry.id, crate::paths::path_key(workspace)),
-            status.clone(),
-        );
         snapshot.statuses.insert(entry.id.into(), status);
     }
 
@@ -1384,6 +1415,7 @@ fn scan(
     let workspace_root = PathBuf::from(crate::paths::display_path(&authorization.canonical));
 
     for path in paths {
+        check(cancel)?;
         let Ok(canonical_path) = crate::files::resolve_path(path) else {
             continue;
         };
@@ -1430,15 +1462,14 @@ fn scan(
                     resolve(entry, &root, data, &store, &prefs, cancel, &authorization)
                 });
 
-            if snapshot.statuses[entry.id].launch.is_none() && status.launch.is_some()
-                || entry.project_scoped() && status.warning.is_some()
-            {
-                let mut status = status.clone();
-                status.available = store
-                    .latest
-                    .get(entry.package_owner())
-                    .map(|v| v.version.clone());
-                snapshot.statuses.insert(entry.id.into(), status);
+            if snapshot.statuses.get(entry.id).is_none_or(|previous| {
+                previous.launch.is_none() && status.launch.is_some()
+                    || entry.project_scoped() && status.warning.is_some()
+            }) {
+                snapshot.statuses.insert(
+                    entry.id.into(),
+                    catalog_status(status.clone(), entry, &store, true),
+                );
             }
 
             if let Some(launch) = &status.launch {
@@ -1471,18 +1502,40 @@ fn scan(
             managed_node_missing,
             ..Snapshot::default()
         };
-        for entry in lsp_catalog::CATALOG {
-            let mut status = untrusted_status(entry, data, &untrusted.store);
-            status.available = untrusted
-                .store
-                .latest
-                .get(entry.id)
-                .map(|v| v.version.clone());
-            untrusted.statuses.insert(entry.id.into(), status);
+        for entry in relevant {
+            let status = untrusted_status(entry, data, &untrusted.store);
+            untrusted.statuses.insert(
+                entry.id.into(),
+                catalog_status(status, entry, &untrusted.store, false),
+            );
         }
         return Ok(untrusted);
     }
     Ok(snapshot)
+}
+
+fn catalog_status(mut status: Status, entry: &Entry, store: &Store, trusted: bool) -> Status {
+    status.dependency_warning = if trusted {
+        match entry.method {
+            Method::Python(_) => python()
+                .err()
+                .map(|error| format!("Installation dependency: {error:#}")),
+            Method::GithubRust if crate::setup::executable("curl").is_none() => {
+                Some("curl is required for official release downloads".into())
+            }
+            Method::GithubRust if crate::setup::executable("cargo").is_none() => {
+                Some("Cargo/Rust toolchain is unavailable; project analysis will be limited".into())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    status.available = store
+        .latest
+        .get(entry.package_owner())
+        .map(|version| version.version.clone());
+    status
 }
 
 fn untrusted_status(entry: &Entry, data: &Path, store: &Store) -> Status {
@@ -1714,6 +1767,7 @@ fn execute(
     data: &Path,
     workspace: &Path,
     paths: &BTreeSet<PathBuf>,
+    discovery: Discovery,
     operation: Operation,
     cancel: &AtomicBool,
     report: &impl Fn(&str),
@@ -1869,7 +1923,7 @@ fn execute(
     // report that the mutation failed or leave the manager showing old receipts.
     let committed = AtomicBool::new(false);
     let scan_cancel = if receipt_mutation { &committed } else { cancel };
-    let mut snapshot = scan(data, workspace, paths, store, scan_cancel)?;
+    let mut snapshot = scan(data, workspace, paths, discovery, store, scan_cancel)?;
     snapshot.operation_notice = operation_notice;
 
     if updates {
@@ -2261,6 +2315,7 @@ mod tests {
                 &data,
                 &workspace,
                 &BTreeSet::new(),
+                Discovery::Catalog,
                 Operation::TrustWorkspace(trusted),
                 &AtomicBool::new(false),
                 &|_| {},
@@ -2299,6 +2354,7 @@ mod tests {
                 data,
                 data,
                 &BTreeSet::new(),
+                Discovery::Catalog,
                 Operation::Cleanup,
                 &AtomicBool::new(false),
                 &|_| {},
@@ -2313,6 +2369,46 @@ mod tests {
         assert_eq!(std::fs::read(data.join("state.json")).unwrap(), receipt);
         drop(lock);
         cleanup().unwrap();
+    }
+
+    #[test]
+    fn switching_workspace_cancels_refresh_and_rejects_its_late_result() {
+        let temporary = tempfile::tempdir().unwrap();
+        let first = temporary.path().join("first");
+        let second = temporary.path().join("second");
+        let mut manager = Manager::at(temporary.path().join("tools"), first);
+        manager.operation = Some(Operation::Refresh);
+        manager.discovery = Discovery::Catalog;
+        manager.loaded = true;
+        manager.has_snapshot = true;
+        manager.busy = true;
+        manager
+            .snapshot
+            .statuses
+            .insert("old".into(), Status::default());
+
+        manager.set_workspace(&second);
+        assert!(manager.cancel.load(Ordering::Acquire));
+        assert!(manager.catalog_refresh_needed);
+        assert!(manager.snapshot.statuses.is_empty());
+
+        let mut stale = Snapshot::default();
+        stale.statuses.insert("outgoing".into(), Status::default());
+        manager
+            .tx
+            .send(Event::Progress(0, "old progress".into()))
+            .unwrap();
+        assert!(manager.poll());
+        assert!(manager.progress.is_empty());
+        manager
+            .tx
+            .send(Event::Complete(0, Box::new(Ok(stale))))
+            .unwrap();
+        assert!(manager.poll());
+        assert!(!manager.busy);
+        assert!(!manager.loaded && !manager.has_snapshot);
+        assert!(manager.snapshot.statuses.is_empty());
+        assert!(manager.catalog_refresh_needed);
     }
 
     #[test]
@@ -2357,6 +2453,7 @@ mod tests {
                 &data,
                 &workspace,
                 &BTreeSet::new(),
+                Discovery::Catalog,
                 Operation::Install("json-language-server".into()),
                 &cancel,
                 &report,
@@ -2370,6 +2467,7 @@ mod tests {
             &data,
             &workspace,
             &BTreeSet::new(),
+            Discovery::Catalog,
             Operation::RepairRuntime,
             &cancel,
             &report,
@@ -2392,6 +2490,7 @@ mod tests {
             &data,
             &workspace,
             &BTreeSet::new(),
+            Discovery::Catalog,
             Operation::Rollback("json-language-server".into()),
             &cancel,
             &report,
@@ -2401,6 +2500,7 @@ mod tests {
             &data,
             &workspace,
             &BTreeSet::new(),
+            Discovery::Catalog,
             Operation::Remove("json-language-server".into()),
             &cancel,
             &report,
@@ -2476,6 +2576,7 @@ mod tests {
                 &data,
                 &workspace,
                 &paths,
+                Discovery::Catalog,
                 Operation::Install(entry.id.into()),
                 &cancel,
                 &|s| eprintln!("{}: {s}", entry.id),
@@ -2524,6 +2625,7 @@ mod tests {
             &data,
             &workspace,
             &paths,
+            Discovery::Catalog,
             Operation::CheckUpdates,
             &cancel,
             &|_| {},
@@ -2536,6 +2638,7 @@ mod tests {
             &data,
             &workspace,
             &paths,
+            Discovery::Catalog,
             Operation::Install("vtsls".into()),
             &cancel,
             &|s| eprintln!("update: {s}"),
@@ -2549,6 +2652,7 @@ mod tests {
                 &data,
                 &workspace,
                 &BTreeSet::new(),
+                Discovery::Catalog,
                 Operation::Remove(entry.id.into()),
                 &cancel,
                 &|_| {},
@@ -2719,6 +2823,7 @@ mod tests {
             temp.path(),
             temp.path(),
             &BTreeSet::new(),
+            Discovery::Catalog,
             Operation::Refresh,
             &AtomicBool::new(true),
             &|_| {},

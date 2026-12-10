@@ -65,13 +65,23 @@ impl EditorView {
             )
     }
 
-    fn editor_island(&self, metrics: Metrics, cx: &Context<Self>) -> impl IntoElement {
-        design::island(&self.theme, self.theme.editor)
+    fn editor_island(
+        &self,
+        metrics: Metrics,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let island = design::island(&self.theme, self.theme.editor)
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
-            .flex_col()
+            .flex_col();
+        if let Some(reference) = self.reference_surface(metrics, window, cx) {
+            return island.child(reference);
+        }
+
+        island
             .child(
                 div()
                     .relative()
@@ -84,7 +94,7 @@ impl EditorView {
             )
             .children(self.empty_state(metrics, cx))
             .children(self.command_capsule(metrics, cx))
-            .children(self.key_help(metrics))
+            .children(self.key_help(metrics, cx))
     }
 
     fn overlay_layer(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -117,6 +127,7 @@ impl EditorView {
     fn stop_pointer_drags(&mut self) {
         self.resizing = false;
         self.dragging_split = None;
+        self.stop_terminal_drag();
         #[cfg(not(windows))]
         {
             self.title_drag = None;
@@ -128,6 +139,13 @@ impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let metrics = self.metrics();
         let sidebar_width = self.sidebar_width(window);
+        if (self.confirmation.is_some()
+            || self.manager_ui.open
+            || self.services.workspace_executing())
+            && self.terminal_focused(window, cx)
+        {
+            window.focus(&self.focus);
+        }
 
         div()
             .relative()
@@ -158,6 +176,7 @@ impl Render for EditorView {
             )
             .on_mouse_move(cx.listener(|v, event: &MouseMoveEvent, window, cx| {
                 v.continue_title_drag(event, window);
+                v.drag_terminal(event, cx);
 
                 if let Some((id, axis)) = v.dragging_split {
                     if event.pressed_button == Some(MouseButton::Left) {
@@ -204,13 +223,15 @@ impl Render for EditorView {
                             .flex_1()
                             .min_h(px(0.))
                             .px(px(GAP))
-                            .children(self.explorer_island(sidebar_width, metrics, cx))
-                            .when(self.explorer.visible, |row| {
-                                row.child(self.resize_handle(cx))
+                            .when(self.reference.is_none() && self.explorer.visible, |row| {
+                                row.children(self.explorer_island(sidebar_width, metrics, cx))
+                                    .child(self.resize_handle(cx))
                             })
-                            .child(self.editor_island(metrics, cx)),
+                            .child(self.editor_island(metrics, window, cx)),
                     )
-                    .children(self.manager_notice(metrics, cx))
+                    .when(self.reference.is_none(), |body| {
+                        body.children(self.terminal_dock(window, cx))
+                    })
                     .child(self.status_island(metrics, cx)),
             )
             .child(self.overlay_layer(cx))

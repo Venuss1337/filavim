@@ -650,6 +650,90 @@ fn gpui_language_manager_filters_and_restores_editor_focus(cx: &mut TestAppConte
     });
 }
 #[gpui::test]
+fn gpui_language_tool_setup_is_contextual_and_requires_install_confirmation(
+    cx: &mut TestAppContext,
+) {
+    use super::manager_ui::SetupState;
+    use crate::lsp_manager;
+
+    let isolated = tempfile::tempdir().unwrap();
+    let (view, cx) = fixture(cx, "let count = 0;", Some("demo.ts"));
+    view.update(cx, |v, _| {
+        v.services.root = isolated.path().into();
+        v.services.manager =
+            lsp_manager::Manager::at(isolated.path().join("tools"), isolated.path().into());
+        v.model.editor.config.lsp.enabled = true;
+        let manager = &mut v.services.manager;
+        manager.has_snapshot = true;
+        manager.snapshot.statuses.insert(
+            "typescript-language-server".into(),
+            lsp_manager::Status::default(),
+        );
+        let (entry, state) = v.document_tool().unwrap();
+        assert_eq!(entry.id, "typescript-language-server");
+        assert_eq!(state, SetupState::Missing);
+        assert!(v.services.manager.operation.is_none());
+
+        // A failed operation retains its identity for the manager's details.
+        // The status bar must stop presenting it as active progress.
+        let manager = &mut v.services.manager;
+        manager.operation = Some(lsp_manager::Operation::Install(entry.id.into()));
+        manager.error = Some("fixture prerequisite missing".into());
+        assert_eq!(v.document_tool().unwrap().1, SetupState::Failed);
+        v.services.manager.operation = None;
+        v.services.manager.error = None;
+
+        // A managed launch changes the next step from installation to trust.
+        v.services
+            .manager
+            .snapshot
+            .statuses
+            .get_mut(entry.id)
+            .unwrap()
+            .launch = Some(lsp_manager::Launch {
+            command: isolated.path().join("server"),
+            args: Vec::new(),
+        });
+        assert_eq!(v.document_tool().unwrap().1, SetupState::TrustRequired);
+        v.model.editor.config.lsp.enabled = false;
+        assert_eq!(v.document_tool().unwrap().1, SetupState::Disabled);
+    });
+
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.command("LspManager typescript-language-server".into(), window, cx);
+        });
+    });
+    view.read_with(cx, |v, _| {
+        assert!(v.manager_ui.open);
+        assert_eq!(
+            v.filtered_catalog_entries().len(),
+            crate::lsp_catalog::CATALOG.len()
+        );
+    });
+
+    // Let explicit discovery finish before exercising the installation button.
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        v.services.manager =
+            lsp_manager::Manager::at(isolated.path().join("unused"), isolated.path().into());
+    });
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.pending_manager_install(),
+            Some("typescript-language-server")
+        );
+        assert!(v.services.manager.operation.is_none());
+    });
+    cx.simulate_keystrokes("escape escape");
+    view.update(cx, |v, _| {
+        v.model.editor.buffer.path = Some("notes.txt".into());
+        assert!(v.document_tool().is_none());
+    });
+}
+
+#[gpui::test]
 fn gpui_snippet_tab_precedes_completion_and_preserves_final_stop(cx: &mut TestAppContext) {
     let (view, cx) = fixture(cx, "", None);
     view.update(cx, |v, cx| {
@@ -833,6 +917,110 @@ fn gpui_project_replacement_uses_dirty_buffers_and_rejects_stale_disk(cx: &mut T
     assert_eq!(std::fs::read_to_string(&closed).unwrap(), "β=2\nβ=3\n");
     cx.simulate_keystrokes("u");
     view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.text, "α=9\r\n"));
+}
+
+#[gpui::test(seeds(0, 23))]
+fn gpui_explicit_startup_edits_before_history_and_preserves_every_visit(cx: &mut TestAppContext) {
+    use crate::gui::project_state::{ProjectState, RecentKind, Session};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = crate::files::resolve_path(temporary.path()).unwrap();
+    let history_path = root.join("project-state.json");
+    let explicit = root.join("opened first café😀.txt");
+    let older = root.join("older.md");
+    std::fs::write(&explicit, "tracked text\n").unwrap();
+
+    let (view, cx) = fixture(cx, "", None);
+    let mut history = ProjectState::default();
+    history.record(RecentKind::File, older.clone());
+    history.record(RecentKind::Project, root.clone());
+    history.session = Some(view.read_with(cx, |v, _| Session::capture(&root, &v.model)));
+    let (send, receive) = async_channel::bounded(1);
+    view.update(cx, |v, cx| {
+        let restore = v.prepare_project_startup(Some(explicit.clone()), cx);
+        assert!(!restore);
+        let held = cx
+            .background_executor()
+            .spawn(async move { Ok(receive.recv().await.expect("test supplies project history")) });
+        v.load_project_history(history_path.clone(), restore, held, cx);
+    });
+
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(
+            !v.prompt,
+            "project history must not reserve explicit-file input"
+        );
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&explicit));
+        assert_eq!(v.model.editor.buffer.text, "tracked text\n");
+        assert!(v.model.editor.buffer.disk_state.is_some());
+        assert!(v.explorer.index.is_none());
+        assert!(!v.services.manager.loaded && !v.services.manager.busy);
+    });
+
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("edited ");
+    send.try_send(history)
+        .unwrap_or_else(|_| panic!("history receiver still alive"));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&explicit));
+        assert_eq!(v.model.editor.buffer.text, "edited tracked text\n");
+        assert!(v.model.editor.buffer.dirty());
+    });
+
+    let saved = view.update(cx, |v, _| v.persist_project_state().unwrap());
+    saved.recv_blocking().unwrap().unwrap();
+    let persisted = ProjectState::read(&history_path).unwrap();
+    assert_eq!(persisted.recent(RecentKind::File), &[explicit, older]);
+    assert_eq!(persisted.recent(RecentKind::Project), &[root]);
+    assert!(persisted.session.is_some());
+}
+
+#[gpui::test]
+fn gpui_blank_start_preserves_manual_session_restore(cx: &mut TestAppContext) {
+    use crate::gui::project_state::{ProjectState, Session};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = crate::files::resolve_path(temporary.path()).unwrap();
+    let path = root.join("session.txt");
+    std::fs::write(&path, "from the previous session").unwrap();
+    let mut config = crate::config::Config {
+        restore_session: false,
+        ..Default::default()
+    };
+    config.lsp.enabled = false;
+    config.background.enabled = false;
+
+    let mut previous = Model::new(config.clone()).unwrap();
+    previous.set_buffer(Buffer::new(Rope::new(), Some(path.clone())));
+    let previous = crate::gui::documents::Documents::new(previous);
+    let mut history = ProjectState::default();
+    history.session = Some(Session::capture(&root, &previous));
+    let state_path = root.join("project-state.json");
+    history.write(&state_path).unwrap();
+
+    let model = Model::new(config).unwrap();
+    let (view, cx) = cx.add_window_view(|_, cx| EditorView::new(model, cx));
+    view.update(cx, |v, cx| {
+        let restore = v.prepare_project_startup(None, cx);
+        assert!(!restore);
+        assert!(!v.prompt);
+        let task = cx.background_executor().spawn(async move { Ok(history) });
+        v.load_project_history(state_path, restore, task, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.buffer.path.is_none());
+        assert!(!v.prompt);
+    });
+
+    view.update(cx, |v, cx| v.restore_project_session(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.path.as_ref(), Some(&path));
+        assert_eq!(v.model.editor.buffer.text, "from the previous session");
+    });
 }
 
 #[gpui::test]
@@ -1229,5 +1417,63 @@ fn gpui_workspace_disk_change_during_annotation_approval_rejects_execution(
             "{}",
             v.model.editor.message
         );
+    });
+}
+
+#[gpui::test]
+fn gpui_reference_preserves_quick_help_document_and_editing_focus(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "keep this buffer", Some("fixture.txt"));
+
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("dirty ");
+    cx.simulate_keystrokes("escape f1");
+    let original = view.read_with(cx, |v, _| {
+        assert!(v.model.editor.help);
+        assert!(v.reference.is_none());
+        (
+            v.model.id(),
+            v.model.panes.active(),
+            v.model.editor.buffer.revision,
+            v.model.editor.buffer.cursor,
+            v.model.order.clone(),
+            v.model.dirty_ids(),
+        )
+    });
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("split");
+    view.read_with(cx, |v, _| {
+        assert!(!v.model.editor.help);
+        assert_eq!(
+            v.reference
+                .as_ref()
+                .and_then(reference::ReferenceView::selected_title),
+            Some("Tabs and splits")
+        );
+        assert!(!v.files.has_pending_job());
+    });
+
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |v, _| {
+        assert!(v.reference.is_none());
+        assert_eq!(
+            (
+                v.model.id(),
+                v.model.panes.active(),
+                v.model.editor.buffer.revision,
+                v.model.editor.buffer.cursor,
+                v.model.order.clone(),
+                v.model.dirty_ids(),
+            ),
+            original
+        );
+    });
+    cx.update(|window, app| assert!(view.read(app).focus.is_focused(window)));
+    cx.simulate_keystrokes("i");
+    cx.simulate_input("!");
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.model.editor.buffer.text.to_string(),
+            "dirty !keep this buffer"
+        )
     });
 }

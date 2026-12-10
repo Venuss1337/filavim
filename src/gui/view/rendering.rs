@@ -310,6 +310,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.painted_frames += 1;
+        #[cfg(feature = "perf")]
+        self.measure_startup_paint(window);
         self.viewport.paint_rows(
             bounds,
             PanePaint {
@@ -324,6 +326,35 @@ impl EditorView {
             window,
             cx,
         );
+    }
+
+    #[cfg(feature = "perf")]
+    fn measure_startup_paint(&mut self, window: &Window) {
+        use crate::perf::startup_stage;
+
+        if self.painted_frames == 1 {
+            startup_stage("startup.first_editor_paint");
+        }
+        let Some(pending) = &mut self.files.startup_paint else {
+            return;
+        };
+        if pending.document != self.model.id() {
+            self.files.startup_paint = None;
+            return;
+        }
+        if !pending.painted {
+            startup_stage("startup.requested_document_paint");
+            pending.painted = true;
+        }
+
+        if self.focus.is_focused(window)
+            && !self.prompt
+            && self.confirmation.is_none()
+            && !self.files.quitting
+        {
+            startup_stage("startup.requested_document_input_ready");
+            self.files.startup_paint = None;
+        }
     }
 
     pub(super) fn prepare_pane(

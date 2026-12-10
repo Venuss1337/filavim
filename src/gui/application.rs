@@ -81,8 +81,12 @@ pub fn smoke(path: PathBuf, report: PathBuf) -> anyhow::Result<()> {
             && text.contains("picker_ready=Ok(Ok(()))")
             && text.contains("floating_confirmation=Ok(Ok(()))")
             && text.contains("floating_information=Ok(Ok(()))")
+            && text.contains("reference_ready=Ok(Ok(()))")
             && text.contains("cursor_motion=Ok(())")
-            && (!cfg!(windows) || text.contains("split_interaction=Ok(Ok(()))")),
+            && (!cfg!(windows) || text.contains("split_interaction=Ok(Ok(()))"))
+            && (!cfg!(windows)
+                || std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some()
+                || text.contains("terminal=Ok(())")),
         "native smoke checks failed: {text}"
     );
 
@@ -287,6 +291,17 @@ fn schedule_smoke(
         let information = window.update(cx, |root, w, cx| {
             root.with_editor(w, cx, |view, _, cx| view.smoke_information_ready(cx))
         });
+        let reference_open = window.update(cx, |root, w, cx| {
+            root.with_editor(w, cx, |view, window, cx| view.smoke_reference_open(window, cx))
+        });
+        executor.timer(std::time::Duration::from_millis(200)).await;
+        let reference_ready = window.update(cx, |root, w, cx| {
+            let document = reference_open.as_ref()
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            root.with_editor(w, cx, |view, window, cx| view.smoke_reference_ready(*document, window, cx))
+        });
         let project = window.update(cx, |root, w, cx| {
             root.with_editor(w, cx, |view, _, cx| view.smoke_project(cx))
         });
@@ -309,6 +324,36 @@ fn schedule_smoke(
         let split_interaction = window.update(cx, |root, w, cx| {
             root.with_editor(w, cx, |view, window, cx| view.smoke_split_finish(window, cx))
         });
+        #[cfg(windows)]
+        let terminal = if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_none() {
+            let mut phase = 0;
+            let mut result = Ok(());
+            for _ in 0..100 {
+                match window.update(cx, |root, w, cx| {
+                    root.with_editor(w, cx, |view, window, cx| {
+                        view.smoke_terminal_step(phase, window, cx)
+                    })
+                }) {
+                    Ok(Ok(next)) => phase = next,
+                    other => {
+                        result = Err(format!("{other:?}"));
+                        break;
+                    }
+                }
+                if phase == 7 {
+                    break;
+                }
+                executor.timer(std::time::Duration::from_millis(50)).await;
+            }
+            if phase != 7 && result.is_ok() {
+                result = Err(format!("Terminal smoke timed out in phase {phase}"));
+            }
+            result
+        } else {
+            Ok(())
+        };
+        #[cfg(not(windows))]
+        let terminal: Result<(), String> = Ok(());
         let mut motion = Ok(());
 
         if std::env::var_os("FILAVIM_CURSOR_SMOKE").is_some() {
@@ -350,7 +395,7 @@ fn schedule_smoke(
             })
             .unwrap_or_else(|e| format!("window error: {e}"));
         let text = format!(
-            "cursor_motion={motion:?}\ninput_and_undo={exercised:?}\nresize_and_cursor_geometry={geometry:?}\nfloating_picker={popup:?}\npicker_ready={popup_ready:?}\nfloating_confirmation={confirmation:?}\nfloating_information={information:?}\nproject_and_save={project:?}\nproject_ready={project_ready:?}\nsplit_setup={split_setup:?}\nsplit_input={split_input:?}\nsplit_interaction={split_interaction:?}\nafter settling: {first}after idle: {second}"
+            "cursor_motion={motion:?}\ninput_and_undo={exercised:?}\nresize_and_cursor_geometry={geometry:?}\nfloating_picker={popup:?}\npicker_ready={popup_ready:?}\nfloating_confirmation={confirmation:?}\nfloating_information={information:?}\nreference_ready={reference_ready:?}\nproject_and_save={project:?}\nproject_ready={project_ready:?}\nsplit_setup={split_setup:?}\nsplit_input={split_input:?}\nsplit_interaction={split_interaction:?}\nterminal={terminal:?}\nafter settling: {first}after idle: {second}"
         );
         let _ = executor
             .spawn(async move { std::fs::write(report, text) })

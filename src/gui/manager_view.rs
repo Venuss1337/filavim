@@ -4,6 +4,7 @@ use crate::{
     gui::{
         design::{self, ButtonKind, Metrics, radius, space},
         icons,
+        services::RuntimePhase,
     },
     lsp_catalog::{self, CATALOG},
     lsp_manager,
@@ -35,6 +36,7 @@ enum Action {
     Refresh,
     Updates,
     Install,
+    DismissRecommendation,
     Remove,
     Rollback,
     RepairRuntime,
@@ -94,9 +96,21 @@ impl Command {
 
 impl EditorView {
     pub(super) fn open_manager(&mut self, cx: &mut Context<Self>) {
+        let suggested = self.document_tool().map(|(entry, _)| entry.id);
+        self.open_manager_at(suggested, cx);
+    }
+
+    pub(super) fn open_manager_at(&mut self, server: Option<&str>, cx: &mut Context<Self>) {
         self.dismiss_popup();
         self.manager_ui.open = true;
         self.manager_ui.workspace_scope = true;
+        self.manager_ui.filter = Filter::All;
+        self.manager_ui.query.clear();
+        self.manager_ui.confirmation = None;
+        self.manager_ui.selected = server
+            .and_then(|id| CATALOG.iter().position(|entry| entry.id == id))
+            .unwrap_or_default();
+        self.manager_ui.scroll.set_offset(point(px(0.), px(0.)));
 
         let paths = self
             .model
@@ -105,8 +119,7 @@ impl EditorView {
             .filter_map(|id| self.model.get(*id).and_then(|e| e.buffer.path.clone()))
             .collect();
         self.services.manager.set_workspace(&self.services.root);
-        self.services.manager.observe(paths);
-
+        self.services.manager.discover_catalog(paths);
         cx.notify();
     }
 
@@ -219,8 +232,9 @@ impl EditorView {
             .copied();
 
         if matches!(action, Action::Cancel) {
-            self.manager_ui.confirmation = None;
-            self.services.manager.cancel();
+            if self.manager_ui.confirmation.take().is_none() {
+                self.services.manager.cancel();
+            }
             cx.notify();
             return;
         }
@@ -272,7 +286,14 @@ impl EditorView {
                 let id = entry.id.to_owned();
 
                 match action {
-                    Action::Install => Some(Operation::Install(id)),
+                    Action::Install if entry.supports_host() => {
+                        self.manager_ui.confirmation = Some(Operation::Install(id));
+                        None
+                    }
+                    Action::DismissRecommendation => Some(Operation::Configure {
+                        workspace: true,
+                        change: Change::Dismiss(vec![id]),
+                    }),
                     Action::Source => {
                         cx.open_url(entry.source);
                         None
@@ -447,7 +468,8 @@ impl EditorView {
             .get(entry.id)
             .cloned()
             .unwrap_or_default();
-        let can_launch = status.launch.is_some() && !busy;
+        let trusted = self.services.manager.snapshot.trusted;
+        let can_launch = status.launch.is_some() && trusted && !busy;
         let previous = self
             .services
             .manager
@@ -461,7 +483,7 @@ impl EditorView {
             .snapshot
             .store
             .installed
-            .contains_key(entry.id);
+            .contains_key(entry.package_owner());
         let enabled = lsp_manager::selected(entry, prefs);
 
         let field = |key: &'static str, value: String| {
@@ -535,7 +557,7 @@ impl EditorView {
                         if status.managed {
                             "Update / reinstall"
                         } else {
-                            "Install managed copy"
+                            "Install"
                         },
                         Action::Install,
                     )
@@ -621,7 +643,49 @@ impl EditorView {
                     .line_height(relative(1.5))
                     .child(entry.notes),
             )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(metrics.small))
+                    .text_color(theme.secondary)
+                    .child(entry.runtime),
+            )
             .child(actions);
+
+        if !trusted {
+            let trust_hint = if status.launch.is_some() {
+                "This tool is available. Trust this project to let it run for your files."
+            } else {
+                "You can install the tool now. Project trust is a separate decision."
+            };
+            details = details.child(
+                design::callout(icons::INFO, theme.info, metrics)
+                    .child(div().flex_1().min_w_0().child(trust_hint))
+                    .child(
+                        self.manager_button(
+                            Command::new("lsp-setup-trust", "Review trust", Action::Trust)
+                                .enabled(!busy && self.services.manager.has_snapshot),
+                            metrics,
+                            cx,
+                        ),
+                    ),
+            );
+        }
+
+        if entry.recommended && status.launch.is_none() && !prefs.dismissed.contains(entry.id) {
+            details = details.child(
+                self.manager_button(
+                    Command::new(
+                        "lsp-dismiss-recommendation",
+                        "Hide recommendation in this project",
+                        Action::DismissRecommendation,
+                    )
+                    .enabled(!busy),
+                    metrics,
+                    cx,
+                ),
+            );
+        }
 
         for warning in [&status.dependency_warning, &status.warning]
             .into_iter()
@@ -945,7 +1009,7 @@ impl EditorView {
         let prefs = self.services.manager.preferences();
         let busy = self.services.manager.busy;
         let trusted = self.services.manager.snapshot.trusted;
-        let lsp_off = prefs.all_disabled == Some(true);
+        let lsp_off = !self.model.editor.config.lsp.enabled || prefs.all_disabled == Some(true);
 
         let rows = entries
             .iter()
@@ -1015,6 +1079,7 @@ impl EditorView {
                 design::icon_button(&theme, "lsp-manager-close", icons::CLOSE, metrics).on_click(
                     cx.listener(|v, _, _, cx| {
                         v.manager_ui.open = false;
+                        v.manager_ui.confirmation = None;
                         cx.notify();
                     }),
                 ),
@@ -1445,76 +1510,152 @@ impl EditorView {
         )
     }
 
-    pub(super) fn manager_notice(
+    #[cfg(all(test, feature = "gpui-tests"))]
+    pub(super) fn pending_manager_install(&self) -> Option<&str> {
+        match self.manager_ui.confirmation.as_ref() {
+            Some(Operation::Install(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn document_tool(&self) -> Option<(&'static lsp_catalog::Entry, SetupState)> {
+        let editor = &self.model.editor;
+        let path = editor.buffer.path.as_deref()?;
+        let language = crate::lsp::language(path)?;
+        let recommended = lsp_catalog::primary(language)?;
+        let manager = &self.services.manager;
+        let prefs = manager.preferences();
+        let entry = CATALOG
+            .iter()
+            .find(|entry| {
+                !entry.complementary && lsp_manager::selected_for(entry, language, &prefs)
+            })
+            .unwrap_or(recommended);
+        let status = manager.snapshot.statuses.get(entry.id);
+        let install_operation = matches!(
+            &manager.operation,
+            Some(Operation::Install(id)) if lsp_catalog::entry(id)
+                .is_some_and(|install| install.package_owner() == entry.package_owner())
+        );
+        let enabled =
+            editor.config.lsp.enabled && lsp_manager::selected_for(entry, language, &prefs);
+        let runtime = self
+            .services
+            .document_runtime_phase(editor.document_id, entry.id);
+
+        let state = if !enabled {
+            SetupState::Disabled
+        } else if install_operation && manager.busy {
+            SetupState::Installing
+        } else if install_operation && manager.error.is_some() {
+            SetupState::Failed
+        } else if let Some(runtime) = runtime {
+            match runtime {
+                RuntimePhase::Running => SetupState::Ready,
+                RuntimePhase::Failed => SetupState::Failed,
+                RuntimePhase::Stopped => SetupState::Stopped,
+                RuntimePhase::Starting | RuntimePhase::RetryScheduled => SetupState::Starting,
+            }
+        } else if !manager.has_snapshot || status.is_none() {
+            if manager.error.is_some() {
+                SetupState::Failed
+            } else {
+                SetupState::Checking
+            }
+        } else if status.is_some_and(|status| status.launch.is_some()) && !manager.snapshot.trusted
+        {
+            SetupState::TrustRequired
+        } else if status.is_some_and(|status| status.dependency_warning.is_some()) {
+            SetupState::Prerequisite
+        } else if status.is_some_and(|status| status.launch.is_some()) {
+            if self.services.paused(entry.id) || !editor.config.lsp.auto_start {
+                SetupState::Stopped
+            } else if manager
+                .snapshot
+                .trusted_paths
+                .contains(&crate::paths::path_key(path))
+            {
+                SetupState::Starting
+            } else {
+                SetupState::Available
+            }
+        } else if prefs.dismissed.contains(entry.id) {
+            return None;
+        } else if status.is_some_and(|status| status.managed) || !entry.supports_host() {
+            SetupState::Failed
+        } else {
+            SetupState::Missing
+        };
+
+        Some((entry, state))
+    }
+
+    /// The active file's setup state never starts a manager scan. Clicking opens
+    /// the existing manager with the matching primary selected.
+    pub(super) fn language_tool_status(
         &self,
         metrics: Metrics,
         cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.manager_ui.open
-            || self.services.manager.busy
-            || self.services.manager.snapshot.missing.is_empty()
-        {
-            return None;
-        }
-
+    ) -> Option<impl IntoElement> {
+        let (entry, state) = self.document_tool()?;
         let theme = self.theme;
-        let ids = self
-            .services
-            .manager
-            .snapshot
-            .missing
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        let message = format!("Language tools unavailable: {}", ids.join(", "));
-        let link = |id: &'static str, label: &'static str, color: Hsla| {
-            let hover = theme.hover;
-            div()
-                .id(id)
-                .flex_shrink_0()
-                .px(px(space::SM))
-                .py(px(space::XXS))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .text_color(color)
-                .font_weight(FontWeight::MEDIUM)
-                .hover(move |style| style.bg(hover))
-                .child(label)
-        };
+        let (label, color) = state.presentation(&theme);
+        let hover = theme.hover;
 
         Some(
-            design::callout(icons::WARNING, theme.warning, metrics)
-                .mx(px(design::GAP))
-                .mt(px(design::GAP))
-                .bg(theme.overlay)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.secondary)
-                        .child(message),
-                )
-                .child(
-                    link("lsp-missing-manage", "Manage…", theme.accent)
-                        .on_click(cx.listener(|v, _, _, cx| v.open_manager(cx))),
-                )
-                .child(
-                    link("lsp-missing-dismiss", "Dismiss", theme.secondary).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            for id in &ids {
-                                v.services.manager.snapshot.missing.remove(id);
-                            }
-                            v.services.manager.submit(Operation::Configure {
-                                workspace: true,
-                                change: Change::Dismiss(ids.clone()),
-                            });
-                            cx.notify();
-                        },
-                    )),
-                )
-                .into_any_element(),
+            div()
+                .id("status-language-tools")
+                .flex()
+                .flex_shrink()
+                .min_w(px(metrics.icon + space::SM * 2.))
+                .items_center()
+                .gap(px(space::XS + 1.))
+                .h(px(metrics.status_bar - 10.))
+                .px(px(space::SM))
+                .rounded(px(radius::SM))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .text_color(color)
+                .child(design::icon(icons::SERVER, metrics.icon - 2., color))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.open_manager_at(Some(entry.id), cx);
+                })),
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SetupState {
+    Checking,
+    Missing,
+    Installing,
+    TrustRequired,
+    Available,
+    Disabled,
+    Stopped,
+    Starting,
+    Ready,
+    Prerequisite,
+    Failed,
+}
+
+impl SetupState {
+    fn presentation(self, theme: &Theme) -> (&'static str, Hsla) {
+        match self {
+            Self::Checking => ("Checking tools", theme.muted),
+            Self::Missing => ("Set up language tools", theme.accent),
+            Self::Installing => ("Installing tool", theme.info),
+            Self::TrustRequired => ("Review project trust", theme.warning),
+            Self::Available => ("Language tools", theme.secondary),
+            Self::Disabled => ("Language tools off", theme.muted),
+            Self::Stopped => ("Server stopped", theme.muted),
+            Self::Starting => ("Starting server", theme.info),
+            Self::Ready => ("Language tools ready", theme.success),
+            Self::Prerequisite => ("Check tool requirements", theme.warning),
+            Self::Failed => ("Check language tools", theme.error),
+        }
     }
 }
 

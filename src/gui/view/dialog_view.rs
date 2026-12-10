@@ -52,6 +52,14 @@ impl Decision {
                 ],
                 cancel: 2,
             },
+            Decision::TerminalQuit => Prompt {
+                glyph: icons::COMMAND,
+                tone: Tone::Warning,
+                title: "Quit with running terminals?",
+                detail: "Quitting closes the shells and interrupts their attached processes. Escape keeps the sessions open.",
+                answers: &[("Quit and close terminals", Danger), ("Cancel", Secondary)],
+                cancel: 1,
+            },
             Decision::Close => Prompt {
                 glyph: icons::SAVE,
                 tone: Tone::Accent,
@@ -138,6 +146,7 @@ impl EditorView {
                         )
                     },
                 ),
+            Decision::TerminalQuit => "Terminal sessions in this window".into(),
             Decision::Close => untitled(
                 self.model
                     .get(confirm.document)
@@ -420,6 +429,7 @@ mod tests {
             },
             Decision::Recovery(Vec::new()),
             Decision::Close,
+            Decision::TerminalQuit,
             Decision::Conflict {
                 path: PathBuf::from("a.txt"),
                 actual: crate::files::DiskState::Missing,

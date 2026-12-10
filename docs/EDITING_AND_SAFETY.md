@@ -226,5 +226,5 @@ An empty list disables pairing for that extension. See the [example](../config.e
 ## Modal command coverage
 
 FilaVim has its own modal bindings and command set. Advanced Vim operators,
-counts, macros, text objects, repeat commands and a built-in terminal are outside
-the current command set. Use `:Commands` to discover actions in the native editor.
+counts, macros, text objects and repeat commands are outside the current command
+set. Use `:Commands` to discover actions and `:Reference` for examples and live bindings.

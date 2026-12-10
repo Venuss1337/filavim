@@ -118,7 +118,7 @@ impl EditorView {
                 self.theme.muted,
             ))
             .on_click(cx.listener(|v, _, window, cx| {
-                v.focus(window, cx);
+                v.close_reference(window, cx);
                 if v.has_recents(RecentKind::Project) {
                     v.show_recents(RecentKind::Project, String::new(), cx);
                 } else {
@@ -199,7 +199,7 @@ impl EditorView {
                 cx.listener(move |v, _, window, cx| {
                     v.model.switch(id);
                     v.explorer.focused = false;
-                    v.focus(window, cx);
+                    v.close_reference(window, cx);
                     v.reconcile_editor_state(cx);
                 }),
             )

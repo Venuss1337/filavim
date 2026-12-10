@@ -83,6 +83,8 @@ Use `pwsh -File scripts/test.ps1 -Mode GUI -Interactive` for the Windows desktop
 smoke on an interactive machine. The runner records unavailable GUI execution as
 `not_executed`. Headless checks and handler-driven smoke do not establish OS
 keyboard/IME behavior, accessibility or coverage across DPI and GPU configurations.
+The Windows smoke also checks the built-in reference and runs two isolated shell
+sessions, including hide/reopen, Ctrl+C and confirmed close.
 
 ## Where tests belong
 
@@ -100,6 +102,7 @@ Nested support files are not standalone Cargo targets.
 | `src/gui/integration_tests.rs` | EditorView handlers on GPUI TestWindow, including pane sharing and undo, dirty explorer operations, session restore, replacement previews, temporary Git repositories and snippets |
 | `tests/properties.rs` | Independent String/grapheme oracles and generated valid edits/replacements |
 | `tests/performance.rs` | Ignored operation timings, resource observations, synthetic workloads |
+| `src/terminal/tests.rs` | Streaming VT, bounded retention, and a real isolated shell with PTY resize and teardown |
 | `tests/support/filesystem.rs` | Small owned temporary-workspace helper |
 | `tests/support/mod.rs`, `fixtures/mock_lsp.rs` | Existing shared protocol executable fixture |
 | `scripts/test-report.ps1`, `scripts/tests/test-report.ps1` | Pure Cargo summary parsing and its regression checks |
@@ -200,6 +203,12 @@ Use the same host/profile/settings and compare distributions for an optimization
 Warm filesystem caches, security scanning, allocator retention and first-use costs
 can dominate individual samples. Do not infer input-to-display latency, GPU costs
 or long-session leak freedom from those measurements.
+
+For startup, the optional `perf` build reports editor paint, tracked document
+load and paint, input readiness, and language-server scheduling and readiness
+relative to Rust entry. These events do not include process loading or establish
+when a frame was displayed. Compare an external presentation trace separately
+and distinguish explicit file, cold-cache, warm-cache and restored-session runs.
 
 ## Platform qualification
 

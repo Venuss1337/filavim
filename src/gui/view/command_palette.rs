@@ -49,6 +49,7 @@ const fn unlisted(name: &'static str, icon: char, binding: Option<(Mode, Action)
 
 /// Commands in picker order, grouped by workflow.
 pub(super) const ENTRIES: &[Entry] = &[
+    entry("Reference", "Editor reference", icons::KEYBOARD, None),
     entry(
         "Files",
         "Find files",
@@ -80,6 +81,38 @@ pub(super) const ENTRIES: &[Entry] = &[
         normal(Action::Projects),
     ),
     entry("RecentProjects", "Recent projects", icons::REPO, None),
+    entry(
+        "Terminal",
+        "Toggle terminal",
+        icons::COMMAND,
+        normal(Action::Terminal),
+    ),
+    entry("TerminalNew", "New terminal", icons::ADD, None),
+    entry("TerminalFocus", "Focus terminal", icons::COMMAND, None),
+    entry(
+        "TerminalNext",
+        "Next terminal session",
+        icons::ARROW_RIGHT,
+        None,
+    ),
+    entry(
+        "TerminalExpand",
+        "Expand or restore terminal",
+        icons::WINDOW_MAXIMIZE,
+        None,
+    ),
+    entry(
+        "TerminalRename",
+        "Rename terminal session",
+        icons::EDIT,
+        None,
+    ),
+    entry(
+        "TerminalClose",
+        "Close terminal session",
+        icons::CLOSE,
+        None,
+    ),
     entry("SaveSession", "Save session", icons::SAVE, None),
     entry("RestoreSession", "Restore session", icons::SYNC, None),
     entry("ClearRecent", "Clear recent history", icons::TRASH, None),
@@ -266,6 +299,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     entry("GitUnstage", "Unstage current file", icons::REMOVE, None),
     entry("GitCommit", "Commit staged changes…", icons::COMMIT, None),
     entry("GitStatus", "Git status", icons::SOURCE_CONTROL, None),
+    unlisted("Rename", icons::EDIT, normal(Action::RenameSymbol)),
     unlisted("NewFile", icons::NEW_FILE, explorer(Action::CreateFile)),
     unlisted(
         "NewDirectory",

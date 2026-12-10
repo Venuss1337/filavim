@@ -70,6 +70,7 @@ impl EditorView {
             .child(self.status_message(metrics))
             .children(self.status_activity(metrics))
             .children(self.status_search(metrics))
+            .children(self.language_tool_status(metrics, cx))
             .child(self.status_diagnostics(metrics, cx))
             .child(div().flex_shrink_0().whitespace_nowrap().child(format!(
                 "Ln {}, Col {}",
@@ -338,7 +339,11 @@ impl EditorView {
     }
 
     /// Bindings for everyday actions, read from the active keymap.
-    pub(super) fn key_help(&self, metrics: Metrics) -> Option<impl IntoElement> {
+    pub(super) fn key_help(
+        &self,
+        metrics: Metrics,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
         if !self.model.editor.help {
             return None;
         }
@@ -415,7 +420,26 @@ impl EditorView {
                                 keys.iter().map(|key| design::keycap(&theme, key, metrics)),
                             ))
                     },
-                )),
+                ))
+                .child(
+                    div()
+                        .id("quick-help-reference")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::SM))
+                        .p(px(space::SM))
+                        .mt(px(space::XS))
+                        .rounded(px(radius::MD))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .hover(move |button| button.bg(theme.hover))
+                        .child("Open reference")
+                        .child(design::keycap(&theme, "Enter", metrics))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_reference(window, cx);
+                        })),
+                ),
         )
     }
 }

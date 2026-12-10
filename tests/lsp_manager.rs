@@ -298,6 +298,18 @@ fn workspace_trust_gates_configured_processes_and_revocation_stops_them() {
     });
     assert!(log.is_file());
     let descendant = connected_descendant(&listener);
+    let source = docs.id();
+    add(&mut docs, &root.join("notes.txt"));
+    services.update(&docs);
+    assert!(!services.manager.busy);
+    assert!(
+        services
+            .runtime("trust-fixture")
+            .iter()
+            .any(|server| server.state == "Running")
+    );
+    docs.switch(source);
+
     services.control("trust-fixture", true, true);
     services.update(&docs);
     assert_descendant_terminated(descendant);
@@ -359,6 +371,76 @@ fn workspace_trust_gates_configured_processes_and_revocation_stops_them() {
         services.poll(&mut docs);
         services.stopped()
     });
+}
+
+#[test]
+fn plain_documents_do_not_start_catalog_discovery() {
+    let temporary = support::tempdir();
+    let mut docs = Documents::new(Model::new(Config::default()).unwrap());
+    let mut services = Services::new(temporary.path().into());
+    services.manager = Manager::at(temporary.path().join("tools"), temporary.path().into());
+    add(&mut docs, &temporary.path().join("notes.txt"));
+    add(&mut docs, &temporary.path().join("README.md"));
+
+    services.update(&docs);
+    assert!(!services.manager.busy);
+    assert!(!services.manager.loaded);
+    assert!(!services.manager.data.exists());
+
+    services.manager.discover_catalog(Default::default());
+    until(|| {
+        services.poll(&mut docs);
+        services.manager.has_snapshot && !services.manager.busy
+    });
+    assert_eq!(
+        services.manager.snapshot.statuses.len(),
+        filavim::lsp_catalog::CATALOG.len()
+    );
+}
+
+#[test]
+fn automatic_discovery_scopes_status_to_the_open_language() {
+    let temporary = support::tempdir();
+    let mut docs = Documents::new(Model::new(Config::default()).unwrap());
+    let mut services = Services::new(temporary.path().into());
+    services.manager = Manager::at(temporary.path().join("tools"), temporary.path().into());
+    add(&mut docs, &temporary.path().join("index.ts"));
+
+    services.update(&docs);
+    until(|| {
+        services.poll(&mut docs);
+        services.manager.has_snapshot && !services.manager.busy
+    });
+    assert!(
+        services
+            .manager
+            .snapshot
+            .statuses
+            .contains_key("typescript-language-server")
+    );
+    assert!(!services.manager.snapshot.statuses.contains_key("vtsls"));
+    assert!(
+        !services
+            .manager
+            .snapshot
+            .statuses
+            .contains_key("rust-analyzer")
+    );
+    assert!(!services.manager.snapshot.trusted);
+
+    add(&mut docs, &temporary.path().join("notes.txt"));
+    services.update(&docs);
+    assert!(
+        !services.manager.busy,
+        "plain tabs must not refresh an active scope"
+    );
+    assert!(
+        services
+            .manager
+            .snapshot
+            .statuses
+            .contains_key("typescript-language-server")
+    );
 }
 
 #[test]

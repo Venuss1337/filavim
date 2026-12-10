@@ -184,6 +184,7 @@ fn operation(data: &Path, root: &Path, operation: Operation) -> Snapshot {
         data,
         root,
         &BTreeSet::new(),
+        Discovery::Catalog,
         operation,
         &AtomicBool::new(false),
         &|message| {

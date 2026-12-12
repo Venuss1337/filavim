@@ -289,6 +289,9 @@ impl EditorView {
             editor.command
         );
         let (glyph, hint) = command_context(editor.searching, &editor.command);
+        let show_movement =
+            !editor.searching && self.model.marked.is_none() && editor.command.trim() == "set";
+        let hover = self.theme.hover;
         let line_height = self.line_height();
         let prepare = cx.entity();
         let paint = cx.entity();
@@ -326,14 +329,38 @@ impl EditorView {
                                 .size_full(),
                             ),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(metrics.small))
-                                .text_color(self.theme.muted)
-                                .whitespace_nowrap()
-                                .child(hint),
-                        ),
+                        .when(show_movement, |bar| {
+                            bar.child(
+                                div()
+                                    .id("movement-settings")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::SM))
+                                    .px(px(space::SM))
+                                    .h(px(metrics.row))
+                                    .rounded(px(radius::SM))
+                                    .cursor_pointer()
+                                    .text_color(self.theme.accent)
+                                    .hover(move |button| button.bg(hover))
+                                    .child("Movement settings")
+                                    .child(design::keycap(&self.theme, "Enter", metrics))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.model.editor.command.clear();
+                                        view.model.editor.set_mode(Mode::Normal);
+                                        view.open_movement(window, cx);
+                                    })),
+                            )
+                        })
+                        .when(!show_movement, |bar| {
+                            bar.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(metrics.small))
+                                    .text_color(self.theme.muted)
+                                    .whitespace_nowrap()
+                                    .child(hint),
+                            )
+                        }),
                 ),
         )
     }

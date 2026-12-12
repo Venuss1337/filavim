@@ -19,6 +19,9 @@ For user setup and build prerequisites, see [Getting started](docs/GETTING_START
 - `src/buffer.rs`, `editor.rs`, `input.rs`, `pairs.rs`: authoritative text/history,
   modal actions, keymaps and user-typing pairing; do not duplicate these in GPUI.
 - `src/gui/model.rs`, `documents.rs`: per-document input/IME state and tab ownership.
+- `src/input/movement.rs` validates movement edits against the modal keymap.
+  `src/gui/view/reference/movement.rs` owns capture and its native controls,
+  and `src/setup.rs` persists validated settings on the executor.
 - `src/gui/view.rs` coordinates native editor updates. Under `src/gui/view/`,
   `interaction.rs` routes keys and text/IME events, `commands.rs` dispatches
   commands, and `files.rs` owns file and shutdown lifecycles. `rendering.rs` owns

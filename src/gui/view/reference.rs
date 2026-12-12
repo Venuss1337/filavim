@@ -1,6 +1,7 @@
 //! Native handbook presentation and input. Its lifetime follows the open surface,
 //! so reference search never enters the document, recovery, or language-service models.
 mod content;
+mod movement;
 
 use super::*;
 use crate::{
@@ -21,6 +22,7 @@ pub(super) struct ReferenceView {
     selection: usize,
     navigation_scroll: ScrollHandle,
     reading_scroll: ScrollHandle,
+    movement: Option<movement::Movement>,
 }
 
 impl ReferenceView {
@@ -32,6 +34,7 @@ impl ReferenceView {
             selection: 0,
             navigation_scroll: ScrollHandle::new(),
             reading_scroll: ScrollHandle::new(),
+            movement: None,
         }
     }
 
@@ -44,6 +47,15 @@ impl ReferenceView {
         self.matches
             .get(self.selection)
             .map(|&index| TOPICS[index].title)
+    }
+
+    fn offers_movement(&self) -> bool {
+        self.matches.get(self.selection).is_some_and(|&index| {
+            TOPICS[index]
+                .entries
+                .iter()
+                .any(|entry| entry.command == ":Movement")
+        })
     }
 
     fn select(&mut self, index: usize) {
@@ -169,13 +181,23 @@ impl EditorView {
 
     pub(super) fn route_reference_key(
         &mut self,
-        keystroke: &Keystroke,
+        event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(reference) = self.reference.as_mut() else {
             return false;
         };
+        if reference.movement.is_some() {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !event.is_held {
+                self.movement_key(&event.keystroke, window, cx);
+                cx.notify();
+            }
+            return true;
+        }
+        let keystroke = &event.keystroke;
         let key = keystroke.key.as_str();
         let modifiers = &keystroke.modifiers;
         let primary = (modifiers.control || modifiers.platform) && !modifiers.alt;
@@ -183,6 +205,7 @@ impl EditorView {
 
         match key {
             "escape" => self.close_reference(window, cx),
+            "enter" if reference.offers_movement() => self.open_movement(window, cx),
             "w" if primary => self.close_reference(window, cx),
             "up" => reference.select(reference.selection.saturating_sub(1)),
             "down" => reference.select(reference.selection + 1),
@@ -235,6 +258,12 @@ impl EditorView {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let reference = self.reference.as_ref()?;
+        if let Some(movement) = &reference.movement {
+            return Some(
+                self.movement_surface(movement, metrics, window, cx)
+                    .track_focus(&reference.focus),
+            );
+        }
         let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         let theme = self.theme;
 
@@ -257,7 +286,7 @@ impl EditorView {
                             content
                                 .child(self.reference_navigation(reference, metrics, compact, cx))
                         })
-                        .child(self.reference_reading(reference, metrics, compact)),
+                        .child(self.reference_reading(reference, metrics, compact, cx)),
                 )
                 .when(!compact, |surface| {
                     surface.child(
@@ -371,27 +400,36 @@ impl EditorView {
                         }
                     })),
             )
-            .child(
-                div()
-                    .id("reference-close")
-                    .flex_shrink_0()
-                    .min_h(px(metrics.row + 4.))
-                    .px(px(space::MD))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::SM))
-                    .rounded(px(radius::MD))
-                    .text_color(theme.secondary)
-                    .hover(move |button| button.bg(theme.hover).text_color(theme.text))
-                    .cursor_pointer()
-                    .child(if compact { "Close" } else { "Back to editor" })
-                    .when(!compact, |button| {
-                        button.child(design::keycap(&theme, "Esc", metrics))
-                    })
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.close_reference(window, cx);
-                    })),
-            )
+            .child(self.reference_close(metrics, compact, true, cx))
+    }
+
+    fn reference_close(
+        &self,
+        metrics: Metrics,
+        compact: bool,
+        show_key: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let theme = self.theme;
+        div()
+            .id("reference-close")
+            .flex_shrink_0()
+            .min_h(px(metrics.row + 4.))
+            .px(px(space::MD))
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .rounded(px(radius::MD))
+            .text_color(theme.secondary)
+            .hover(move |button| button.bg(theme.hover).text_color(theme.text))
+            .cursor_pointer()
+            .child(if compact { "Close" } else { "Back to editor" })
+            .when(!compact && show_key, |button| {
+                button.child(design::keycap(&theme, "Esc", metrics))
+            })
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.close_reference(window, cx);
+            }))
     }
 
     fn reference_navigation(
@@ -465,6 +503,7 @@ impl EditorView {
         reference: &ReferenceView,
         metrics: Metrics,
         compact: bool,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
         let topic = reference
@@ -503,7 +542,7 @@ impl EditorView {
                                 .child(topic.intro),
                         )
                         .children(topic.entries.iter().map(|entry| {
-                            reference_entry(entry, &self.model.keymap, &theme, metrics)
+                            reference_entry(entry, &self.model.keymap, &theme, metrics, cx)
                         }))
                     })
                     .when(topic.is_none(), |body| {
@@ -523,7 +562,13 @@ impl EditorView {
     }
 }
 
-fn reference_entry(entry: &Entry, keymap: &Keymap, theme: &Theme, metrics: Metrics) -> Div {
+fn reference_entry(
+    entry: &Entry,
+    keymap: &Keymap,
+    theme: &Theme,
+    metrics: Metrics,
+    cx: &Context<EditorView>,
+) -> Div {
     let mut heading = div()
         .flex()
         .flex_wrap()
@@ -536,7 +581,21 @@ fn reference_entry(entry: &Entry, keymap: &Keymap, theme: &Theme, metrics: Metri
                 .child(entry.title),
         );
 
-    if let Some(keys) = entry.keys(keymap) {
+    if entry.command == ":Movement" {
+        heading = heading.child(
+            design::button(
+                theme,
+                "open-movement",
+                "Customize",
+                design::ButtonKind::Secondary,
+                false,
+                metrics,
+            )
+            .gap(px(space::SM))
+            .child(design::keycap(theme, "Enter", metrics))
+            .on_click(cx.listener(|view, _, window, cx| view.open_movement(window, cx))),
+        );
+    } else if let Some(keys) = entry.keys(keymap) {
         heading = heading.children(
             design::keycap_labels(keys)
                 .iter()

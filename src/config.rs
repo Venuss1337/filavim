@@ -8,6 +8,9 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// TOML overrides indexed by mode, then by the literal key sequence.
+pub type Keybindings = BTreeMap<String, BTreeMap<String, String>>;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
@@ -148,7 +151,7 @@ pub struct Config {
     pub appearance: crate::appearance::ThemeConfig,
     pub background: crate::appearance::BackgroundConfig,
     pub theme: BTreeMap<String, String>,
-    pub keybindings: BTreeMap<String, BTreeMap<String, String>>,
+    pub keybindings: Keybindings,
     pub preset: Preset,
     pub font_size: f32,
 }

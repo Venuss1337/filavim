@@ -4,6 +4,9 @@ use crate::{config::Config, editor::Mode};
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 
+#[cfg(any(feature = "native", test))]
+pub(crate) mod movement;
+
 /// Windows console Alt-code input may arrive only as a character release.
 /// Keep paired releases out of the editor while retaining those text events.
 #[cfg_attr(not(windows), derive(Default))]
@@ -432,7 +435,7 @@ pub struct Keymap {
 }
 
 impl Keymap {
-    pub fn new(config: &Config) -> Result<Self> {
+    pub(crate) fn defaults() -> Self {
         let mut map = Self {
             bindings: HashMap::new(),
             pending: String::new(),
@@ -603,6 +606,11 @@ impl Keymap {
             map.bind(mode, "shift-tab", Action::Unindent);
         }
 
+        map
+    }
+
+    pub fn new(config: &Config) -> Result<Self> {
+        let mut map = Self::defaults();
         for (mode, bindings) in &config.keybindings {
             let mode = match mode.as_str() {
                 "normal" => Mode::Normal,

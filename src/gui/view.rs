@@ -140,6 +140,7 @@ pub struct EditorView {
     destination: Option<NavigationTarget>,
 
     tool_busy: bool,
+    settings_path: PathBuf,
     typed_character: Option<char>,
     #[cfg(feature = "perf")]
     input_started: Option<std::time::Instant>,
@@ -194,6 +195,7 @@ impl EditorView {
             _wake: wake,
             destination: None,
             tool_busy: false,
+            settings_path: crate::config::Config::path(),
             typed_character: None,
             #[cfg(feature = "perf")]
             input_started: None,

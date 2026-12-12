@@ -78,6 +78,12 @@ const fn shortcut(
     }
 }
 
+const MOVEMENT: Entry = command(
+    "Movement settings",
+    ":Movement",
+    "Choose a mode, then select a shortcut to change it. You can also add a key or restore an action’s defaults.",
+);
+
 pub(super) const TOPICS: &[Topic] = &[
     Topic {
         title: "Essentials",
@@ -133,6 +139,7 @@ pub(super) const TOPICS: &[Topic] = &[
         icon: icons::KEYBOARD,
         intro: "Normal mode moves and acts on text, Insert mode enters text, and Visual mode extends a selection as you move.",
         entries: &[
+            MOVEMENT,
             key(
                 "Move up",
                 Mode::Normal,
@@ -555,6 +562,7 @@ pub(super) const TOPICS: &[Topic] = &[
         icon: icons::GEAR,
         intro: "Settings are optional. FilaVim runs with defaults until you change them.",
         entries: &[
+            MOVEMENT,
             command(
                 "Locate the preferences file",
                 "",

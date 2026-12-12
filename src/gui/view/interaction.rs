@@ -41,7 +41,8 @@ impl EditorView {
         if self.prompt {
             return;
         }
-        if self.route_confirmation_key(k, window, cx) || self.route_reference_key(k, window, cx) {
+        if self.route_confirmation_key(k, window, cx) || self.route_reference_key(event, window, cx)
+        {
             return;
         }
         if self.model.editor.help && k.key == "enter" && k.modifiers == Modifiers::none() {
@@ -325,6 +326,9 @@ impl EditorView {
                 Action::Palette => self.command("Commands".into(), window, cx),
                 Action::FindFiles | Action::LiveGrep | Action::RenameSymbol | Action::Settings => {
                     self.model.editor.set_mode(Mode::Command);
+                    if action == Action::Settings {
+                        self.model.editor.searching = false;
+                    }
                     self.model.editor.command = match action {
                         Action::FindFiles => "Files ",
                         Action::LiveGrep => "Grep ",

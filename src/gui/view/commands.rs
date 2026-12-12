@@ -6,6 +6,10 @@ impl EditorView {
         cx.notify();
         let (name, arg) = crate::editor::command_parts(command.trim());
 
+        if matches!(name, "Movement" | "movement") || name == "set" && arg.is_empty() {
+            self.open_movement(window, cx);
+            return;
+        }
         if matches!(name, "Reference" | "reference") {
             self.open_reference(window, cx);
             return;
@@ -355,9 +359,10 @@ impl EditorView {
             || key.starts_with("cursor.")
             || key.starts_with("completion.")
             || key.starts_with("terminal.");
-        let task = cx.background_executor().spawn(async move {
-            crate::setup::save_setting(&crate::config::Config::path(), &key, &value)
-        });
+        let path = self.settings_path.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { crate::setup::save_setting(&path, &key, &value) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {

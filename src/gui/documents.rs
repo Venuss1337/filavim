@@ -290,7 +290,7 @@ impl Documents {
     pub fn configure(&mut self, config: crate::config::Config) -> anyhow::Result<()> {
         for model in std::iter::once(&mut self.active).chain(self.inactive.values_mut()) {
             model.keymap = crate::input::Keymap::new(&config)?;
-            model.editor.config = config.clone();
+            model.editor.configure(config.clone());
         }
 
         Ok(())

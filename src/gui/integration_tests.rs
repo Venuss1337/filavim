@@ -1421,6 +1421,225 @@ fn gpui_workspace_disk_change_during_annotation_approval_rejects_execution(
 }
 
 #[gpui::test]
+fn gpui_movement_defaults_and_chords_follow_the_real_modal_dispatcher(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "one two\nabc\ndef", None);
+    for (keys, offset) in [
+        ("d", 1),
+        ("s", 9),
+        ("a", 8),
+        ("w", 0),
+        ("e", 4),
+        ("q", 0),
+        ("$", 7),
+        ("0", 0),
+        ("shift-g", 12),
+        ("g g", 0),
+        ("right down", 9),
+        ("left up", 0),
+        ("ctrl-end", 12),
+        ("ctrl-home", 0),
+    ] {
+        cx.simulate_keystrokes(keys);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.model.editor.buffer.cursor, offset, "{keys}");
+            assert_eq!(v.model.editor.buffer.revision, 0);
+        });
+    }
+}
+
+#[gpui::test]
+fn gpui_movement_add_remove_held_keys_and_explorer_are_mode_local(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let (view, cx) = fixture(cx, "one two", None);
+    view.update(cx, |v, _| v.settings_path = path.clone());
+    // Keep Insert underneath the surface so the platform text callbacks
+    // would mutate the document without the Reference focus guard.
+    cx.simulate_keystrokes("i f1 enter");
+    cx.simulate_input("movement");
+    cx.simulate_keystrokes("enter right right enter space");
+    cx.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.key(
+                &KeyDownEvent {
+                    keystroke: Keystroke::parse("space").unwrap(),
+                    is_held: true,
+                },
+                window,
+                cx,
+            );
+            v.replace_and_mark_text_in_range(None, "文", None, window, cx);
+            v.replace_text_in_range(None, "text", window, cx);
+        })
+    });
+    cx.simulate_keystrokes("k enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.model.keymap.sequences(Mode::Normal, Action::Up),
+            ["w", "up", "space k"]
+        );
+        assert!(v.model.marked.is_none());
+        assert_eq!(v.model.editor.mode, Mode::Insert);
+        assert_eq!(v.model.editor.buffer.text, "one two");
+    });
+    cx.simulate_keystrokes("right right delete enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.model.editor.config.keybindings.is_empty())
+    });
+    cx.simulate_keystrokes("shift-tab enter k enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    view.update(cx, |v, _| {
+        assert_eq!(
+            v.model.keymap.sequences(Mode::Explorer, Action::Up),
+            ["k", "up"]
+        );
+        v.explorer.focused = true;
+        v.explorer.selected = 1;
+    });
+    cx.simulate_keystrokes("k");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.explorer.selected, 0);
+        assert_eq!(
+            v.model.keymap.sequences(Mode::Normal, Action::Up),
+            ["w", "up"]
+        );
+    });
+}
+
+#[gpui::test]
+fn gpui_movement_settings_capture_isolates_commands_and_cancels(cx: &mut TestAppContext) {
+    let (view, cx) = fixture(cx, "keep this buffer", Some("fixture.txt"));
+    cx.simulate_keystrokes("d space ,");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.mode, Mode::Command);
+        assert_eq!(v.model.editor.command, "set ");
+    });
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.reference.is_some(),
+            "bare :set should open movement settings"
+        );
+        assert!(!v.input_enabled());
+    });
+
+    cx.simulate_keystrokes("enter ctrl-w ctrl-s ctrl-f ctrl-e f1 x i escape");
+    view.read_with(cx, |v, _| {
+        assert!(v.reference.is_some());
+        assert!(!v.model.editor.help);
+        assert!(!v.explorer.focused);
+        assert!(!v.files.has_pending_job());
+        assert!(v.confirmation.is_none());
+        assert!(!v.prompt);
+        assert_eq!(v.model.editor.mode, Mode::Normal);
+        assert_eq!(v.model.editor.buffer.cursor, 1);
+        assert_eq!(v.model.editor.buffer.revision, 0);
+        assert!(v.model.editor.config.keybindings.is_empty());
+    });
+    cx.simulate_keystrokes("escape d");
+    cx.update(|window, app| assert!(view.read(app).focus.is_focused(window)));
+    view.read_with(cx, |v, _| {
+        assert!(v.reference.is_none());
+        assert_eq!(v.model.editor.buffer.cursor, 2);
+        assert_eq!(v.model.editor.buffer.text, "keep this buffer");
+    });
+}
+
+#[gpui::test]
+fn gpui_movement_remaps_all_tabs_then_resets_only_the_selected_action(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let (view, cx) = fixture(cx, "one two", Some("first.txt"));
+    let other = view.update(cx, |v, _| {
+        v.settings_path = path.clone();
+        v.model
+            .add(
+                Buffer::new(Rope::from_str("another"), Some("other.txt".into())),
+                false,
+            )
+            .unwrap()
+    });
+    cx.simulate_keystrokes("/ escape space , enter");
+    cx.simulate_keystrokes("down down down enter s enter");
+    assert!(!path.exists(), "an exact conflict must not write");
+    cx.simulate_keystrokes("backspace space enter");
+    assert!(!path.exists(), "a prefix must not shadow the leader");
+    cx.simulate_keystrokes("backspace l enter");
+    cx.run_until_parked();
+    let saved = || crate::config::Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved().keybindings["normal"]["l"], "right");
+
+    cx.simulate_keystrokes("tab down down down enter h enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("tab down down down down down enter e enter");
+    assert!(
+        !saved().keybindings.contains_key("insert"),
+        "typing must stay available"
+    );
+    cx.simulate_keystrokes("ctrl-right enter");
+    cx.run_until_parked();
+    assert_eq!(saved().keybindings["insert"]["ctrl-right"], "word_forward");
+    cx.simulate_keystrokes("escape d l v h");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.mode, Mode::Visual);
+        assert_eq!(v.model.editor.selection(), Some(1..3));
+        assert_eq!(
+            v.model.get(other).unwrap().config.keybindings,
+            saved().keybindings
+        );
+        assert!(!v.model.get(other).unwrap().message.contains("W/A/S/D"));
+        assert!(!v.model.editor.config.cursor.enabled);
+    });
+    cx.simulate_keystrokes("escape home i ctrl-right e escape");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.editor.buffer.text, "one etwo")
+    });
+    cx.simulate_keystrokes("ctrl-tab l");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.model.id(), other);
+        assert_eq!(v.model.editor.buffer.cursor, 1);
+    });
+
+    cx.simulate_keystrokes("space , enter");
+    cx.simulate_keystrokes("down down down r enter");
+    cx.run_until_parked();
+    assert!(!saved().keybindings.contains_key("normal"));
+    assert_eq!(saved().keybindings["visual"]["h"], "right");
+    assert_eq!(saved().keybindings["insert"]["ctrl-right"], "word_forward");
+    cx.simulate_keystrokes("escape d l");
+    view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.cursor, 2));
+}
+
+#[gpui::test]
+fn gpui_movement_failed_save_leaves_the_live_map_and_disk_untouched(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.toml");
+    let (view, cx) = fixture(cx, "abc", None);
+    cx.simulate_keystrokes("f1 enter");
+    cx.simulate_input("movement");
+    cx.simulate_keystrokes("enter");
+    view.update(cx, |v, _| v.settings_path = path.clone());
+    let external = "[keybindings.normal]\nl = 'save'\n";
+    std::fs::write(&path, external).unwrap();
+    cx.simulate_keystrokes("down down down enter l enter");
+    cx.run_until_parked();
+    view.read_with(cx, |v, app| {
+        assert!(!v.tool_busy);
+        assert!(v.model.editor.config.keybindings.is_empty());
+        assert!(v.toasts.read(app).manager.entries.iter().any(|entry| {
+            entry.notification.category == crate::gui::toast::Category::Error
+                && entry.notification.message.contains("changed on disk")
+        }));
+    });
+    cx.simulate_keystrokes("escape l d");
+    view.read_with(cx, |v, _| assert_eq!(v.model.editor.buffer.cursor, 1));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+}
+
+#[gpui::test]
 fn gpui_reference_preserves_quick_help_document_and_editing_focus(cx: &mut TestAppContext) {
     let (view, cx) = fixture(cx, "keep this buffer", Some("fixture.txt"));
 

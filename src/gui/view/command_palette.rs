@@ -50,6 +50,7 @@ const fn unlisted(name: &'static str, icon: char, binding: Option<(Mode, Action)
 /// Commands in picker order, grouped by workflow.
 pub(super) const ENTRIES: &[Entry] = &[
     entry("Reference", "Editor reference", icons::KEYBOARD, None),
+    entry("Movement", "Movement settings", icons::GEAR, None),
     entry(
         "Files",
         "Find files",

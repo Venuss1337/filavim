@@ -44,6 +44,8 @@ Inside the editor, **Ctrl+O** opens a file, **Ctrl+Shift+O** opens a folder, and
 
 The default Normal-mode movement keys are **W/A/S/D**. Press **I** to insert, **Esc** to return to Normal, **V** to select, **U** to undo and **Ctrl+R** to redo. Use **Ctrl+S** or `:w` to save. **Space p** opens the command palette. Use `:help` for a quick shortcut reminder, or `:Reference` for the searchable handbook with your configured keys. See [Editing and file safety](EDITING_AND_SAFETY.md) for search, splits, Git, snippets and recovery.
 
+To change movement keys, open **Commands → Movement settings** or press **Space**, **,** and **Enter** in Normal mode. See [Movement settings](CONFIGURATION.md#movement-settings) for alternatives, conflicts and resets.
+
 ## Enable language tools
 
 Open a supported source file. The editor is usable while the syntax and

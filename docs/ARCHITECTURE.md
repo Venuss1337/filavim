@@ -87,7 +87,16 @@ recovery, deferred navigation, service updates and completion after editor chang
 The [built-in reference](../src/gui/view/reference.rs) is an offline editor
 surface with its own search, scroll and focus state. Its shortcuts come from
 the active keymap and command palette metadata. It never creates a document
-or participates in save, recovery, project history or language activation.
+or participates in document saves, recovery, project history or language activation.
+
+[Movement settings](../src/gui/view/reference/movement.rs) reuse the Reference
+surface and own only the in-progress shortcut edit. Capture translates native
+keys through the same adapter as the editor. [Keymap](../src/input/movement.rs)
+checks exact and prefix conflicts and prepares overrides against the built-in
+defaults. [Settings persistence](../src/setup.rs) validates the current file
+and uses a checked save on the background executor. After success,
+`Documents::configure` publishes the new bindings across tabs without restarting
+services. See [Movement settings](CONFIGURATION.md#movement-settings) for scope.
 
 ## Input, coordinates and rendering
 

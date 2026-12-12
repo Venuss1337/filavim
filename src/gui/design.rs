@@ -190,6 +190,8 @@ pub fn keycap_labels(sequence: &str) -> Vec<String> {
                 "delete" => "Del".into(),
                 "pageup" => "PgUp".into(),
                 "pagedown" => "PgDn".into(),
+                "home" => "Home".into(),
+                "end" => "End".into(),
                 "up" => "↑".into(),
                 "down" => "↓".into(),
                 "left" => "←".into(),

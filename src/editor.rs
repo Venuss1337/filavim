@@ -98,6 +98,26 @@ pub struct Editor {
 }
 
 impl Editor {
+    fn startup_hint(config: &Config) -> &'static str {
+        if config.keybindings.get("normal").is_some_and(|bindings| {
+            ["w", "a", "s", "d", "i", "f1"]
+                .iter()
+                .any(|key| bindings.contains_key(*key))
+        }) {
+            "Ctrl-O open · Ctrl-S save · :Movement to edit shortcuts · :Reference for help."
+        } else {
+            "W/A/S/D move · I insert · Ctrl-O open · Ctrl-S save · F1 help."
+        }
+    }
+
+    pub(crate) fn configure(&mut self, config: Config) {
+        // An inactive tab may still be showing the initial shortcut hints.
+        if self.message == Self::startup_hint(&self.config) {
+            self.message = Self::startup_hint(&config).into();
+        }
+        self.config = config;
+    }
+
     pub fn new(config: Config) -> Self {
         Self {
             buffer: Buffer::default(),
@@ -115,7 +135,7 @@ impl Editor {
             search_revision: 0,
             search_projected_revision: 0,
             search_error: false,
-            message: "W/A/S/D move · I insert · Ctrl-O open · Ctrl-S save · F1 help.".into(),
+            message: Self::startup_hint(&config).into(),
             error: false,
             top: 0,
             left: 0,

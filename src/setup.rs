@@ -286,15 +286,44 @@ printf 'Fira Code installed. Choose it in your terminal font settings.\n'
     }
 }
 
-pub fn save_setting(path: &Path, key: &str, value: &str) -> Result<crate::config::Config> {
-    if matches!(key, "cursor.pixiedust" | "cursor.intensity") {
-        bail!("Particle settings are retired; use cursor.smear and cursor.trail_size");
-    }
+fn read_settings(path: &Path) -> Result<(String, crate::files::DiskState)> {
+    let baseline = crate::files::disk_state(path)?;
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
+    Ok((text, baseline))
+}
+
+/// Key sequences are literal TOML keys, including punctuation and spaces.
+/// A manual edit to the mappings invalidates the shortcuts the user reviewed.
+#[cfg(any(feature = "native", test))]
+pub(crate) fn save_keybindings(
+    path: &Path,
+    expected: &crate::config::Keybindings,
+    updated: &crate::config::Keybindings,
+) -> Result<crate::config::Config> {
+    let (text, baseline) = read_settings(path)?;
+    let current = crate::config::Config::parse(&text).context("Invalid configuration on disk")?;
+    if current.keybindings != *expected {
+        bail!("Shortcuts changed on disk. Restart FilaVim to review them before saving.");
+    }
+
+    let mut document: toml::Table = toml::from_str(&text)?;
+    if updated.is_empty() {
+        document.remove("keybindings");
+    } else {
+        document.insert("keybindings".into(), toml::Value::try_from(updated)?);
+    }
+    write_settings(path, &toml::Value::Table(document), &baseline)
+}
+
+pub fn save_setting(path: &Path, key: &str, value: &str) -> Result<crate::config::Config> {
+    if matches!(key, "cursor.pixiedust" | "cursor.intensity") {
+        bail!("Particle settings are retired; use cursor.smear and cursor.trail_size");
+    }
+    let (text, baseline) = read_settings(path)?;
     let mut document: toml::Value = toml::from_str(&text)?;
 
     if let Some(rest) = key.strip_prefix("server.") {
@@ -351,12 +380,20 @@ pub fn save_setting(path: &Path, key: &str, value: &str) -> Result<crate::config
         table.insert(parts.last().context("Empty setting")?.to_string(), parsed);
     }
 
-    let output = toml::to_string_pretty(&document)?;
+    write_settings(path, &document, &baseline)
+}
+
+fn write_settings(
+    path: &Path,
+    document: &toml::Value,
+    baseline: &crate::files::DiskState,
+) -> Result<crate::config::Config> {
+    let output = toml::to_string_pretty(document)?;
     let config = crate::config::Config::parse(&output)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?
     }
-    crate::files::save(path, &ropey::Rope::from_str(&output))?;
+    crate::files::save_checked(path, &ropey::Rope::from_str(&output), baseline)?;
 
     Ok(config)
 }

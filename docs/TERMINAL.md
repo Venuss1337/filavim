@@ -1,20 +1,22 @@
 # Integrated terminal
 
 Open the terminal with **Space t** in Normal mode or run `:Terminal`. The first
-open starts a shell. The same command hides the dock without stopping its
-sessions. Use **Ctrl+Shift+E** from the terminal to return focus to the editor
-while leaving the dock open.
+open starts a shell. The same command, or the dock’s hide control, hides the dock
+without stopping its sessions. Use **Ctrl+Shift+E** from the terminal to return
+focus to the editor while leaving the dock open.
 
 ## Work with sessions
 
 - `:TerminalNew` starts another shell. On Windows, use `:TerminalNew pwsh`,
   `:TerminalNew powershell`, or `:TerminalNew cmd` to choose an installed shell.
-  On macOS and Linux, use `:TerminalNew shell` for the system shell.
+  On macOS and Linux, use `:TerminalNew shell` for the system shell. In the dock,
+  **+** starts the default shell and the arrow beside it lists the others.
 - Click a session tab or use `:TerminalNext` to switch. Use `:TerminalRename Build`
   to label the active tab and `:TerminalFocus` to reveal and focus it.
 - Drag the divider to resize. Use `:TerminalExpand` or the dock control to expand
   or restore the terminal.
-- Use `:TerminalClose` or the tab’s close control. Closing a live session asks
+- Use `:TerminalClose`, the tab’s close control or a middle-click on the tab.
+  Hover reveals the close control on inactive tabs. Closing a live session asks
   for confirmation. A shell that exits can leave output visible for inspection.
 
 A new shell starts in the project folder or the standalone file’s containing

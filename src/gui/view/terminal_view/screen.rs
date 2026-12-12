@@ -223,17 +223,49 @@ struct CellPaint {
 }
 
 impl CellPaint {
+    /// Colors for one cell. The neutral inks (ANSI black and white, and the
+    /// default foreground) follow the theme's luminance so that they stay visible
+    /// on its background. The theme also remaps fills, so on an opaque fill (badges,
+    /// prompt segments) a neutral ink takes whichever of the theme's text and
+    /// on-fill ink reads better, as accent-filled controls do. Hued foregrounds are
+    /// the program's explicit choice and keep their color.
     fn new(cell: &Cell, theme: Theme) -> Self {
+        let inverse = cell.flags.contains(Flags::INVERSE);
+        let neutral = matches!(
+            cell.foreground,
+            Color::Named(
+                NamedColor::Foreground
+                    | NamedColor::BrightForeground
+                    | NamedColor::Black
+                    | NamedColor::BrightBlack
+                    | NamedColor::White
+                    | NamedColor::BrightWhite
+            ) | Color::Indexed(0 | 7 | 8 | 15)
+        );
         let mut foreground = ansi(cell.foreground, theme, false);
         let mut background = ansi(cell.background, theme, true);
-        if cell.flags.contains(Flags::INVERSE) {
+        if inverse {
             std::mem::swap(&mut foreground, &mut background);
-            if foreground.a == 0. {
-                foreground = theme.base;
-            }
         }
         if cell.selected {
-            background = theme.popup_selection;
+            background = theme.selection;
+        }
+
+        if foreground.a == 0. {
+            // Inverse video of the default background. The selection is a
+            // translucent wash, so selected text keeps the normal text color.
+            foreground = if cell.selected {
+                theme.text
+            } else {
+                theme.on_accent
+            };
+        } else if neutral
+            && !inverse
+            && !cell.selected
+            && background.a > 0.
+            && contrast(theme.on_accent, background) > contrast(foreground, background)
+        {
+            foreground = theme.on_accent;
         }
         if cell.flags.contains(Flags::DIM) {
             foreground = foreground.opacity(0.68);
@@ -246,6 +278,23 @@ impl CellPaint {
             flags,
         }
     }
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast(first: Hsla, second: Hsla) -> f32 {
+    let luminance = |color: Hsla| {
+        let color = Rgba::from(color);
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    };
+    let (first, second) = (luminance(first), luminance(second));
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
 }
 
 fn shape(
@@ -502,6 +551,94 @@ mod tests {
             Some(&b"\x03"[..])
         );
         assert_eq!(encode_key(&key("a"), TermMode::empty()), None);
+    }
+
+    fn cell(foreground: Color, background: Color, flags: Flags, selected: bool) -> Cell {
+        Cell {
+            row: 0,
+            column: 0,
+            symbol: 'x',
+            combining: Vec::new(),
+            foreground,
+            background,
+            flags,
+            selected,
+        }
+    }
+
+    #[test]
+    fn text_on_fills_uses_the_theme_ink_and_selection_keeps_it_readable() {
+        let theme = Theme::new(&crate::config::Config::default());
+        let default_foreground = Color::Named(NamedColor::Foreground);
+        let default_background = Color::Named(NamedColor::Background);
+        let black = Color::Named(NamedColor::Black);
+        let green = Color::Named(NamedColor::Green);
+        let paint = |foreground, background, flags, selected| {
+            CellPaint::new(&cell(foreground, background, flags, selected), theme)
+        };
+
+        // ANSI black on the default background, or on ANSI black, stays a visible
+        // low-emphasis gray.
+        let plain = paint(black, default_background, Flags::empty(), false);
+        assert_eq!(plain.foreground, theme.muted);
+        let hidden = paint(black, black, Flags::empty(), false);
+        assert_eq!(hidden.background, theme.base);
+        assert_eq!(hidden.foreground, theme.muted);
+
+        // Prompt segments and test badges put black text on a colored fill.
+        for black in [black, Color::Indexed(0)] {
+            let badge = paint(black, green, Flags::empty(), false);
+            assert_eq!(badge.background, theme.success);
+            assert_eq!(badge.foreground, theme.on_accent);
+        }
+
+        // White and default text on a fill read in either theme: the dark theme's
+        // pastel red takes the dark ink and the light theme's deep red light ink.
+        let mut light = crate::config::Config::default();
+        light.appearance.variant = crate::appearance::Variant::Light;
+        let light = Theme::new(&light);
+        let red = Color::Named(NamedColor::Red);
+        for theme in [theme, light] {
+            for white in [
+                Color::Named(NamedColor::BrightWhite),
+                Color::Indexed(15),
+                default_foreground,
+            ] {
+                let badge = CellPaint::new(&cell(white, red, Flags::empty(), false), theme);
+                assert_eq!(badge.background, theme.error);
+                assert_eq!(badge.foreground, theme.on_accent);
+            }
+        }
+        let plain_white = paint(
+            Color::Named(NamedColor::White),
+            default_background,
+            Flags::empty(),
+            false,
+        );
+        assert_eq!(plain_white.foreground, theme.text);
+
+        // A hued foreground is the program's explicit choice.
+        let hued = paint(red, green, Flags::empty(), false);
+        assert_eq!(hued.foreground, theme.error);
+
+        // Inverse video puts ink on the text color, and selection uses the editor's
+        // selection role with text that stays legible on it.
+        let inverse = paint(
+            default_foreground,
+            default_background,
+            Flags::INVERSE,
+            false,
+        );
+        assert_eq!(inverse.background, theme.text);
+        assert_eq!(inverse.foreground, theme.on_accent);
+
+        let selected = paint(default_foreground, default_background, Flags::INVERSE, true);
+        assert_eq!(selected.background, theme.selection);
+        assert_eq!(selected.foreground, theme.text);
+
+        let selected_badge = paint(black, green, Flags::empty(), true);
+        assert_eq!(selected_badge.background, theme.selection);
+        assert_eq!(selected_badge.foreground, theme.muted);
     }
 
     #[test]

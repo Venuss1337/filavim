@@ -84,11 +84,11 @@ pub(super) const ENTRIES: &[Entry] = &[
     entry(
         "Terminal",
         "Toggle terminal",
-        icons::COMMAND,
+        icons::TERMINAL,
         normal(Action::Terminal),
     ),
     entry("TerminalNew", "New terminal", icons::ADD, None),
-    entry("TerminalFocus", "Focus terminal", icons::COMMAND, None),
+    entry("TerminalFocus", "Focus terminal", icons::TERMINAL, None),
     entry(
         "TerminalNext",
         "Next terminal session",

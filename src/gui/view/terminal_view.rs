@@ -4,7 +4,10 @@ mod screen;
 
 use super::*;
 use crate::{
-    gui::design::{self, ButtonKind, Metrics, space},
+    gui::{
+        design::{self, ButtonKind, Metrics, radius, space},
+        icons,
+    },
     terminal::{Frame, Session, ShellRequest, Size as GridSize, Status},
 };
 
@@ -43,6 +46,8 @@ pub(super) struct TerminalView {
     frame: Option<Frame>,
     metrics: Metrics,
     theme: Theme,
+    /// Mirrors [`TerminalDock::expanded`] for the header's expand/restore glyph.
+    expanded: bool,
     message: Option<String>,
     grid: screen::Geometry,
     dragging: bool,
@@ -83,7 +88,7 @@ impl EditorView {
             }
             "TerminalExpand" => {
                 if self.terminal.visible {
-                    self.terminal.expanded = !self.terminal.expanded;
+                    self.set_terminal_expanded(!self.terminal.expanded, cx);
                 }
             }
             "TerminalRename" => {
@@ -123,6 +128,7 @@ impl EditorView {
         let editor = cx.weak_entity();
         let metrics = self.metrics();
         let theme = self.theme;
+        let expanded = self.terminal.expanded;
         let view = self.terminal.view.get_or_insert_with(|| {
             cx.new(|cx| TerminalView {
                 editor,
@@ -136,6 +142,7 @@ impl EditorView {
                 frame: None,
                 metrics,
                 theme,
+                expanded,
                 message: None,
                 grid: Default::default(),
                 dragging: false,
@@ -242,11 +249,26 @@ impl EditorView {
             return;
         };
         if event.pressed_button == Some(MouseButton::Left) {
-            self.terminal.expanded = false;
+            self.set_terminal_expanded(false, cx);
             self.terminal.height = Some(start + f32::from(origin - event.position.y));
             cx.notify();
         } else {
             self.terminal.grip = None;
+        }
+    }
+
+    /// The dock owns the expanded state; the view only mirrors it for its glyph.
+    fn set_terminal_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.terminal.expanded == expanded {
+            return;
+        }
+
+        self.terminal.expanded = expanded;
+        if let Some(view) = &self.terminal.view {
+            view.update(cx, |view, cx| {
+                view.expanded = expanded;
+                cx.notify();
+            });
         }
     }
 
@@ -351,10 +373,10 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let label = if request.choice.is_empty() {
-            "Shell"
-        } else {
-            &request.choice
+        // The configured choice is the default shell; name both the same way.
+        let label = match request.choice.as_str() {
+            "" | "configured" => "Shell",
+            choice => choice,
         };
         self.next_id += 1;
         let id = self.next_id;
@@ -454,6 +476,17 @@ impl TerminalView {
                 self.selected
             };
             self.select(next.min(self.tabs.len().saturating_sub(1)), cx);
+        }
+    }
+
+    /// A tab's close control shows the session first, so any confirmation
+    /// refers to the output the user is looking at.
+    fn close_from_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            if index != self.selected {
+                self.select(index, cx);
+            }
+            self.request_close(window, cx);
         }
     }
 
@@ -559,16 +592,15 @@ impl TerminalView {
         }
     }
 
-    fn button(&self, id: &'static str, text: &'static str, cx: &Context<Self>) -> Stateful<Div> {
-        design::button(
-            &self.theme,
-            id,
-            text,
-            ButtonKind::Secondary,
-            false,
-            self.metrics,
-        )
-        .on_mouse_down(
+    /// A text button that keeps keyboard focus in the terminal.
+    fn button(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        kind: ButtonKind,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        design::button(&self.theme, id, text, kind, false, self.metrics).on_mouse_down(
             MouseButton::Left,
             cx.listener(|view, _, window, _| {
                 window.focus(&view.focus);
@@ -576,163 +608,360 @@ impl TerminalView {
         )
     }
 
-    fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// A header icon control; `pressed` marks a panel it has opened.
+    fn control(
+        &self,
+        id: &'static str,
+        glyph: char,
+        pressed: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let tint = self.theme.hover.alpha(self.theme.hover.a * 2.);
+        design::icon_button(&self.theme, id, glyph, self.metrics)
+            .when(pressed, |control| control.bg(tint))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, window, _| {
+                    window.focus(&view.focus);
+                }),
+            )
+    }
+
+    /// The explorer header's grammar: title, session tabs, the active session's
+    /// directory or status, then quiet icon controls.
+    fn header(&self, focused: bool, cx: &Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let metrics = self.metrics;
+        let resize = if self.expanded {
+            icons::SCREEN_NORMAL
+        } else {
+            icons::SCREEN_FULL
+        };
+
         div()
             .flex()
-            .h(px(self.metrics.row + 5.))
             .flex_shrink_0()
             .items_center()
-            .px(px(space::MD))
-            .gap(px(space::SM))
+            .h(px(metrics.row + space::MD))
+            .pl(px(space::MD + 2.))
+            .pr(px(space::XS))
             .border_b_1()
-            .border_color(theme.edge)
-            .child(design::icon(
-                crate::gui::icons::COMMAND,
-                self.metrics.icon,
-                theme.accent,
-            ))
+            .border_color(theme.border)
             .child(
                 div()
-                    .text_size(px(self.metrics.small))
-                    .text_color(theme.secondary)
-                    .child("Terminal"),
+                    .flex_shrink_0()
+                    .mr(px(space::MD))
+                    .text_size(px(metrics.small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if focused { theme.accent } else { theme.muted })
+                    .child("TERMINAL"),
             )
             .child(
                 div()
+                    .id("terminal-tabs")
                     .flex()
-                    .flex_1()
+                    .flex_shrink()
                     .min_w_0()
                     .items_center()
-                    .overflow_hidden()
-                    .gap(px(space::XS))
-                    .children(self.tabs.iter().enumerate().map(|(index, tab)| {
-                        div()
-                            .id(("terminal-tab", tab.id))
-                            .flex_shrink_0()
-                            .px(px(space::SM))
-                            .py(px(space::XS))
-                            .rounded(px(design::radius::SM))
-                            .text_size(px(self.metrics.small))
-                            .cursor_pointer()
-                            .bg(if index == self.selected {
-                                theme.popup_selection
-                            } else {
-                                theme.hover
-                            })
-                            .text_color(if index == self.selected {
-                                theme.text
-                            } else {
-                                theme.secondary
-                            })
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.select(index, cx);
-                                window.focus(&view.focus);
-                            }))
-                            .child(tab.label.clone())
-                    })),
+                    .gap(px(space::XXS))
+                    .overflow_x_scroll()
+                    .children(
+                        self.tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(index, tab)| self.tab(index, tab, cx)),
+                    ),
             )
+            .child(self.summary())
             .child(
-                self.button("terminal-new", "+ Shell", cx)
+                self.control("terminal-new", icons::ADD, false, cx)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.request_editor("TerminalNew", "", window, cx);
                     })),
             )
             .child(
-                self.button("terminal-shells", "Shells", cx)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.choose_shell = !view.choose_shell;
-                        view.confirm = None;
-                        cx.notify();
-                    })),
+                self.control(
+                    "terminal-shells",
+                    icons::CHEVRON_DOWN,
+                    self.choose_shell,
+                    cx,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.choose_shell = !view.choose_shell;
+                    view.confirm = None;
+                    cx.notify();
+                })),
             )
             .child(
-                self.button("terminal-expand", "Expand", cx)
+                self.control("terminal-expand", resize, false, cx)
+                    .ml(px(space::SM))
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.request_editor("TerminalExpand", "", window, cx);
                     })),
             )
             .child(
-                self.button("terminal-close", "Close", cx)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.request_close(window, cx);
-                    })),
-            )
-            .child(
-                self.button("terminal-hide", "Hide", cx)
+                self.control("terminal-hide", icons::CLOSE, false, cx)
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.request_editor("Terminal", "", window, cx);
                     })),
             )
     }
 
-    fn details(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut row = div()
+    /// A session tab in the document tabs' grammar: quiet until hovered, the active
+    /// one filled and underlined. Sessions whose shell has exited recede.
+    fn tab(&self, index: usize, tab: &Tab, cx: &Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let metrics = self.metrics;
+        let id = tab.id;
+        let active = index == self.selected;
+        let live = tab.session.status().live();
+        let group = SharedString::from(format!("terminal-tab-{id}"));
+        let (hover, bright) = (theme.hover, theme.text);
+        let text = match (active, live) {
+            (true, true) => theme.text,
+            (false, false) => theme.muted,
+            _ => theme.secondary,
+        };
+
+        div()
+            .id(("terminal-tab", id))
+            .group(group.clone())
+            .relative()
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .min_w_0()
-            .flex_shrink_0()
-            .px(px(space::MD))
-            .py(px(space::XS))
-            .gap(px(space::SM))
-            .text_size(px(self.metrics.small));
-        if let Some(id) = self.confirm {
-            row = row
-                .text_color(self.theme.warning)
-                .child("Close this running shell and its attached processes?")
-                .child(
-                    self.button("terminal-confirm", "Close shell", cx)
-                        .on_click(cx.listener(move |view, _, _, cx| view.close_tab(id, cx))),
-                )
-                .child(
-                    self.button("terminal-cancel", "Cancel", cx)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.confirm = None;
-                            cx.notify();
-                        })),
-                );
-        } else if self.choose_shell {
-            let choices: &[(&str, &str, &str)] = if cfg!(windows) {
-                &[
-                    ("default-shell", "Configured / default", "configured"),
-                    ("pwsh", "PowerShell", "pwsh"),
-                    ("powershell", "Windows PowerShell", "powershell"),
-                    ("cmd", "Command Prompt", "cmd"),
-                ]
-            } else {
-                &[
-                    ("default-shell", "Configured / default", "configured"),
-                    ("shell", "System shell", "shell"),
-                ]
-            };
-            for &(id, label, shell) in choices {
-                row = row.child(self.button(id, label, cx).on_click(cx.listener(
-                    move |view, _, window, cx| {
-                        view.request_editor("TerminalNew", shell, window, cx);
-                    },
-                )));
-            }
-        } else {
-            let tab = self.tabs.get(self.selected);
-            let status = self.message.clone().or_else(|| {
-                tab.and_then(|tab| match tab.session.status() {
-                    Status::Starting => Some("Starting shell…".into()),
-                    Status::Running => None,
-                    Status::Exited(status) | Status::Failed(status) => Some(status),
-                })
-            });
-            row = row
-                .text_color(self.theme.muted)
-                .children(tab.map(|tab| {
+            .gap(px(space::XS))
+            .h(px(metrics.row))
+            .max_w(px(180.))
+            .pl(px(space::MD))
+            .pr(px(space::XXS))
+            .rounded(px(radius::SM + 1.))
+            .text_size(px(metrics.small + 0.5))
+            .text_color(text)
+            .cursor_pointer()
+            .map(|element| {
+                if active {
+                    element.bg(hover)
+                } else {
+                    element.hover(move |style| style.bg(hover).text_color(bright))
+                }
+            })
+            .child(div().min_w_0().truncate().child(tab.label.clone()))
+            .child(self.tab_close(id, active, group, cx))
+            .when(active, |element| {
+                element.child(
                     div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(crate::paths::display_path(&tab.directory))
-                }))
-                .children(status.map(|status| div().min_w_0().truncate().child(status)));
+                        .absolute()
+                        .bottom_0()
+                        .left(px(space::MD))
+                        .right(px(space::MD))
+                        .h(px(2.))
+                        .rounded(px(1.))
+                        .bg(theme.accent),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, window, cx| {
+                    view.select(index, cx);
+                    window.focus(&view.focus);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.close_from_tab(id, window, cx);
+                }),
+            )
+    }
+
+    /// Follows the document tabs: shown on the active tab, revealed on hover elsewhere.
+    fn tab_close(
+        &self,
+        id: u64,
+        active: bool,
+        group: SharedString,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let side = self.metrics.icon + 2.;
+        let tint = theme.hover.alpha(theme.hover.a * 2.);
+
+        div()
+            .id(("terminal-tab-close", id))
+            .flex_shrink_0()
+            .w(px(side))
+            .h(px(side))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius::SM))
+            .hover(move |style| style.bg(tint))
+            .when(!active, |button| {
+                button
+                    .invisible()
+                    .group_hover(group, |style| style.visible())
+            })
+            .child(design::icon(
+                icons::CLOSE,
+                self.metrics.icon - 4.,
+                theme.secondary,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.close_from_tab(id, window, cx);
+                }),
+            )
+    }
+
+    /// The active session's starting directory, or its status when that matters more.
+    fn summary(&self) -> impl IntoElement {
+        let theme = self.theme;
+        let (text, color) = match (&self.message, self.tabs.get(self.selected)) {
+            (Some(message), _) => (message.clone(), theme.warning),
+            (None, Some(tab)) => match tab.session.status() {
+                Status::Starting => ("Starting shell…".into(), theme.muted),
+                Status::Running => (crate::paths::display_path(&tab.directory), theme.muted),
+                Status::Exited(status) => (status, theme.secondary),
+                Status::Failed(status) => (status, theme.error),
+            },
+            (None, None) => (String::new(), theme.muted),
+        };
+
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .mx(px(space::MD))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(self.metrics.small))
+                    .text_color(color)
+                    .child(text),
+            )
+    }
+
+    /// Decisions requested from the header or a command: confirming that a live
+    /// shell may close, or choosing which shell to start.
+    fn strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let theme = self.theme;
+        let metrics = self.metrics;
+        if let Some(id) = self.confirm {
+            let label = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .map_or("this shell", |tab| tab.label.as_str());
+            let message = div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(metrics.small + 0.5))
+                .child(format!("Close {label}? Processes attached to it will end."));
+            let close = self
+                .button("terminal-confirm", "Close shell", ButtonKind::Danger, cx)
+                .on_click(cx.listener(move |view, _, _, cx| view.close_tab(id, cx)));
+            let cancel = self
+                .button("terminal-cancel", "Cancel", ButtonKind::Secondary, cx)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.confirm = None;
+                    cx.notify();
+                }));
+
+            return Some(
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::SM))
+                    .pt(px(space::SM))
+                    .pb(px(space::XS))
+                    .child(
+                        design::callout(icons::WARNING, theme.warning, metrics)
+                            .child(message)
+                            .child(close)
+                            .child(cancel),
+                    )
+                    .into_any_element(),
+            );
         }
-        row
+
+        if !self.choose_shell {
+            return None;
+        }
+
+        let choices: &[(&str, &str, &str)] = if cfg!(windows) {
+            &[
+                ("default-shell", "Default", "configured"),
+                ("pwsh", "PowerShell", "pwsh"),
+                ("powershell", "Windows PowerShell", "powershell"),
+                ("cmd", "Command Prompt", "cmd"),
+            ]
+        } else {
+            &[
+                ("default-shell", "Default", "configured"),
+                ("shell", "System shell", "shell"),
+            ]
+        };
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(space::SM))
+                .pl(px(space::MD + 2.))
+                .pr(px(space::SM))
+                .py(px(space::SM))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .mr(px(space::XS))
+                        .text_size(px(metrics.small))
+                        .text_color(theme.muted)
+                        .child("New shell"),
+                )
+                .children(choices.iter().map(|&(id, label, shell)| {
+                    self.button(id, label, ButtonKind::Secondary, cx)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.request_editor("TerminalNew", shell, window, cx);
+                        }))
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// Shown over the grid once every session has closed, as the explorer does when
+    /// it has nothing to list.
+    fn empty_state(&self) -> Option<impl IntoElement> {
+        if !self.tabs.is_empty() {
+            return None;
+        }
+
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(space::SM))
+                .text_color(self.theme.muted)
+                .child(design::icon(
+                    icons::TERMINAL,
+                    self.metrics.icon + 4.,
+                    self.theme.faint,
+                ))
+                .child("No open shells"),
+        )
     }
 }
 
@@ -753,18 +982,21 @@ impl Render for TerminalView {
         )
         .size_full();
 
-        design::island(&self.theme, self.theme.overlay)
+        // Shell output is content like code, so the dock shares the editor's glass;
+        // the raised material belongs to floating surfaces.
+        design::island(&self.theme, self.theme.editor)
             .size_full()
             .overflow_hidden()
             .flex()
             .flex_col()
             .track_focus(&self.focus)
-            .when(focused, |v| v.border_color(self.theme.accent.opacity(0.38)))
+            .when(focused, |v| v.border_color(self.theme.accent.opacity(0.45)))
             .on_key_down(cx.listener(Self::key))
-            .child(self.toolbar(cx))
-            .child(self.details(cx))
+            .child(self.header(focused, cx))
+            .children(self.strip(cx))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -798,7 +1030,8 @@ impl Render for TerminalView {
                         view.scroll(lines as i32, cx);
                         cx.stop_propagation();
                     }))
-                    .child(frame),
+                    .child(frame)
+                    .children(self.empty_state()),
             )
     }
 }
